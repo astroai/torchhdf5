@@ -94,7 +94,7 @@ impl Filter {
             id::BITSHUFFLE => blocks::bitshuffle(self, packed, out, decoder),
             id::ZSTD => decoder.zstd(packed, out),
             id::BLOSC => decoder.blosc(packed, out),
-            id::BLOSC2 => decoder.blosc_file(packed, out),
+            id::BLOSC2 => decoder.blosc_file(packed, out, 1),
             _ => unsupported(format!("the filter {} is not known", self.title())),
         }
     }

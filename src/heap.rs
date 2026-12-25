@@ -53,6 +53,7 @@ impl GlobalHeap {
         let bytes = store.bytes(address, len)?;
         let mut cursor = Cursor::new(&bytes);
         cursor.skip(head.len())?;
+        cursor.align();
         let mut objects = vec![];
         while cursor.left() >= 8 + sizes.length {
             let index = cursor.u16()?;
@@ -61,6 +62,7 @@ impl GlobalHeap {
             if index == 0 {
                 break; // the space that is still free
             }
+            cursor.align();
             let start = cursor.at();
             cursor.skip(usize::try_from(len).unwrap_or(usize::MAX))?;
             objects.push((index, start..cursor.at()));

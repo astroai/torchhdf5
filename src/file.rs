@@ -214,6 +214,9 @@ impl Group {
 
     /// The object to which a path leads, or None if there is none. A path that begins with a slash begins at the root.
     pub fn get(&self, path: &str) -> Result<Option<Object>> {
+        if path.is_empty() {
+            return Ok(None);
+        }
         let is_from_root = path.starts_with('/') || self.address == self.file.store.root;
         if is_from_root {
             let known = self.file.paths.lock().get(path).copied();

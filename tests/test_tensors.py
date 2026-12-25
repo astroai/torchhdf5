@@ -1,0 +1,372 @@
+"""What comes back: tensors of each library, their types, and everything else that a program wants from them."""
+
+import io
+import multiprocessing
+import pickle
+import subprocess
+import sys
+import threading
+
+import h5py
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+import torch
+
+import torchhdf5 as h5
+from files import write
+
+
+@pytest.fixture(scope="module")
+def path(tmp_path_factory):
+    path = tmp_path_factory.mktemp("tensors") / "file.h5"
+    with h5py.File(path, "w") as file:
+        dice = np.random.default_rng(0)
+        file.create_dataset(
+            "images", data=dice.integers(0, 255, (100, 28, 30), "u1"), chunks=(8, 28, 30), compression="lzf"
+        )
+        file.create_dataset("cube", data=dice.normal(size=(40, 50, 60)).astype(">f4"), chunks=(7, 9, 11), shuffle=True)
+        file["flat"] = dice.normal(size=(300, 7))
+        file["labels"] = np.arange(100) % 10
+        file["names"] = [f"name {i}" for i in range(100)]
+        file["scalar"] = 2.5
+        table = np.zeros(50, [("x", "f4"), ("inner", [("a", "i4"), ("b", "u1", (3,))]), ("name", "S4")])
+        table["x"], table["inner"]["a"], table["name"] = np.arange(50), -np.arange(50), [b"%d" % i for i in range(50)]
+        file["table"] = table
+        pairs = np.zeros((20, 3), [("r", "i4"), ("i", "i4")])
+        pairs["r"], pairs["i"] = dice.integers(-99, 99, (20, 3)), dice.integers(-99, 99, (20, 3))
+        file["pairs"] = pairs
+        lists = file.create_dataset("lists", (10,), h5py.vlen_dtype("f4"))
+        for i in range(10):
+            lists[i] = np.arange(i % 4)
+        colors = h5py.enum_dtype({"RED": 0, "BLUE": 42}, "i1")
+        file.create_dataset("colors", data=np.array([0, 42, 0]), dtype=colors)
+        file["group"] = h5py.SoftLink("/")
+        file.attrs["unit"] = "m"
+    return path
+
+
+def same(tensor, array):
+    if isinstance(tensor, torch.Tensor):
+        tensor = (
+            tensor.view(torch.uint8).numpy().view(array.dtype) if tensor.dtype == torch.bfloat16 else tensor.numpy()
+        )
+    tensor = np.asarray(tensor)
+    assert (tensor.shape, tensor.dtype) == (array.shape, array.dtype.newbyteorder("="))
+    np.testing.assert_array_equal(tensor, array)
+
+
+@pytest.mark.parametrize("library", ["torch", "jax"])
+def test_types(tmp_path, library):
+    path = write(tmp_path / "file.h5", "types", "latest")
+    with h5py.File(path) as truth, h5.File(path, library) as file:
+        for name, dataset in file["chunked"].items():
+            wanted = truth["chunked"][name][...]
+            narrow = {"int64": "int32", "uint64": "uint32", "float64": "float32", "complex128": "complex64"}
+            if library == "jax" and wanted.dtype.name in narrow:
+                # JAX has no 64 bits unless it was told so. Numbers never lose some of them in silence.
+                with pytest.raises((TypeError, ValueError), match="64"):
+                    dataset[...]
+                with jax.enable_x64(True):
+                    same(dataset[...], wanted)
+                if wanted.dtype.kind == "f":
+                    same(dataset.read(dtype="float32"), wanted.astype("f4"))
+                continue
+            tensor = dataset[...]
+            assert isinstance(tensor, torch.Tensor if library == "torch" else jax.Array)
+            assert tensor.dtype == dataset.dtype
+            same(tensor, wanted)
+
+
+def test_shapes(path):
+    file = h5.File(path)
+    assert file["scalar"][()].shape == () and file["scalar"][()].item() == 2.5
+    cube, truth = file["cube"], h5py.File(path)["cube"][...]
+    assert (cube.shape, cube.ndim, cube.size, cube.nbytes, cube.chunks, len(cube)) == (
+        (40, 50, 60),
+        3,
+        120_000,
+        480_000,
+        (7, 9, 11),
+        40,
+    )
+    for key in [
+        3,
+        -1,
+        (2, 3, 4),
+        (..., 5),
+        (slice(3, 30, 4), ..., 2),
+        slice(10, 2),
+        (1, slice(None, None, 7)),
+        ...,
+        (),
+    ]:
+        same(cube[key], truth[key])
+    mask = np.arange(50) % 3 == 0
+    for rows in ([5, 2, 2, 39], (np.array([1, 3])), torch.tensor([-1, 0], dtype=torch.int16), range(0, 9, 3), [], [7]):
+        same(cube[rows, 4:8], truth[np.asarray(rows, dtype=int), 4:8])
+    for choice in (mask, torch.from_numpy(mask), mask.tolist(), jnp.asarray(mask)):
+        same(cube[:, choice, 0], truth[:, mask, 0])
+
+
+def test_wrong_indexes(path):
+    file = h5.File(path)
+    cube = file["cube"]
+    for key in [
+        40,
+        -41,
+        [3, 40],
+        (0, 0, 0, 0),
+        (..., ...),
+        ([1], [2]),
+        [True, False],
+        (0, torch.zeros(2, 2, dtype=int)),
+    ]:
+        with pytest.raises(IndexError):
+            cube[key]
+    for key in [1.5, None, True, [1.5], slice(1.5), {}, torch.tensor([0.5])]:
+        with pytest.raises(TypeError):
+            cube[key]
+    with pytest.raises(ValueError, match="step"):
+        cube[::-1]
+    for name in ["x", 3.0, "cube/x", ""]:
+        with pytest.raises((KeyError, TypeError)):
+            file[name]
+    with pytest.raises(KeyError, match="nothing"):
+        file["table"]["nothing"]
+    with pytest.raises(TypeError):
+        len(file["scalar"])
+    assert file.get("nothing") is None and "nothing" not in file and "group/cube" in file
+
+
+def test_other_types(path):
+    file = h5.File(path)
+    truth = h5py.File(path)
+    images, wanted = file["images"], truth["images"][...]
+    same(images.read(slice(0, 9), dtype=torch.float32), wanted[:9].astype("f4"))
+    same(images.read(dtype="int64"), wanted.astype("i8"))
+    half = images.read(4, dtype=torch.bfloat16)
+    assert (
+        half.dtype == torch.bfloat16
+        and (half.float().numpy() == torch.from_numpy(wanted[4]).bfloat16().float().numpy()).all()
+    )
+    same(file["flat"].read(dtype="float32"), truth["flat"][...].astype("f4"))
+    same(file["flat"].read(dtype=np.float16), truth["flat"][...].astype("f2"))
+    with pytest.raises(ValueError, match="int8"):
+        images.read(dtype="int8")
+    with pytest.raises(ValueError):
+        file["flat"].read(dtype="int32")
+    with pytest.raises(ValueError):
+        file["names"].read(dtype="int32")
+    with pytest.raises(TypeError, match="no type"):
+        images.read(dtype="int3")
+
+
+@pytest.mark.parametrize("threads", [None, 1, 3])
+def test_into_a_tensor(path, threads):
+    truth = h5py.File(path)["cube"][...].astype("f4")
+    cube = h5.File(path)["cube"]
+    out = torch.zeros(20, 50, 60)
+    assert cube.read(slice(5, 25), out=out, threads=threads) is out
+    same(out, truth[5:25])
+    wide = torch.zeros(20, 50, 60, dtype=torch.float64)
+    same(cube.read(slice(5, 25), out=wide, threads=threads), truth[5:25].astype("f8"))
+    array = np.zeros((40, 50), "f4")
+    cube.read((..., 7), out=array)
+    same(array, truth[..., 7])
+    for wrong in (torch.zeros(3), torch.zeros(20, 60, 50), torch.zeros(20, 50, 60, dtype=torch.int32)):
+        with pytest.raises(ValueError):
+            cube.read(slice(5, 25), out=wrong)
+    with pytest.raises((ValueError, TypeError)):
+        cube.read(slice(5, 25), out=torch.zeros(60, 50, 20).T)
+    with pytest.raises((ValueError, TypeError)):
+        cube.read(slice(5, 25), out=jnp.zeros((20, 50, 60)))
+
+
+def test_boxes(path):
+    file, truth = h5.File(path), h5py.File(path)
+    cube = truth["cube"][...]
+    starts = np.random.default_rng(1).integers(0, [30, 40, 50], (25, 3))
+    boxes = file["cube"].crops(starts, (10, 9, 8))
+    same(boxes, np.stack([cube[a : a + 10, b : b + 9, c : c + 8] for a, b, c in starts]))
+    # Fewer sizes than starts: the first ones are single rows. Fewer starts than axes: the last ones are whole.
+    same(file["cube"].crops(starts, (9, 8)), np.stack([cube[a, b : b + 9, c : c + 8] for a, b, c in starts]))
+    same(
+        file["cube"].crops(starts[:, :2].tolist(), (4, 5)), np.stack([cube[a : a + 4, b : b + 5] for a, b, _ in starts])
+    )
+    out = torch.zeros(25, 9, 8, dtype=torch.float64)
+    assert file["cube"].crops(torch.from_numpy(starts), (9, 8), out=out) is out
+    with pytest.raises(IndexError):
+        file["cube"].crops([[35, 0, 0]], (10, 9, 8))
+    with pytest.raises(ValueError):
+        file["cube"].crops([[0, 0]], (10, 9, 8))
+    assert file["cube"].crops(np.zeros((0, 3), int), (2, 2, 2)).shape == (0, 2, 2, 2)
+
+
+def test_tables(path):
+    table = h5.File(path)["table"]
+    assert table.fields == ["x", "inner", "name"]
+    rows = table[[3, 1]]
+    assert rows["x"].tolist() == [3, 1] and rows["inner"]["a"].tolist() == [-3, -1] and rows["name"] == ["3", "1"]
+    assert rows["inner"]["b"].shape == (2, 3)
+    assert (
+        table["x"].shape == (50,)
+        and table["inner", 4]["a"].item() == -4
+        and table["inner/a", :3].tolist() == [0, -1, -2]
+    )
+    assert list(table[["x", "name"]]) == ["x", "name"] and table["name", 7] == "7"
+    pairs = h5.File(path)["pairs"]
+    wanted = h5py.File(path)["pairs"][...]
+    same(pairs.read(dtype="complex64"), (wanted["r"] + 1j * wanted["i"]).astype("c8"))
+    out = torch.zeros(20, 3, dtype=torch.complex128)
+    pairs.read(out=out)
+    same(out, wanted["r"] + 1j * wanted["i"])
+
+
+def test_lists_and_names(path):
+    file = h5.File(path)
+    lists = file["lists"][...]
+    assert (
+        isinstance(lists, h5.Ragged)
+        and len(lists) == 10
+        and lists[-1].tolist() == [0]
+        and lists[3].tolist() == [0, 1, 2]
+    )
+    assert [len(entry) for entry in lists] == [i % 4 for i in range(10)]
+    assert lists.to_nested().shape[0] == 10 and file["lists"][3].tolist() == [0, 1, 2]
+    with pytest.raises(IndexError):
+        lists[10]
+    assert file["names"][[99, 0]] == ["name 99", "name 0"] and file["names"][5] == "name 5"
+    assert file["colors"].labels == {"RED": 0, "BLUE": 42} and file["colors"][...].tolist() == [0, 42, 0]
+    assert file.attrs["unit"] == "m" and dict(file.attrs.items()) == {"unit": "m"} and "x" not in file.attrs
+
+
+def test_every_row(path):
+    file, truth = h5.File(path), h5py.File(path)
+    for name in ("images", "flat", "names"):
+        rows = list(file[name])
+        assert len(rows) == len(truth[name])
+        if name != "names":
+            same(torch.stack(rows), truth[name][...])
+
+
+def test_loaders(path):
+    file, truth = h5.File(path), h5py.File(path)
+    samples = h5.Samples(image=file["images"], label=file["labels"], name=file["names"], dtypes={"image": "float32"})
+    assert len(samples) == 100
+    for workers, start in ((0, None), (2, "fork"), (2, "spawn")):
+        loader = torch.utils.data.DataLoader(
+            samples, batch_size=16, shuffle=True, num_workers=workers, multiprocessing_context=start
+        )
+        seen = {}
+        for batch in loader:
+            for image, label, name in zip(batch["image"], batch["label"], batch["name"]):
+                i = int(name.split()[1])
+                seen[i] = label.item()
+                same(image, truth["images"][i].astype("f4"))
+        assert seen == {i: i % 10 for i in range(100)}
+    whole = torch.utils.data.DataLoader(samples, sampler=[[1, 5], [7, 2]], batch_size=None)
+    assert [batch["label"].tolist() for batch in whole] == [[1, 5], [7, 2]]
+    with pytest.raises(ValueError, match="length"):
+        h5.Samples(a=file["images"], b=file["flat"])
+
+
+def read_all(objects):
+    return [None if not isinstance(o, h5.Dataset) or o.fields else str(o[...]) for o in objects]
+
+
+def test_pickles_processes_and_threads(path):
+    file = h5.File(path)
+    objects = [file, file["cube"], file["names"], file["group/images"]]
+    again = pickle.loads(pickle.dumps(objects))
+    assert read_all(again) == read_all(objects)
+    for start in ("fork", "spawn"):
+        with multiprocessing.get_context(start).Pool(2) as pool:
+            assert pool.map(read_all, [objects] * 3) == [read_all(objects)] * 3
+    truth, wrong = h5py.File(path)["cube"][...], []
+
+    def work(seed):
+        dice = np.random.default_rng(seed)
+        for _ in range(50):
+            rows = dice.integers(0, 40, 5)
+            if not np.array_equal(file["cube"][rows].numpy(), truth[rows]):
+                wrong.append(rows)
+
+    threads = [threading.Thread(target=work, args=(seed,)) for seed in range(8)]
+    [thread.start() for thread in threads]
+    [thread.join() for thread in threads]
+    assert not wrong
+
+
+def test_files_that_python_reads(path):
+    import fsspec
+
+    truth = h5py.File(path)
+    fsspec.filesystem("memory").pipe("/far/file.h5", path.read_bytes())
+    sources = [
+        io.BytesIO(path.read_bytes()),
+        path.open("rb"),
+        "memory://far/file.h5",
+        fsspec.open("memory://far/file.h5").open(),
+    ]
+    for source in sources:
+        file = h5.File(source)
+        same(file["cube"][[3, 1], 5:9], truth["cube"][[1, 3], 5:9][::-1])
+        same(file["images"][...], truth["images"][...])
+        assert file["names"][3] == "name 3" and file.attrs["unit"] == "m"
+    again = pickle.loads(pickle.dumps(h5.File("memory://far/file.h5")["flat"]))
+    same(again[...], truth["flat"][...])
+
+
+def test_wrong_files(tmp_path, path):
+    with pytest.raises(FileNotFoundError):
+        h5.File(tmp_path / "nothing.h5")
+    with pytest.raises(OSError):
+        h5.File(tmp_path)
+    (tmp_path / "text.h5").write_text("This is no HDF5 file. " * 100)
+    with pytest.raises(OSError, match="not an HDF5 file"):
+        h5.File(tmp_path / "text.h5")
+    (tmp_path / "empty.h5").write_bytes(b"")
+    with pytest.raises(OSError):
+        h5.File(tmp_path / "empty.h5")
+    data = path.read_bytes()
+    (tmp_path / "half.h5").write_bytes(data[: len(data) // 2])
+    with pytest.raises(OSError, match="missing"):
+        h5.File(tmp_path / "half.h5")
+    with pytest.raises(ValueError, match="tensorflow"):
+        h5.File(path, "tensorflow")
+
+
+def test_a_file_that_is_being_written(tmp_path):
+    path = tmp_path / "file.h5"
+    with h5py.File(path, "w", libver="latest") as file:
+        dataset = file.create_dataset("x", (0,), "i4", chunks=(10,), maxshape=(None,))
+        file.swmr_mode = True
+        for end in (10, 25):
+            dataset.resize((end,))
+            dataset[...] = np.arange(end)
+            dataset.flush()
+            with pytest.raises(OSError, match="write"):
+                h5.File(path)
+            assert h5.File(path, while_written=True)["x"][...].tolist() == list(range(end))
+    assert h5.File(path)["x"].shape == (25,)
+
+
+def test_without_numpy(path):
+    code = """
+import sys
+sys.modules["numpy"] = None
+import torch, torchhdf5 as h5
+file = h5.File(sys.argv[1])
+assert file["cube"][[3, 1], 5:9].shape == (2, 4, 60)
+assert file["images"].read(slice(0, 4), dtype=torch.float32).dtype == torch.float32
+assert file["images"].crops([[0, 1, 2]], (5, 5)).shape == (1, 5, 5)
+assert file["cube"][torch.tensor([1, 2])].shape == (2, 50, 60)
+assert file["names"][:2] == ["name 0", "name 1"] and file.attrs["unit"] == "m"
+out = torch.zeros(300, 7, dtype=torch.float64)
+file["flat"].read(out=out)
+assert len(h5.Samples(a=file["images"])[3]) == 1
+assert h5.File(sys.argv[1], None)["cube"][0].shape == (50, 60)
+"""
+    subprocess.run([sys.executable, "-W", "ignore", "-c", code, str(path)], check=True)

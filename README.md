@@ -6,16 +6,16 @@ needs neither the HDF5 library nor NumPy.
 ```python
 import torchhdf5 as h5
 
-file = h5.File("data.h5")              # or h5.File("data.h5", "jax")
-file.keys()                            # ['images', 'labels']
-images = file["images"]                # nothing is read yet
-images.shape, images.dtype             # (60000, 28, 28), torch.uint8
-images.attrs["units"]                  # plain values of Python
+file = h5.File("data.h5")  # or h5.File("data.h5", "jax")
+file.keys()  # ['images', 'labels']
+images = file["images"]  # nothing is read yet
+images.shape, images.dtype  # (60000, 28, 28), torch.uint8
+images.attrs["units"]  # plain values of Python
 
-images[:32]                            # a tensor
-images[[7, 3, 3, 9]]                   # rows in any order, also twice
+images[:32]  # a tensor
+images[[7, 3, 3, 9]]  # rows in any order, also twice
 images.read([7, 3, 9], dtype="float32")
-images.read(slice(0, 64), out=batch)   # into a tensor that is there already
+images.read(slice(0, 64), out=batch)  # into a tensor that is there already
 images.crops([[0, 5, 5], [8, 2, 0]], (20, 20))  # one box of 20 x 20 for each row of starts
 ```
 

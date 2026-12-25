@@ -4,7 +4,7 @@ use bolide_base::DType;
 use bolide_base::python::View;
 use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyEllipsis, PyList, PySlice, PyString, PyTuple};
+use pyo3::types::{PyBool, PyEllipsis, PyList, PySequence, PySlice, PyString, PyTuple};
 
 use crate::{Axis, Request};
 
@@ -129,7 +129,12 @@ fn list(pick: &Bound<'_, PyAny>, length: u64, axis: usize) -> PyResult<Axis> {
             tensor(&view)?
         }
     } else {
-        pick.try_iter().map_err(|_| wrong())?.map(|item| whole(&item?)?.ok_or_else(wrong)).collect::<PyResult<_>>()?
+        pick.cast::<PySequence>()
+            .map_err(|_| wrong())?
+            .try_iter()
+            .map_err(|_| wrong())?
+            .map(|item| whole(&item?)?.ok_or_else(wrong))
+            .collect::<PyResult<_>>()?
     };
     let places = numbers.into_iter().map(|number| inside(number, length, axis)).collect::<PyResult<Vec<_>>>()?;
     Ok(Axis::of(&places))

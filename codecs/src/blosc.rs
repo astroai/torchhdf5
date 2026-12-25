@@ -1,5 +1,10 @@
 //! The formats of Blosc 1 and Blosc 2: blocks that are shuffled and then packed with a codec, several streams each.
 
+use std::cell::RefCell;
+use std::ops::Range;
+
+use bolide_base::pool;
+
 use crate::{Decoder, Result, damaged, lz, shuffle, unsupported};
 
 const SHUFFLED: u8 = 1;
@@ -8,6 +13,8 @@ const BITS_SHUFFLED: u8 = 4;
 const IS_ONE_STREAM: u8 = 16;
 /// Blosc 1 splits a block only if each of its streams has so many bytes.
 const LEAST_STREAM: usize = 128;
+/// Smaller chunks are done before another thread is awake.
+const FOR_THREADS: usize = 256 << 10;
 
 /// Takes the first bytes away.
 fn next<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
@@ -37,19 +44,34 @@ struct Head {
     len: usize,
 }
 
+/// Whether somebody wants any of these bytes of a chunk.
+type Wanted<'a> = &'a (dyn Fn(Range<usize>) -> bool + Sync);
+
 impl Decoder {
     /// One chunk of Blosc 1 or 2, which says itself which codec and which filters it needs.
     pub fn blosc(&mut self, packed: &[u8], out: &mut [u8]) -> Result<usize> {
-        undo(packed, out, self)
+        undo(packed, out, self, 1, &|_| true)
+    }
+
+    /// Only the blocks of such a chunk with bytes that somebody wants, on up to so many threads. The rest of `out` keeps
+    /// what is in it, or not.
+    pub fn blosc_parts(
+        &mut self,
+        packed: &[u8],
+        out: &mut [u8],
+        threads: usize,
+        wanted: &(dyn Fn(Range<usize>) -> bool + Sync),
+    ) -> Result<usize> {
+        undo(packed, out, self, threads, wanted)
     }
 
     /// A chunk, or a whole file of Blosc 2 with one chunk in it.
-    pub fn blosc_file(&mut self, packed: &[u8], out: &mut [u8]) -> Result<usize> {
-        undo_file(packed, out, self)
+    pub fn blosc_file(&mut self, packed: &[u8], out: &mut [u8], threads: usize) -> Result<usize> {
+        undo_file(packed, out, self, threads)
     }
 }
 
-fn undo(packed: &[u8], out: &mut [u8], decoder: &mut Decoder) -> Result<usize> {
+fn undo(packed: &[u8], out: &mut [u8], decoder: &mut Decoder, threads: usize, wanted: Wanted<'_>) -> Result<usize> {
     let mut rest = packed;
     let head = next(&mut rest, 4)?;
     let (version, flags, size) = (head[0], head[2], usize::from(head[3]));
@@ -104,22 +126,47 @@ fn undo(packed: &[u8], out: &mut [u8], decoder: &mut Decoder) -> Result<usize> {
         return damaged("blosc has impossible sizes");
     }
     let Some(mut starts) = packed[..len].get(head.len..) else { return damaged("a chunk ends too early") };
-    let mut buffers = [std::mem::take(&mut decoder.sorted), std::mem::take(&mut decoder.room)];
-    for out in out.chunks_mut(block) {
+    let has_differences = head.filters.iter().any(|filter| filter.0 == 3);
+    let mut blocks = vec![];
+    let mut first = None;
+    for (i, out) in out.chunks_mut(block).enumerate() {
         let start = u32(&mut starts)? as usize;
         let Some(streams) = packed[..len].get(start..) else { return damaged("a block of blosc is not there") };
-        head.undo_block(streams, out, &mut buffers, decoder)?;
+        if i == 0 && has_differences {
+            // The others say how they differ from this one.
+            head.undo_block(streams, out, None, decoder)?;
+            first = Some(&*out);
+        } else if wanted(i * block..i * block + out.len()) {
+            blocks.push((streams, out));
+        }
     }
-    [decoder.sorted, decoder.room] = buffers;
+    let threads = if all < FOR_THREADS { 1 } else { threads };
+    if threads <= 1 {
+        blocks.into_iter().try_for_each(|(streams, out)| head.undo_block(streams, out, first, decoder))?;
+        return Ok(all);
+    }
+    thread_local!(static OWN: RefCell<Decoder> = RefCell::default());
+    pool::run_each(blocks, threads, |(streams, out)| {
+        OWN.with_borrow_mut(|decoder| head.undo_block(streams, out, first, decoder))
+    })?;
     Ok(all)
 }
 
 impl Head {
-    fn undo_block(
+    /// `first` is the first block of the chunk, if the others only say how they differ from it.
+    fn undo_block(&self, packed: &[u8], out: &mut [u8], first: Option<&[u8]>, decoder: &mut Decoder) -> Result<()> {
+        let mut buffers = [std::mem::take(&mut decoder.sorted), std::mem::take(&mut decoder.room)];
+        let done = self.undo_with(packed, out, first, &mut buffers, decoder);
+        [decoder.sorted, decoder.room] = buffers;
+        done
+    }
+
+    fn undo_with(
         &self,
         packed: &[u8],
         out: &mut [u8],
-        buffers: &mut [Vec<u8>; 2],
+        first: Option<&[u8]>,
+        [sorted, room]: &mut [Vec<u8>; 2],
         decoder: &mut Decoder,
     ) -> Result<()> {
         let is_last = out.len() < self.block;
@@ -128,10 +175,15 @@ impl Head {
         if !out.len().is_multiple_of(streams) {
             return damaged("a block of blosc cannot be split");
         }
-        let [sorted, room] = buffers;
+        let filters = self.filters_of(out.len())?;
+        // Each filter that sorts takes the bytes from one place to the other, and the last one has to end in `out`.
+        let mut is_out =
+            filters.iter().filter(|filter| matches!(filter, Filter::Bytes(_) | Filter::Bits)).count() % 2 == 0;
         sorted.resize(out.len(), 0);
+        let target = if is_out { &mut *out } else { &mut sorted[..] };
         let mut packed = packed;
-        for stream in sorted.chunks_exact_mut(out.len() / streams) {
+        let part = target.len() / streams;
+        for stream in target.chunks_exact_mut(part) {
             let len = u32(&mut packed)? as i32;
             if self.is_new && len == 0 {
                 stream.fill(0);
@@ -161,39 +213,70 @@ impl Head {
                 return damaged("a stream of blosc has another size");
             }
         }
-        self.undo_filters(sorted, out, room)
-    }
-
-    fn undo_filters(&self, sorted: &mut [u8], out: &mut [u8], room: &mut Vec<u8>) -> Result<()> {
-        let mut filters = self.filters;
-        if !self.is_new {
-            let shuffles = self.flags & SHUFFLED != 0 && self.size > 1;
-            filters = [(0, 0); 6];
-            filters[0].0 = if shuffles { 1 } else { self.flags >> 2 & 1 << 1 };
-            if !shuffles && self.flags & BITS_SHUFFLED != 0 && out.len() >= self.size {
-                filters[0].0 = 2;
-            }
-        }
-        for (filter, param) in filters.into_iter().rev() {
+        for filter in filters {
+            let (from, to) = if is_out { (&mut *out, &mut sorted[..]) } else { (&mut sorted[..], &mut *out) };
             match filter {
-                // Filter 4 has made the numbers less precise, which cannot be undone.
-                0 | 4 => continue,
-                1 => {
-                    let size = if param == 0 { self.size } else { param.into() };
-                    shuffle::unshuffle(size, sorted, out)?;
+                Filter::Bytes(size) => shuffle::unshuffle(size, from, to)?,
+                Filter::Bits => shuffle::bits(self.size, from, to, room)?,
+                Filter::Differences => {
+                    self.undo_differences(from, first);
+                    continue;
                 }
-                // Until version 2 of the format, nothing was sorted if the numbers were no multiple of 8.
-                2 if self.version <= 2 && !(out.len() / self.size).is_multiple_of(8) => continue,
-                2 => {
-                    shuffle::bits(self.size, sorted, out, room)?;
-                }
-                _ => return unsupported(format!("the filter {filter} of blosc2 cannot be undone yet")),
-            }
-            sorted.copy_from_slice(out);
+            };
+            is_out = !is_out;
         }
-        out.copy_from_slice(sorted);
         Ok(())
     }
+
+    /// What has to be undone for a block of this length, one after the other.
+    fn filters_of(&self, len: usize) -> Result<Vec<Filter>> {
+        let has_bits = |rest: usize| self.size > 0 && len / self.size >= 1 && rest == 0;
+        // Until version 2 of the format, bits were not sorted if the numbers were no multiple of 8.
+        let rest = if self.version <= 2 { len / self.size % 8 } else { 0 };
+        if !self.is_new {
+            return Ok(if self.flags & SHUFFLED != 0 && self.size > 1 {
+                vec![Filter::Bytes(self.size)]
+            } else if self.flags & BITS_SHUFFLED != 0 && has_bits(rest) {
+                vec![Filter::Bits]
+            } else {
+                vec![]
+            });
+        }
+        let mut filters = vec![];
+        for &(filter, param) in self.filters.iter().rev() {
+            match filter {
+                // Filter 4 has made the numbers less precise, which cannot be undone.
+                0 | 4 => {}
+                1 => filters.push(Filter::Bytes(if param == 0 { self.size } else { param.into() })),
+                2 if rest == 0 => filters.push(Filter::Bits),
+                2 => {}
+                3 => filters.push(Filter::Differences),
+                _ => return unsupported(format!("the filter {filter} of blosc2 cannot be undone yet")),
+            }
+        }
+        Ok(filters)
+    }
+
+    /// The numbers of the first block say how they differ from the number before, and those of the others, how they
+    /// differ from the same number in the first block.
+    fn undo_differences(&self, block: &mut [u8], first: Option<&[u8]>) {
+        let size = match self.size {
+            size @ (1 | 2 | 4) => size,
+            size if size % 8 == 0 => 8,
+            _ => 1,
+        };
+        let len = block.len() / size * size;
+        match first {
+            Some(first) => block[..len].iter_mut().zip(first).for_each(|(byte, other)| *byte ^= other),
+            None => (size..len).for_each(|i| block[i] ^= block[i - size]),
+        }
+    }
+}
+
+enum Filter {
+    Bytes(usize),
+    Bits,
+    Differences,
 }
 
 /// The codec that blosc brings along.
@@ -242,10 +325,10 @@ fn blosclz(packed: &[u8], out: &mut [u8]) -> Result<usize> {
     }
 }
 
-fn undo_file(packed: &[u8], out: &mut [u8], decoder: &mut Decoder) -> Result<usize> {
+fn undo_file(packed: &[u8], out: &mut [u8], decoder: &mut Decoder, threads: usize) -> Result<usize> {
     let short = || damaged("a file of blosc2 ends too early");
     if packed.get(2..10) != Some(b"b2frame\0") {
-        return undo(packed, out, decoder);
+        return undo(packed, out, decoder, threads, &|_| true);
     }
     // Its numbers have the highest byte first, and each has one byte in front that says how long it is.
     let number = |at: usize, len: usize| {
@@ -259,7 +342,7 @@ fn undo_file(packed: &[u8], out: &mut [u8], decoder: &mut Decoder) -> Result<usi
     let mut place = [0; 8];
     let index = head.checked_add(len).and_then(|at| packed.get(at..));
     let Some(index) = index else { return short() };
-    if all == 0 || undo(index, &mut place, decoder)? != 8 {
+    if all == 0 || undo(index, &mut place, decoder, 1, &|_| true)? != 8 {
         return unsupported("a chunk has a file of blosc2 with several chunks, which cannot be read yet");
     }
     if place[7] & 0x80 != 0 {
@@ -274,10 +357,10 @@ fn undo_file(packed: &[u8], out: &mut [u8], decoder: &mut Decoder) -> Result<usi
     match Blocks::find(&packed[..head.min(packed.len())]) {
         Some(blocks) => {
             let mut sorted = vec![0; out.len()];
-            let n = undo(chunk, &mut sorted, decoder)?;
+            let n = undo(chunk, &mut sorted, decoder, threads, &|_| true)?;
             blocks.put(&sorted[..n], out)
         }
-        None => undo(chunk, out, decoder),
+        None => undo(chunk, out, decoder, threads, &|_| true),
     }
 }
 

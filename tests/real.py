@@ -20,14 +20,14 @@ FILES = [
     ),
     (
         "goes16.nc",
-        "https://noaa-goes16.s3.amazonaws.com/ABI-L2-CMIPF/2024/180/18/OR_ABI-L2-CMIPF-M6C01_G16_s20241801800209_e20241801809517_c20241801809586.nc",  # noqa: E501
+        "https://noaa-goes16.s3.amazonaws.com/ABI-L2-CMIPF/2024/180/18/OR_ABI-L2-CMIPF-M6C01_G16_s20241801800209_e20241801809517_c20241801809586.nc",
         89558228,
         "5d031a0c57f1d8697462dedce254157bfff9f1cc410de8d8e6b138282683829d",
         "weather satellite: a large image in small chunks, shuffle and gzip",
     ),
     (
         "oisst.nc",
-        "https://www.ncei.noaa.gov/data/sea-surface-temperature-optimum-interpolation/v2.1/access/avhrr/202401/oisst-avhrr-v02r01.20240101.nc",  # noqa: E501
+        "https://www.ncei.noaa.gov/data/sea-surface-temperature-optimum-interpolation/v2.1/access/avhrr/202401/oisst-avhrr-v02r01.20240101.nc",
         1528923,
         "fd2f772cbe1633b20ab0c53ed76b874406f933bbd97062d611827c5d8a73bc4c",
         "sea temperature: netCDF-4 with dimensions",
@@ -48,7 +48,7 @@ FILES = [
     ),
     (
         "mobilenet.h5",
-        "https://storage.googleapis.com/tensorflow/keras-applications/mobilenet_v2/mobilenet_v2_weights_tf_dim_ordering_tf_kernels_1.0_224.h5",  # noqa: E501
+        "https://storage.googleapis.com/tensorflow/keras-applications/mobilenet_v2/mobilenet_v2_weights_tf_dim_ordering_tf_kernels_1.0_224.h5",
         14536120,
         "3e195a2857356cfc092cbbb460beb2a5bce279015d7792598b8d3d9e451902e3",
         "weights of a neural network: many small datasets",

@@ -8,6 +8,7 @@ import sys
 
 import h5py
 import numpy as np
+
 import torchhdf5 as h5
 
 try:
@@ -128,7 +129,9 @@ def numbers(ours, theirs, where):
     if not wrong.any():
         return None
     place = tuple(np.argwhere(wrong)[0])
-    return f"{where}: {wrong.sum()} of {wrong.size} differ, the first at {place}: {ours[place]!r}, not {theirs[place]!r}"
+    return (
+        f"{where}: {wrong.sum()} of {wrong.size} differ, the first at {place}: {ours[place]!r}, not {theirs[place]!r}"
+    )
 
 
 def flat(lists, depth):
@@ -170,7 +173,13 @@ def theirs_at(dataset, key):
     """h5py wants lists that are sorted and have nothing twice."""
     lists = [axis for axis, pick in enumerate(key) if isinstance(pick, list)]
     if not lists:
-        return dataset[key]
+        value = dataset[key]
+        if h5py.check_vlen_dtype(dataset.dtype) is not None and all(isinstance(pick, int) for pick in key):
+            # A list on its own should not look like an array of lists.
+            one = np.empty((), object)
+            one[()] = value
+            return one if key or dataset.shape == () else value
+        return value
     axis = lists[0]
     places = sorted(set(key[axis]))
     value = dataset[key[:axis] + (places,) + key[axis + 1 :]]
@@ -188,6 +197,7 @@ GAPS = [
     "Unknown reference type",
     "Insufficient precision",
     "cannot reshape array",
+    "src and dest dataspaces have different number of elements",
 ]
 
 
@@ -261,11 +271,11 @@ def compare_attributes(ours, theirs, file):
     return found
 
 
-def compare(path, seed=0, **options):
-    """Everything in which we differ from h5py for this file."""
+def compare(path, seed=0, against=None, **options):
+    """Everything in which we differ from h5py for this file, or from what h5py finds in another one."""
     dice = random.Random(seed)
     try:
-        theirs = h5py.File(path, "r")
+        theirs = h5py.File(against or path, "r")
     except Exception as error:
         try:
             h5.File(path, "numpy", **options)

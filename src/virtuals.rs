@@ -138,10 +138,12 @@ impl Mapping {
         // Axes of length 1 can be on one side only. All others have to be the same, one by one.
         let long = |slabs: &[Slab]| (0..slabs.len()).partition::<Vec<_>, _>(|&axis| slabs[axis].plan() != Some(1));
         let ((here_long, here_short), (source_long, source_short)) = (long(&here), long(&source));
-        // A dataset can be shorter than what was planned for it. Then what is missing has the fill value.
-        let is_open = self.source == Selection::All || self.here == Selection::All;
-        let fits = |(&one, &other): (&usize, &usize)| is_open || here[one].plan() == source[other].plan();
-        if here_long.len() != source_long.len() || !here_long.iter().zip(&source_long).all(fits) {
+        let fits = |(i, (&one, &other)): (usize, (&usize, &usize))| {
+            // The other dataset may have grown since, on its first axis. Its new elements have no place here.
+            let has_grown = i == 0 && self.source == Selection::All && source[other].plan() > here[one].plan();
+            here[one].plan() == source[other].plan() || has_grown
+        };
+        if here_long.len() != source_long.len() || !here_long.iter().zip(&source_long).enumerate().all(fits) {
             return unsupported("a part of a virtual dataset has another shape than the data for it");
         }
         let mut requests = vec![Request {
