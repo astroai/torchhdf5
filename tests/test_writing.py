@@ -1,0 +1,314 @@
+"""Files that this library writes, read by h5py and by this library."""
+
+import os
+import random
+
+import h5py
+import hdf5plugin  # noqa: F401
+import jax
+import numpy as np
+import pytest
+import torch
+
+import torchhdf5 as h5
+from compare import compare
+
+WAYS = [
+    {},
+    {"chunks": True},
+    {"compression": "gzip"},
+    {"compression": "gzip", "level": 9, "shuffle": False},
+    {"compression": "zstd"},
+    {"compression": "lz4"},
+    {"chunks": 3, "shuffle": True},
+]
+
+
+def same(path):
+    """This library and h5py find the same in it, and no error."""
+    assert [found for found in compare(path) if "NumPy has no bfloat16" not in found] == []
+
+
+def test_types(tmp_path):
+    path = tmp_path / "file.h5"
+    dice = np.random.default_rng(0)
+    tensors = {}
+    for name in "bool uint8 int8 uint16 int16 uint32 int32 uint64 int64 float16 bfloat16 float32 float64".split():
+        tensors[name] = torch.from_numpy(dice.integers(0, 100, (7, 5, 9))).to(getattr(torch, name))
+    for name in ("complex64", "complex128"):
+        tensors[name] = torch.randn(7, 5, 9, dtype=getattr(torch, name))
+    with h5.Writer(path) as file:
+        for i, how in enumerate(WAYS):
+            file.write(f"way {i}", tensors, **how)
+    ours = h5.File(path)
+    with h5py.File(path) as theirs:
+        for i, how in enumerate(WAYS):
+            for name, tensor in tensors.items():
+                read = ours[f"way {i}/{name}"]
+                assert torch.equal(read[...], tensor) and read.dtype == tensor.dtype
+                expected = tensor.float() if name == "bfloat16" else tensor
+                data = theirs[f"way {i}/{name}"]
+                np.testing.assert_array_equal(data[...], expected.numpy())
+                assert data.dtype == expected.numpy().dtype
+                assert (data.chunks is None) == (how == {})
+    same(path)
+
+
+def test_shapes(tmp_path):
+    """Chunks of any shape, also those that do not fill the last ones."""
+    path = tmp_path / "file.h5"
+    dice = random.Random(0)
+    arrays = {}
+    with h5.Writer(path, threads=3) as file:
+        for i in range(150):
+            shape = [dice.randrange(1, 12) for _ in range(dice.randrange(1, 5))]
+            arrays[str(i)] = np.random.default_rng(i).integers(0, 9, shape).astype(dice.choice(["i2", "f8", "u1"]))
+            chunks = tuple(dice.randrange(1, 14) for _ in shape)
+            file.write(str(i), arrays[str(i)], chunks=chunks, compression=dice.choice([None, "gzip", "lz4", "zstd"]))
+        for name, shape in {"scalar": (), "none": (0,), "nothing": (3, 0, 2)}.items():
+            arrays[name] = np.ones(shape)
+            file.write(name, arrays[name], compression="gzip")
+    with h5py.File(path) as file:
+        for name, array in arrays.items():
+            np.testing.assert_array_equal(file[name][()], array)
+    same(path)
+
+
+def test_memory_of_every_kind(tmp_path):
+    path = tmp_path / "file.h5"
+    whole = np.arange(120.0).reshape(4, 5, 6)
+    things = {
+        "jax": jax.numpy.asarray(whole, "float32"),
+        "every other": whole[::2, ::-1, 1:4],
+        "fortran": np.asfortranarray(whole),
+        "another order": whole.astype(">f4"),
+        "turned": torch.from_numpy(whole).permute(2, 0, 1),
+        "gradients": torch.from_numpy(whole).requires_grad_(),
+        "conjugate": torch.complex(torch.ones(3), torch.ones(3)).conj(),
+        "read only": np.broadcast_to(np.float32(5), (3, 3)),
+        "one number": np.float32(1.5),
+        "array of the library": h5.File,
+    }
+    with h5.Writer(tmp_path / "first.h5") as file:
+        file["x"] = whole
+    things["array of the library"] = h5.File(tmp_path / "first.h5", None)["x"][...]
+    h5.save(path, things)
+    with h5py.File(path) as file:
+        for name, thing in things.items():
+            if isinstance(thing, torch.Tensor):
+                thing = thing.detach().resolve_conj().numpy()
+            elif isinstance(thing, h5.Array):
+                thing = whole
+            np.testing.assert_array_equal(file[name][()], thing)
+
+
+def test_plain_values(tmp_path):
+    path = tmp_path / "file.h5"
+    values = {
+        "whole": 5,
+        "large": 2**64 - 1,
+        "float": 1.5,
+        "yes": True,
+        "complex": 1 + 2j,
+        "text": "Größe",
+        "empty": "",
+        "texts": ["a", "", "bcd"],
+        "square": [["a", "b"], ["c", "dddd"]],
+        "uneven": ["x" * 5000, *["y"] * 50, ""],
+        "numbers": [[1, 2], [3, 4]],
+        "mixed": [1, 2.5],
+        "from numpy": np.array(["one", "zwei"]),
+        "scalars": [np.int64(3), torch.tensor(4)],
+        "nothing": None,
+    }
+    h5.save(path, {"data": values}, attrs=values)
+    file = h5.File(path)
+    expected = values | {"from numpy": ["one", "zwei"], "scalars": [3, 4]}
+    assert file.attrs.items() == list(expected.items())
+    for name, value in expected.items():
+        read = file["data"][name][...]
+        assert (read.tolist() if isinstance(read, torch.Tensor) else read) == value, name
+    with h5py.File(path) as theirs:
+        assert theirs.attrs["text"] == "Größe" and theirs.attrs["texts"].tolist() == ["a", "", "bcd"]
+        assert theirs["data/uneven"].asstr()[()].tolist() == values["uneven"]
+        assert theirs["data/texts"].asstr()[()].tolist() == values["texts"]
+    same(path)
+
+
+def test_lists_of_different_lengths(tmp_path):
+    path, again = tmp_path / "file.h5", tmp_path / "again.h5"
+    lists = [np.arange(n, dtype="f4") for n in (3, 0, 40_000, 1)]
+    with h5py.File(path, "w") as file:
+        data = file.create_dataset("lists", (4,), h5py.vlen_dtype("f4"))
+        for i, some in enumerate(lists):
+            data[i] = some
+    ragged = h5.File(path)["lists"][...]
+    many = h5.Ragged(torch.arange(200_000), torch.arange(200_001), (200_000,))
+    with h5.Writer(again) as file:
+        file["lists"] = ragged
+        file.write("many", many, compression="gzip")
+    with h5py.File(again) as file:
+        assert all(np.array_equal(one, other) for one, other in zip(file["lists"][()], lists, strict=True))
+        assert [some.tolist() for some in file["many"][199_990:]] == [[i] for i in range(199_990, 200_000)]
+    assert torch.equal(h5.File(again)["many"][...].values, many.values)
+
+
+@pytest.mark.parametrize("how", WAYS)
+def test_rows_that_come_later(tmp_path, how):
+    path = tmp_path / "file.h5"
+    dice = random.Random(1)
+    batches = [torch.randint(0, 99, (dice.choice([0, 1, 2, 7, 40]), 11, 3), dtype=torch.int16) for _ in range(60)]
+    with h5.Writer(path) as file:
+        for i, batch in enumerate(batches):
+            file.append("group/rows", batch, **how)
+            file.append("names", [f"{i} {j}" for j in range(len(batch))], **how)
+            file.append("one by one", torch.tensor([i]), chunks=7)
+        file.set_attrs("group/rows", {"unit": "s"})
+    expected = torch.cat(batches)
+    assert torch.equal(h5.File(path)["group/rows"][...], expected)
+    with h5py.File(path) as file:
+        assert file["group/rows"].maxshape == (None, 11, 3) and file["group/rows"].attrs["unit"] == "s"
+        np.testing.assert_array_equal(file["group/rows"][...], expected.numpy())
+        assert file["one by one"][...].tolist() == list(range(60))
+        assert file["names"].asstr()[...].tolist() == [f"{i} {j}" for i, b in enumerate(batches) for j in range(len(b))]
+    same(path)
+
+
+def test_many_names_and_chunks(tmp_path):
+    """More links than a list has, and an index with several levels."""
+    path = tmp_path / "file.h5"
+    names = [f"name {i * 7919 % 5000}" for i in range(5000)]
+    with h5.Writer(path) as file:
+        file.group("empty", {"a": 1})
+        for i, name in enumerate(names):
+            file[f"many/{name}"] = i
+        for i in range(1024):
+            file[f"listed/{1024 - i}"] = i
+        file.write("chunks", torch.arange(300_000).reshape(-1, 3), chunks=(5, 2))
+    ours = h5.File(path)
+    assert list(ours["many"]) == sorted(names) and list(ours["listed"]) == [str(1024 - i) for i in range(1024)]
+    assert all(ours["many"][name][...] == i for i, name in enumerate(names))
+    assert torch.equal(ours["chunks"][...], torch.arange(300_000).reshape(-1, 3))
+    with h5py.File(path) as file:
+        assert list(file["many"]) == sorted(names) and len(file["listed"]) == 1024 and len(file["empty"]) == 0
+        assert all(file["many"][name][()] == i for i, name in enumerate(names))
+        assert file["listed/1"][()] == 1023 and file["empty"].attrs["a"] == 1
+        np.testing.assert_array_equal(file["chunks"][...], np.arange(300_000).reshape(-1, 3))
+
+
+def test_that_h5py_can_go_on(tmp_path):
+    """The library of the HDF Group finds everything where it needs it to change the file."""
+    path = tmp_path / "file.h5"
+    with h5.Writer(path) as file:
+        file.append("rows", torch.arange(3000).reshape(1000, 3), chunks=(2, 3), compression="gzip")
+        file.write("fixed", torch.arange(5000), chunks=10)
+        for i in range(2000):
+            file[f"many/{i}"] = i
+            if i < 20:
+                file[f"few/{i}"] = i
+        file.set_attrs("rows", {f"a{i}": i for i in range(7)})
+    with h5py.File(path, "r+") as file:
+        rows = file["rows"]
+        rows.resize(5000, axis=0)
+        rows[1000:] = np.arange(3000, 15000).reshape(4000, 3)
+        rows[10:12] = 0
+        for i in range(30):
+            rows.attrs[f"b{i}"] = i
+            file.attrs[f"c{i}"] = [i]
+        file["fixed"][::7] = -1
+        for group in ("many", "few", "/"):
+            for i in range(300):
+                file[group][f"new {i}"] = i
+        for i in range(0, 2000, 3):
+            del file[f"many/{i}"]
+        del file["few/5"]
+    expected = np.arange(15000).reshape(5000, 3)
+    expected[10:12] = 0
+    file = h5.File(path)
+    np.testing.assert_array_equal(file["rows"][...].numpy(), expected)
+    assert dict(file["rows"].attrs.items()) == {f"a{i}": i for i in range(7)} | {f"b{i}": i for i in range(30)}
+    assert len(file["many"]) == 2000 - 667 + 300 and len(file["few"]) == 319 and file["many/1"][...] == 1
+    assert (file["fixed"][...][::7] == -1).all()
+    same(path)
+
+
+def test_a_file_that_nobody_wants(tmp_path):
+    path = tmp_path / "file.h5"
+    with pytest.raises(RuntimeError, match="stop"), h5.Writer(path) as file:
+        file["x"] = torch.ones(5)
+        raise RuntimeError("stop")
+    assert os.listdir(tmp_path) == []
+    file = h5.Writer(path)
+    file["x"] = 1
+    assert not path.exists() and len(os.listdir(tmp_path)) == 1
+    del file
+    assert os.listdir(tmp_path) == []
+    h5.save(path, {"x": 1})
+    before = path.read_bytes()
+    with pytest.raises(OSError, match="exists"):
+        h5.Writer(path)
+    # Another program can be quicker.
+    path.unlink()
+    file = h5.Writer(path)
+    path.write_bytes(before)
+    with pytest.raises(OSError, match="exists"):
+        file.close()
+    with h5.Writer(path, replace=True) as file:
+        file["x"] = 2
+        assert h5.File(path)["x"][...] == 1
+    assert h5.File(path)["x"][...] == 2 and os.listdir(tmp_path) == ["file.h5"]
+    with pytest.raises(FileNotFoundError):
+        h5.Writer(tmp_path / "nowhere" / "file.h5")
+    with pytest.raises(ValueError, match="folder"):
+        h5.Writer(tmp_path, replace=True)
+
+
+def test_the_same_bytes(tmp_path):
+    """Nothing in a file depends on the time, or on which thread was first."""
+    for i in range(3):
+        with h5.Writer(tmp_path / str(i), threads=[1, 4, None][i]) as file:
+            file.write("x", torch.arange(1_000_000) % 1000, compression="zstd", chunks=5000)
+    assert len({(tmp_path / str(i)).read_bytes() for i in range(3)}) == 1
+
+
+def test_wrong_calls(tmp_path):
+    path = tmp_path / "file.h5"
+    file = h5.Writer(path)
+    file["group/x"] = torch.ones(4, 3)
+    file.append("rows", torch.ones(4, 3))
+    wrong = [
+        (ValueError, "already", lambda: file.write("group/x", 1)),
+        (ValueError, "already", lambda: file.write("group", 1)),
+        (ValueError, "through a dataset", lambda: file.write("group/x/y", 1)),
+        (ValueError, "no name", lambda: file.write("a\0b", 1)),
+        (ValueError, "no name", lambda: file.write("", 1)),
+        (ValueError, "zero in it", lambda: file.write("a", "b\0c")),
+        (ValueError, "do not fit", lambda: file.write("a", torch.ones(4, 3), chunks=(2,))),
+        (ValueError, "do not fit", lambda: file.write("a", torch.ones(4, 3), chunks=(2, 0))),
+        (ValueError, "no compression", lambda: file.write("a", torch.ones(4), compression="zip")),
+        (ValueError, "level", lambda: file.write("a", torch.ones(4), compression="gzip", level=10)),
+        (ValueError, "level", lambda: file.write("a", torch.ones(4), compression="zstd", level=99)),
+        (ValueError, "level", lambda: file.write("a", torch.ones(4), level=3)),
+        (ValueError, "different lengths", lambda: file.write("a", [[1], [1, 2]])),
+        (ValueError, "different lengths", lambda: file.write("a", [1, [2]])),
+        (TypeError, "stack", lambda: file.write("a", [torch.ones(2), torch.ones(2)])),
+        (TypeError, "int and str", lambda: file.write("a", [1, "b"])),
+        (TypeError, None, lambda: file.write("a", object())),
+        (TypeError, "no name", lambda: file.write("a", {1: 2})),
+        (ValueError, "type and the shape", lambda: file.append("rows", torch.ones(4, 2))),
+        (ValueError, "type and the shape", lambda: file.append("rows", torch.ones(4, 3, dtype=int))),
+        (ValueError, "cannot grow", lambda: file.append("group/x", torch.ones(4, 3))),
+        (ValueError, "is a group", lambda: file.append("group", torch.ones(4, 3))),
+        (ValueError, "axis", lambda: file.append("a", torch.tensor(1))),
+        (ValueError, "no nothing", lambda: file.set_attrs("nothing", {"a": 1})),
+        (ValueError, "64 KB", lambda: file.set_attrs("/", {"a": torch.ones(20_000)})),
+    ]
+    for error, text, call in wrong:
+        with pytest.raises(error, match=text):
+            call()
+    file.close()
+    file.close()
+    with pytest.raises(ValueError, match="closed"):
+        file["y"] = 1
+    assert "closed" in repr(file)
+    assert sorted(name for name, _ in h5.File(path).walk()) == ["a", "group", "group/x", "rows"]

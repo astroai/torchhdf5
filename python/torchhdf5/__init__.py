@@ -1,4 +1,4 @@
-"""Reads HDF5 files straight into tensors of PyTorch and JAX, without NumPy and without the HDF5 library.
+"""Reads HDF5 files straight into tensors of PyTorch and JAX, and writes them, without NumPy and without the HDF5 library.
 
 >>> import torchhdf5 as h5
 >>> file = h5.File("data.h5")
@@ -7,11 +7,13 @@
 >>> images = file["images"]          # nothing is read yet
 >>> images[0:32]                     # a tensor
 >>> images.read([7, 3, 9], dtype="float32")
+>>> h5.save("new.h5", {"images": tensor, "names": ["one", "two"]}, compression="gzip")
 """
 
-from ._native import Array, Attributes, Dataset, File, Group, Reference
+from ._native import Array, Attributes, Dataset, File, Group, Reference, Writer
 from .ragged import Ragged
 from .samples import Samples
+from .writing import save
 
-__all__ = ["Array", "Attributes", "Dataset", "File", "Group", "Ragged", "Reference", "Samples"]
+__all__ = ["Array", "Attributes", "Dataset", "File", "Group", "Ragged", "Reference", "Samples", "Writer", "save"]
 __version__ = "0.1.0"

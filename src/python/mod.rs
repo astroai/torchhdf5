@@ -2,6 +2,7 @@
 
 mod give;
 mod select;
+mod writer;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,6 +30,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyDataset>()?;
     module.add_class::<PyAttributes>()?;
     module.add_class::<Reference>()?;
+    module.add_class::<writer::PyWriter>()?;
     module.add_function(wrap_pyfunction!(_open, module)?)
 }
 

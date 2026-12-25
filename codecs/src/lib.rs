@@ -1,11 +1,12 @@
-//! Decoders for the chunks in which files keep arrays. They know nothing about any format of files.
+//! Decoders for the chunks in which files keep arrays, and encoders. They know nothing about any format of files.
 //!
-//! Each of them fills the front of `out` and says how many bytes that are. Bytes that no encoder writes are an error,
+//! Each decoder fills the front of `out` and says how many bytes that are. Bytes that no encoder writes are an error,
 //! and so are more bytes than `out` has room for. What is behind the end of `out` was never touched, and what is in it
 //! after an error can be anything.
 
 mod blosc;
 mod buffer;
+mod encode;
 mod lz;
 mod shuffle;
 #[allow(unsafe_code)]
@@ -13,6 +14,7 @@ pub mod wide;
 
 pub use bolide_base::{Error, Result};
 pub use buffer::Buffer;
+pub use encode::{Encoder, shuffle};
 pub use lz::{lz4, lzf};
 pub use shuffle::{unshuffle, unshuffle_bits};
 

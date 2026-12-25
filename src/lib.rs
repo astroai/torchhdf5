@@ -28,6 +28,7 @@ mod space;
 mod store;
 mod values;
 mod virtuals;
+mod write;
 
 pub use bolide_base::{Array, DType, Error, Result, Source};
 pub use columns::{Column, Item};
@@ -40,3 +41,4 @@ pub use space::Space;
 pub use store::{Place, Remote};
 pub use values::{Part, Pointer, Texts, Values};
 pub use virtuals::boxes;
+pub use write::{Codec, Data, Packing, Split, Writer};

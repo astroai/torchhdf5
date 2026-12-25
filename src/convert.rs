@@ -345,7 +345,7 @@ fn wide_float(float: &Float, exponent: u64, mantissa: u128) -> f64 {
 }
 
 /// Turns around the bytes of each number.
-fn swap(unit: usize, numbers: &mut [u8]) {
+pub fn swap(unit: usize, numbers: &mut [u8]) {
     match unit {
         2 => run(Swap::<2>(numbers)),
         4 => run(Swap::<4>(numbers)),
