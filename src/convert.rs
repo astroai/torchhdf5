@@ -571,6 +571,30 @@ fn cast_between(from: DType, to: DType) -> Result<Function> {
     }
 }
 
+/// Floats of 16 bits as wide ones.
+pub fn widen_all(array: &bolide_base::Array) -> Result<Vec<f64>> {
+    let mut wide = bolide_base::Array::new(DType::Float64, array.shape())?;
+    cast_between(array.dtype(), DType::Float64)?(array.bytes(), wide.bytes_mut());
+    Ok(wide.numbers().to_vec())
+}
+
+/// Whole numbers of any type, or None if these are none.
+pub fn whole_numbers(bytes: &[u8], dtype: DType) -> Option<Result<Vec<i64>>> {
+    let wide = |bytes: &[u8]| bytes.as_chunks().0.iter().map(|number| i64::from_le_bytes(*number)).collect();
+    if dtype == DType::Int64 {
+        return Some(Ok(wide(bytes)));
+    }
+    if dtype == DType::Bool {
+        return None;
+    }
+    let function = cast_between(dtype, DType::Int64).ok()?;
+    let mut out = vec![0; bytes.len() / dtype.size() * 8];
+    if !function(bytes, &mut out) {
+        return Some(argument("a number of the index is too large"));
+    }
+    Some(Ok(wide(&out)))
+}
+
 /// Copies numbers of `size` bytes that lie `step` bytes apart, one after the other.
 pub fn gather(from: &[u8], step: usize, size: usize, to: &mut [u8]) -> Result<()> {
     let count = to.len() / size;

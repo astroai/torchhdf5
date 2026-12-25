@@ -128,13 +128,22 @@ impl Column {
     }
 }
 
+/// Pairs of numbers, as two entries of an array, if the parts of an element are a real and an imaginary number.
+pub fn pairs(datatype: &Datatype) -> Option<Column> {
+    let Class::Compound(members) = &datatype.class else { return None };
+    let &Class::Integer { order, bits, is_signed } = complex(members, datatype.size)? else { return None };
+    let size = datatype.size / 2;
+    let item = Item::Number(Number { size, kind: Kind::Integer { order, bits, is_signed }, is_complex: false });
+    Some(Column { names: vec![], at: 0, axes: vec![(2, size)], item, size, labels: vec![] })
+}
+
 fn bytes() -> Kind {
     Kind::Integer { order: Order::Little, bits: Bits { at: 0, count: 8 }, is_signed: false }
 }
 
 /// The type of both parts, if an element is a complex number. The format had none of its own until version 2.0 of the
 /// library, so programs write two parts with these names.
-pub fn complex(members: &[Member], size: usize) -> Option<&Class> {
+fn complex(members: &[Member], size: usize) -> Option<&Class> {
     let [real, imaginary] = members else { return None };
     let names = [("r", "i"), ("re", "im"), ("real", "imag")];
     let is_pair = names.contains(&(real.name.as_str(), imaginary.name.as_str()))

@@ -56,6 +56,29 @@ impl Dataset {
     pub fn load_into(&self, out: &mut [u8], requests: &[Request], ask: Ask, threads: Option<usize>) -> Result<()> {
         self.read(requests, &[ask], &[Canvas::new(out)], threads)
     }
+
+    /// Reads pairs of whole numbers as complex numbers, see [`About::is_pair`](crate::About::is_pair).
+    pub fn load_pairs(
+        &self,
+        requests: &[Request],
+        shape: &[usize],
+        dtype: DType,
+        threads: Option<usize>,
+    ) -> Result<Array> {
+        let mut array = Array::new(dtype, shape)?;
+        self.load_pairs_into(array.bytes_mut(), requests, dtype, threads)?;
+        Ok(array)
+    }
+
+    pub fn load_pairs_into(
+        &self,
+        out: &mut [u8],
+        requests: &[Request],
+        dtype: DType,
+        threads: Option<usize>,
+    ) -> Result<()> {
+        self.read_pairs(requests, dtype, Canvas::new(out), threads)
+    }
 }
 
 impl Attribute {

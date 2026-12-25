@@ -18,6 +18,8 @@ mod index;
 mod layout;
 mod link;
 mod object;
+#[cfg(feature = "python")]
+pub mod python;
 mod read;
 mod space;
 mod store;

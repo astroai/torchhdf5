@@ -39,6 +39,21 @@ pub enum Axis {
 }
 
 impl Axis {
+    /// These elements, in any order and as often as somebody wants them.
+    pub fn of(elements: &[u64]) -> Axis {
+        if let [start, rest @ ..] = elements {
+            let step = rest.first().map_or(1, |next| next.saturating_sub(*start));
+            if step > 0 && elements.iter().enumerate().all(|(i, &element)| Some(element) == start.checked_add(i as u64 * step)) {
+                return Axis::Range { start: *start, step, count: elements.len() };
+            }
+        }
+        let mut list: Vec<(u64, usize)> = elements.iter().copied().zip(0..).collect();
+        if !list.is_sorted() {
+            list.sort_unstable();
+        }
+        Axis::List(list)
+    }
+
     pub fn count(&self) -> usize {
         match self {
             Axis::Range { count, .. } => *count,

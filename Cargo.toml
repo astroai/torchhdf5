@@ -1,5 +1,5 @@
 [workspace]
-members = ["codecs"]
+members = ["codecs", "module"]
 
 [package]
 name = "torchhdf5"
@@ -40,3 +40,10 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# For work on the code: nearly as fast as a release, and built in a few seconds.
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

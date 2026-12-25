@@ -6,7 +6,7 @@ use std::sync::Arc;
 use bolide_base::{DType, Source, pool};
 
 use crate::canvas::Canvas;
-use crate::columns::{Column, Item, Want};
+use crate::columns::{Column, Item, Want, pairs};
 use crate::cursor::Cursor;
 use crate::datatype::Datatype;
 use crate::error::{Result, argument, damaged, unsupported};
@@ -115,6 +115,11 @@ impl About {
             Layout::Chunked(chunks) => Some(&chunks.shape),
             _ => None,
         }
+    }
+
+    /// Whether an element is a complex number with whole parts, which no tensor has.
+    pub fn is_pair(&self) -> bool {
+        pairs(&self.datatype).is_some()
     }
 
     pub fn is_virtual(&self) -> bool {
@@ -294,17 +299,48 @@ impl Dataset {
         canvases: &[Canvas<'_>],
         threads: Option<usize>,
     ) -> Result<()> {
-        let about = &*self.about;
         let mut wants = vec![];
         for ask in asks {
-            let Some(column) = about.columns.get(ask.column) else { return argument("there is no such column") };
+            let Some(column) = self.about.columns.get(ask.column) else { return argument("there is no such column") };
             wants.push(Want::new(column, ask.dtype)?);
         }
+        if let Outside::Mappings(mappings) = &self.about.outside {
+            return self.gather(mappings, requests, asks, &wants, canvases, threads);
+        }
+        self.read_wants(requests, &wants, canvases, threads)
+    }
+
+    /// Reads pairs of whole numbers as complex numbers of this type.
+    pub(crate) fn read_pairs(
+        &self,
+        requests: &[Request],
+        dtype: DType,
+        canvas: Canvas<'_>,
+        threads: Option<usize>,
+    ) -> Result<()> {
+        let part = match dtype {
+            DType::Complex64 => DType::Float32,
+            DType::Complex128 => DType::Float64,
+            _ => return argument("pairs of numbers become complex numbers"),
+        };
+        let Some(column) = pairs(&self.about.datatype) else { return argument("these are no pairs of whole numbers") };
+        self.read_wants(requests, &[Want::new(&column, Some(part))?], &[canvas], threads)
+    }
+
+    fn read_wants(
+        &self,
+        requests: &[Request],
+        wants: &[Want],
+        canvases: &[Canvas<'_>],
+        threads: Option<usize>,
+    ) -> Result<()> {
+        let about = &*self.about;
         let store = &self.file.store;
+        let mut memory = None;
         let storage = match (&about.outside, &about.layout) {
-            (Outside::Memory(bytes), _) => return self.elements(Storage::Flat(&Memory(bytes), 0), requests, &wants, canvases, threads),
+            (Outside::Memory(bytes), _) => Storage::Flat(memory.insert(Memory(bytes)), 0),
             (Outside::Files(files), _) => Storage::Flat(files, 0),
-            (Outside::Mappings(mappings), _) => return self.gather(mappings, requests, asks, &wants, canvases, threads),
+            (Outside::Mappings(_), _) => return unsupported("pairs of whole numbers in a virtual dataset"),
             (_, Layout::Contiguous(Some(address))) => {
                 let bytes = about.space.count() * about.datatype.size as u64;
                 Storage::Flat(store.source(), store.position(*address, bytes)?)
@@ -314,7 +350,7 @@ impl Dataset {
             }
             _ => Storage::Nowhere,
         };
-        self.elements(storage, requests, &wants, canvases, threads)
+        self.elements(storage, requests, wants, canvases, threads)
     }
 
     fn elements(
