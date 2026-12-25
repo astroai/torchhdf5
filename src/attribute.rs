@@ -1,0 +1,120 @@
+//! Attributes: small datasets with a name that belong to a group or a dataset.
+
+use crate::btree2::{All, Tree};
+use crate::cursor::Cursor;
+use crate::datatype::Datatype;
+use crate::error::{Result, damaged, unsupported};
+use crate::heap::FractalHeap;
+use crate::object::{Header, in_shared_heap, kind, shared};
+use crate::space::Space;
+use crate::store::Store;
+
+#[derive(Clone, Debug)]
+pub struct Attribute {
+    pub name: String,
+    pub space: Space,
+    pub datatype: Datatype,
+    pub data: Vec<u8>,
+}
+
+/// An attribute that was not looked into yet, and when it was made.
+struct Raw {
+    order: u32,
+    name: Vec<u8>,
+    message: Vec<u8>,
+}
+
+/// The names of all attributes, in the order in which they were made if the object knows it, and otherwise by name.
+pub fn names(store: &Store, header: &Header) -> Result<Vec<String>> {
+    Ok(all(store, header)?.into_iter().map(|raw| crate::cursor::text(&raw.name)).collect())
+}
+
+pub fn find(store: &Store, header: &Header, name: &[u8]) -> Result<Option<Attribute>> {
+    let raw = all(store, header)?.into_iter().find(|raw| raw.name == name);
+    raw.map(|raw| Attribute::parse(store, &raw.message)).transpose()
+}
+
+fn all(store: &Store, header: &Header) -> Result<Vec<Raw>> {
+    let mut found = vec![];
+    for message in header.all(kind::ATTRIBUTE) {
+        let bytes = message.body(store)?;
+        found.push(Raw { order: message.order.into(), name: name_of(&bytes)?, message: bytes });
+    }
+    if let Some(info) = header.find(kind::ATTRIBUTE_INFO) {
+        let mut cursor = Cursor::new(info.data());
+        let (version, flags) = (cursor.u8()?, cursor.u8()?);
+        if version != 0 {
+            return unsupported(format!("version {version} of the list of attributes is not known yet"));
+        }
+        cursor.skip(if flags & 1 != 0 { 2 } else { 0 })?;
+        if let (Some(heap), Some(names)) = (cursor.address(store.sizes)?, cursor.address(store.sizes)?) {
+            let heap = FractalHeap::open(store, heap)?;
+            Tree::open(store, names)?.search(&mut All(|record: &[u8]| {
+                let mut cursor = Cursor::new(record);
+                let (id, flags, order) = (cursor.take(8)?, cursor.u8()?, cursor.u32()?);
+                let bytes = if flags & 2 != 0 { in_shared_heap(store, id, kind::ATTRIBUTE)? } else { heap.get(id)? };
+                found.push(Raw { order, name: name_of(&bytes)?, message: bytes });
+                Ok(())
+            }))?;
+        }
+    }
+    if header.has_attribute_order {
+        found.sort_by_key(|raw| raw.order);
+    } else {
+        found.sort_by(|one, other| one.name.cmp(&other.name));
+    }
+    Ok(found)
+}
+
+struct Head {
+    version: u8,
+    flags: u8,
+    lengths: [usize; 3],
+    start: usize,
+}
+
+fn head(message: &[u8]) -> Result<Head> {
+    let mut cursor = Cursor::new(message);
+    let (version, flags) = (cursor.u8()?, cursor.u8()?);
+    let lengths = [cursor.u16()?.into(), cursor.u16()?.into(), cursor.u16()?.into()];
+    match version {
+        1 | 2 => {}
+        3 => cursor.skip(1)?,
+        _ => return unsupported(format!("version {version} of attributes is not known yet")),
+    }
+    Ok(Head { version, flags: if version == 1 { 0 } else { flags }, lengths, start: cursor.at() })
+}
+
+fn name_of(message: &[u8]) -> Result<Vec<u8>> {
+    let head = head(message)?;
+    let Some(name) = message.get(head.start..head.start + head.lengths[0]) else {
+        return damaged("an attribute ends too early");
+    };
+    Ok(name.split(|&byte| byte == 0).next().unwrap_or(&[]).to_vec())
+}
+
+impl Attribute {
+    fn parse(store: &Store, message: &[u8]) -> Result<Self> {
+        let Head { version, flags, lengths, start } = head(message)?;
+        let mut cursor = Cursor::new(message);
+        cursor.skip(start)?;
+        let mut next = |len: usize| {
+            let bytes = cursor.take(len)?;
+            // Version 1 fills each part up.
+            cursor.skip(if version == 1 { len.next_multiple_of(8) - len } else { 0 })?;
+            Ok(bytes)
+        };
+        let (_, datatype, space) = (next(lengths[0])?, next(lengths[1])?, next(lengths[2])?);
+        let datatype = match flags & 1 {
+            0 => Datatype::parse(datatype)?,
+            _ => Datatype::parse(&shared(store, datatype, kind::DATATYPE)?)?,
+        };
+        let space = match flags & 2 {
+            0 => Space::parse(space, store.sizes)?,
+            _ => Space::parse(&shared(store, space, kind::DATASPACE)?, store.sizes)?,
+        };
+        let bytes = space.count().checked_mul(datatype.size as u64).and_then(|bytes| usize::try_from(bytes).ok());
+        let data = cursor.take(bytes.unwrap_or(usize::MAX))?.to_vec();
+        Ok(Self { name: crate::cursor::text(&name_of(message)?), space, datatype, data })
+    }
+}

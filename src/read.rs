@@ -1,0 +1,698 @@
+//! Reads a part of a dataset into tensors. Threads decode different chunks at the same time, each of them right into
+//! the place where its numbers belong, if the numbers need nothing else.
+
+use std::cell::RefCell;
+use std::ops::Range;
+
+use bolide_base::{Source, pool};
+
+use crate::cache::Cache;
+use crate::canvas::Canvas;
+use crate::columns::Want;
+use crate::error::{Result, damaged};
+use crate::filters::{Pipeline, Room};
+use crate::index::{Cells, Place, find};
+use crate::layout::Chunks;
+use crate::store::{Place as From, Store};
+
+/// Data without filters is split into pieces of about so many bytes, which threads read at the same time.
+const PIECE: u64 = 2 << 20;
+/// Rows with so many bytes between them are read at once, because one read more takes as long as that.
+const GAP: u64 = 8 << 10;
+/// The same for a source that is far away.
+const FAR_GAP: u64 = 128 << 10;
+/// Rows are read at once up to so many bytes, which still fit into a cache.
+const AT_ONCE: u64 = 512 << 10;
+/// Rows of so many bytes go right into the tensor.
+const LONG: usize = 16 << 10;
+/// A thread is worth waking for so many bytes of the tensor.
+const FOR_A_THREAD: usize = 128 << 10;
+/// So many bytes come from far away at once, and are in memory until they are decoded.
+const FAR_BATCH: u64 = 64 << 20;
+
+/// Which elements somebody wants along an axis.
+#[derive(Clone, Debug)]
+pub enum Axis {
+    Range { start: u64, step: u64, count: usize },
+    /// Elements in order, each with its place in the output.
+    List(Vec<(u64, usize)>),
+}
+
+impl Axis {
+    pub fn count(&self) -> usize {
+        match self {
+            Axis::Range { count, .. } => *count,
+            Axis::List(list) => list.len(),
+        }
+    }
+
+    fn is_inside(&self, length: u64) -> bool {
+        match self {
+            Axis::Range { count: 0, .. } => true,
+            Axis::Range { start, step, count } => {
+                let last = (*count as u64 - 1).checked_mul(*step).and_then(|last| last.checked_add(*start));
+                last.is_some_and(|last| last < length)
+            }
+            Axis::List(list) => list.last().is_none_or(|last| last.0 < length),
+        }
+    }
+
+    /// The chunks of this length that it touches, and which of its elements are in each of them.
+    fn split(&self, chunk: u64) -> (Vec<u64>, Vec<Range<usize>>) {
+        let (mut cells, mut parts) = (vec![], vec![]);
+        let mut at = 0;
+        while at < self.count() {
+            let (cell, end) = match self {
+                Axis::Range { start, step, count } => {
+                    let first = start + at as u64 * step;
+                    let cell = first / chunk;
+                    let left = (cell + 1) * chunk - first;
+                    (cell, (*count as u64).min(at as u64 + left.div_ceil(*step)) as usize)
+                }
+                Axis::List(list) => {
+                    let cell = list[at].0 / chunk;
+                    let end = at + list[at..].partition_point(|element| element.0 / chunk == cell);
+                    (cell, end)
+                }
+            };
+            cells.push(cell);
+            parts.push(at..end);
+            at = end;
+        }
+        (cells, parts)
+    }
+}
+
+/// A box of a dataset, and where it goes: the output has its first element at `base`, and the next one along each axis
+/// `steps` elements further on. Boxes that are read at the same time have no place of the output in common.
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub axes: Vec<Axis>,
+    pub base: usize,
+    pub steps: Vec<usize>,
+}
+
+impl Request {
+    /// A box that fills the whole output.
+    pub fn new(axes: Vec<Axis>) -> Self {
+        let mut steps = vec![1; axes.len()];
+        for axis in (1..axes.len()).rev() {
+            steps[axis - 1] = steps[axis] * axes[axis].count();
+        }
+        Request { axes, base: 0, steps }
+    }
+
+    pub fn count(&self) -> usize {
+        self.axes.iter().map(Axis::count).product()
+    }
+}
+
+/// Where the bytes of the elements are.
+pub enum Storage<'a> {
+    /// One after the other in some source, from this byte on.
+    Flat(&'a dyn Source, u64),
+    Chunked { store: &'a Store, chunks: &'a Chunks, pipeline: &'a Pipeline, cache: &'a Cache },
+    /// Nowhere, because nobody has written any.
+    Nowhere,
+}
+
+/// All about the elements that has to be known to read them.
+pub struct Elements<'a> {
+    pub storage: Storage<'a>,
+    pub shape: &'a [u64],
+    /// Bytes of an element.
+    pub size: usize,
+    /// The bytes of elements that nobody has written.
+    pub fill: &'a [u8],
+}
+
+/// What a thread needs, to use again for the next chunk.
+#[derive(Default)]
+struct Desk {
+    room: Room,
+    packed: Vec<u8>,
+    chunk: Vec<u8>,
+    gather: Vec<u8>,
+}
+
+thread_local! {
+    static DESK: RefCell<Desk> = RefCell::default();
+}
+
+/// Buffers above this size do not stay with a thread.
+const KEPT: usize = 16 << 20;
+
+fn with_desk<T>(work: impl FnOnce(&mut Desk) -> T) -> T {
+    DESK.with_borrow_mut(|desk| {
+        let answer = work(desk);
+        for buffer in [&mut desk.packed, &mut desk.chunk] {
+            if buffer.capacity() > KEPT {
+                *buffer = vec![];
+            }
+        }
+        desk.room.shrink(KEPT);
+        answer
+    })
+}
+
+/// The parts of a chunk that go to the output, on one axis.
+#[derive(Clone, Copy, Debug)]
+enum Leg<'a> {
+    /// Elements at the same distance from each other, in the chunk and in the output.
+    Even { count: usize, from: usize, to: usize },
+    List { list: &'a [(u64, usize)], start: u64, from: usize, to: usize },
+}
+
+/// Elements of a chunk that are next to each other in the output.
+#[derive(Clone, Copy, Debug)]
+struct Row {
+    from: usize,
+    /// Elements from one to the next in the chunk.
+    step: usize,
+    count: usize,
+    to: usize,
+}
+
+/// A box of a chunk, and where it goes.
+#[derive(Clone, Debug)]
+struct Patch<'a> {
+    from: usize,
+    to: usize,
+    legs: Vec<Leg<'a>>,
+}
+
+impl<'a> Patch<'a> {
+    fn new() -> Self {
+        Patch { from: 0, to: 0, legs: vec![] }
+    }
+
+    /// Adds an axis in front of the others. `from` and `to` are the distances of neighbours on it.
+    fn add(&mut self, axis: &'a Axis, part: &Range<usize>, chunk_start: u64, from: usize, to: usize) {
+        if let Axis::List(list) = axis
+            && part.len() == 1
+        {
+            let (element, place) = list[part.start];
+            self.from += (element - chunk_start) as usize * from;
+            self.to += place * to;
+            return;
+        }
+        let leg = match axis {
+            Axis::Range { start, step, .. } => {
+                self.from += (start + part.start as u64 * step - chunk_start) as usize * from;
+                self.to += part.start * to;
+                if part.len() == 1 {
+                    return;
+                }
+                let from = *step as usize * from;
+                // Neighbours of this axis can continue what comes behind it.
+                if let Some(Leg::Even { count, from: inner_from, to: inner_to }) = self.legs.first_mut()
+                    && (*count * *inner_from, *count * *inner_to) == (from, to)
+                {
+                    *count *= part.len();
+                    return;
+                }
+                Leg::Even { count: part.len(), from, to }
+            }
+            Axis::List(list) => Leg::List { list: &list[part.clone()], start: chunk_start, from, to },
+        };
+        self.legs.insert(0, leg);
+    }
+
+    /// Calls `work` with all rows, in the order of the chunk.
+    fn rows(&self, work: &mut dyn FnMut(Row) -> Result<()>) -> Result<()> {
+        fn walk(legs: &[Leg<'_>], row: Row, work: &mut dyn FnMut(Row) -> Result<()>) -> Result<()> {
+            let Some((leg, inner)) = legs.split_first() else { return work(row) };
+            match *leg {
+                Leg::Even { count, from, to: 1 } if inner.is_empty() => work(Row { step: from, count, ..row }),
+                Leg::Even { count, from, to } => (0..count)
+                    .try_for_each(|i| walk(inner, Row { from: row.from + i * from, to: row.to + i * to, ..row }, work)),
+                Leg::List { list, start, from, to } => list.iter().try_for_each(|&(element, place)| {
+                    let from = row.from + (element - start) as usize * from;
+                    walk(inner, Row { from, to: row.to + place * to, ..row }, work)
+                }),
+            }
+        }
+        walk(&self.legs, Row { from: self.from, step: 1, count: 1, to: self.to }, work)
+    }
+
+    /// The only row, if all of it is one, without gaps in the chunk.
+    fn only_row(&self) -> Option<Row> {
+        match self.legs[..] {
+            [] => Some(Row { from: self.from, step: 1, count: 1, to: self.to }),
+            [Leg::Even { count, from: 1, to: 1 }] => Some(Row { from: self.from, step: 1, count, to: self.to }),
+            _ => None,
+        }
+    }
+}
+
+/// How the boxes that somebody wants lie on the chunks.
+struct Grid<'a> {
+    request: &'a Request,
+    chunk: &'a [u64],
+    /// For each axis: the chunks, and which elements are in each.
+    cells: Vec<Vec<u64>>,
+    parts: Vec<Vec<Range<usize>>>,
+}
+
+impl<'a> Grid<'a> {
+    fn new(request: &'a Request, chunk: &'a [u64]) -> Self {
+        let (cells, parts) = request.axes.iter().zip(chunk).map(|(axis, &chunk)| axis.split(chunk)).unzip();
+        Grid { request, chunk, cells, parts }
+    }
+
+    fn count(&self) -> usize {
+        self.cells.iter().map(Vec::len).product()
+    }
+
+    /// The box of the chunk with this number, and calls `cell` with the number of the chunk on each axis.
+    fn patch(&self, mut number: usize, mut cell: impl FnMut(usize, u64)) -> Patch<'a> {
+        let mut patch = Patch::new();
+        patch.to = self.request.base;
+        let mut step = 1;
+        for axis in (0..self.chunk.len()).rev() {
+            let (cells, chunk) = (&self.cells[axis], self.chunk[axis]);
+            let i = number % cells.len();
+            number /= cells.len();
+            cell(axis, cells[i]);
+            patch.add(&self.request.axes[axis], &self.parts[axis][i], cells[i] * chunk, step, self.request.steps[axis]);
+            step *= chunk as usize;
+        }
+        patch
+    }
+}
+
+/// A chunk, or a piece of data that has none, with everything that is wanted from it.
+struct Task {
+    /// None if nobody has written it.
+    place: Option<Place>,
+    /// Which boxes want something from it, and the number of the chunk among those of the box.
+    boxes: Range<usize>,
+}
+
+/// Fills one canvas for each of the wanted columns.
+pub fn read(
+    elements: &Elements<'_>,
+    requests: &[Request],
+    wants: &[Want],
+    canvases: &[Canvas<'_>],
+    threads: Option<usize>,
+) -> Result<()> {
+    for request in requests {
+        if !request.axes.iter().zip(elements.shape).all(|(axis, &length)| axis.is_inside(length)) {
+            return crate::error::argument("the selection leaves the dataset");
+        }
+    }
+    let requests: Vec<&Request> = requests.iter().filter(|request| request.count() > 0).collect();
+    if requests.is_empty() || wants.is_empty() {
+        return Ok(());
+    }
+    let job = Job { elements, wants, canvases, threads: threads.unwrap_or_else(pool::available).max(1) };
+    match &elements.storage {
+        Storage::Nowhere => {
+            for request in requests {
+                job.fill(&Grid::new(request, elements.shape).patch(0, |_, _| ()))?;
+            }
+            Ok(())
+        }
+        Storage::Flat(source, base) => job.flat(*source, *base, &requests),
+        Storage::Chunked { store, chunks, pipeline, cache } => job.chunked(store, chunks, pipeline, cache, &requests),
+    }
+}
+
+struct Job<'a> {
+    elements: &'a Elements<'a>,
+    wants: &'a [Want],
+    canvases: &'a [Canvas<'a>],
+    /// At most so many.
+    threads: usize,
+}
+
+impl Job<'_> {
+    fn size(&self) -> usize {
+        self.elements.size
+    }
+
+    /// The bytes of a row in the output of a column.
+    fn out(&self, column: usize, row: &Row) -> &mut [u8] {
+        let size = self.wants[column].size;
+        // SAFETY: every element of the output belongs to one element of one box, because the places on each axis are
+        // different, and boxes have nothing in common. Every element of a box is in one chunk, and every chunk of a box
+        // belongs to one task, which one thread does row by row.
+        #[allow(unsafe_code)]
+        unsafe {
+            self.canvases[column].part(row.to * size, row.count * size)
+        }
+    }
+
+    /// Copies the wanted rows out of the bytes of elements, of which the first one has this number.
+    fn copy(&self, from: &[u8], first: usize, row: &Row, gather: &mut Vec<u8>) -> Result<()> {
+        let size = self.size();
+        let Some(from) = from.get((row.from - first) * size..) else { return damaged("a chunk ends too early") };
+        for (column, want) in self.wants.iter().enumerate() {
+            want.copy(from, row.step * size, self.out(column, row), gather)?;
+        }
+        Ok(())
+    }
+
+    /// Writes what stands for elements that nobody has written.
+    fn fill(&self, patch: &Patch<'_>) -> Result<()> {
+        let fill = self.elements.fill;
+        if fill.iter().all(|&byte| byte == 0) {
+            return patch.rows(&mut |row| {
+                (0..self.wants.len()).for_each(|column| self.out(column, &row).fill(0));
+                Ok(())
+            });
+        }
+        let mut values = vec![];
+        for want in self.wants {
+            let mut value = vec![0; want.size];
+            want.copy(fill, fill.len(), &mut value, &mut vec![])?;
+            values.push(value);
+        }
+        patch.rows(&mut |row| {
+            for (column, value) in values.iter().enumerate() {
+                self.out(column, &row).chunks_exact_mut(value.len()).for_each(|out| out.copy_from_slice(value));
+            }
+            Ok(())
+        })
+    }
+
+    /// Data in one piece, which is split here so that several threads can read it.
+    fn flat(&self, source: &dyn Source, base: u64, requests: &[&Request]) -> Result<()> {
+        let shape = self.elements.shape;
+        let mut chunk = vec![1; shape.len()];
+        let mut inner = self.size() as u64;
+        for axis in (0..shape.len()).rev() {
+            chunk[axis] = (PIECE / inner).clamp(1, shape[axis].max(1));
+            inner *= shape[axis].max(1);
+            if chunk[axis] < shape[axis] {
+                break;
+            }
+        }
+        let mut steps = vec![1u64; shape.len()];
+        for axis in (1..shape.len()).rev() {
+            steps[axis - 1] = steps[axis] * shape[axis];
+        }
+        let grids: Vec<Grid<'_>> = requests.iter().map(|request| Grid::new(request, &chunk)).collect();
+        // Which box each piece belongs to.
+        let mut ends = vec![];
+        for grid in &grids {
+            ends.push(ends.last().copied().unwrap_or(0) + grid.count());
+        }
+        let count = *ends.last().unwrap_or(&0);
+        let elements: usize = requests.iter().map(|request| request.count()).sum();
+        let bytes = self.wants.iter().map(|want| want.size).sum::<usize>().saturating_mul(elements);
+        // Many small pieces can be a wait for the disk each.
+        let threads = self.threads.min((bytes / FOR_A_THREAD).max(count / 16) + 1);
+        let at_once = count.div_ceil(threads * 8).clamp(1, 256);
+        pool::try_run(count.div_ceil(at_once), threads, |batch| {
+            with_desk(|desk| {
+                for number in batch * at_once..((batch + 1) * at_once).min(count) {
+                    let i = ends.partition_point(|&end| end <= number);
+                    let before = if i > 0 { ends[i - 1] } else { 0 };
+                    let mut start = 0;
+                    let patch = grids[i].patch(number - before, |axis, cell| start += cell * chunk[axis] * steps[axis]);
+                    self.plain(source, base + start * self.size() as u64, &patch, GAP, desk)?;
+                }
+                Ok(())
+            })
+        })
+    }
+
+    /// Reads the rows of a box from bytes without filters, which begin at `base`.
+    fn plain(&self, source: &dyn Source, base: u64, patch: &Patch<'_>, gap: u64, desk: &mut Desk) -> Result<()> {
+        let (size, wants) = (self.size() as u64, self.wants);
+        let is_direct = |row: &Row| row.step == 1 && wants.len() == 1 && wants[0].is_in_place(self.size());
+        let direct = |row: &Row| {
+            let out = self.out(0, row);
+            source.read_at(out, base + row.from as u64 * size)?;
+            wants[0].finish(out);
+            Ok(())
+        };
+        if let Some(row) = patch.only_row()
+            && is_direct(&row)
+        {
+            return direct(&row);
+        }
+        let Desk { packed, gather, .. } = desk;
+        let mut rows: Vec<Row> = vec![];
+        let mut flush = |rows: &mut Vec<Row>, end: u64| {
+            let Some(first) = rows.first() else { return Ok(()) };
+            let start = first.from as u64 * size;
+            let range = base + start..base + end;
+            let bytes = match source.view(range.clone()) {
+                Some(bytes) => bytes,
+                None => {
+                    let len = (end - start) as usize;
+                    if packed.len() < len {
+                        packed.resize(len, 0);
+                    }
+                    source.read_at(&mut packed[..len], range.start)?;
+                    &packed[..len]
+                }
+            };
+            let first = first.from;
+            rows.iter().try_for_each(|row| self.copy(bytes, first, row, gather))?;
+            rows.clear();
+            Ok(())
+        };
+        let mut end = 0;
+        patch.rows(&mut |row| {
+            // A long row with gaps can have more bytes than fit into memory at once.
+            let at_most = (AT_ONCE / (row.step as u64 * size)).max(1) as usize;
+            for part in 0..row.count.div_ceil(at_most) {
+                let done = part * at_most;
+                let row = Row {
+                    from: row.from + done * row.step,
+                    to: row.to + done,
+                    count: at_most.min(row.count - done),
+                    ..row
+                };
+                let from = row.from as u64 * size;
+                let to = from + ((row.count - 1) * row.step + 1) as u64 * size;
+                if is_direct(&row) && row.count * self.size() >= LONG {
+                    flush(&mut rows, end)?;
+                    direct(&row)?;
+                    continue;
+                }
+                if let Some(first) = rows.first()
+                    && (from > end + gap || to.max(end) - first.from as u64 * size > AT_ONCE)
+                {
+                    flush(&mut rows, end)?;
+                    end = 0;
+                }
+                rows.push(row);
+                end = end.max(to);
+            }
+            Ok(())
+        })?;
+        flush(&mut rows, end)
+    }
+
+    fn chunked(
+        &self,
+        store: &Store,
+        chunks: &Chunks,
+        pipeline: &Pipeline,
+        cache: &Cache,
+        requests: &[&Request],
+    ) -> Result<()> {
+        pipeline.check()?;
+        let per_chunk = chunks.shape.iter().product::<u64>() * self.size() as u64;
+        let is_filtered = !pipeline.is_empty();
+        let grids: Vec<Grid<'_>> = requests.iter().map(|request| Grid::new(request, &chunks.shape)).collect();
+        // Each box has a number for each of its chunks. A list says which chunks belong to which.
+        let mut found: Vec<(Option<Place>, u32, usize)> = vec![];
+        for (i, grid) in grids.iter().enumerate() {
+            let start = found.len();
+            let mut next = 0;
+            find(store, chunks, per_chunk, is_filtered, &Cells { axes: &grid.cells }, &mut |number, place| {
+                found.extend((next..number).map(|missing| (None, i as u32, missing)));
+                found.push((Some(place), i as u32, number));
+                next = number + 1;
+            })?;
+            found.extend((next..grid.count()).map(|missing| (None, i as u32, missing)));
+            debug_assert_eq!(found.len() - start, grid.count());
+        }
+        // Several boxes can want the same chunk, which is decoded once then. The order of the file is also the best one
+        // for a disk. Stable, so that boxes stay in order.
+        let address = |place: &Option<Place>| place.map_or(u64::MAX, |place| place.address);
+        if !found.is_sorted_by_key(|chunk| address(&chunk.0)) {
+            found.sort_by_key(|chunk| address(&chunk.0));
+        }
+        let mut tasks: Vec<Task> = vec![];
+        for (i, (place, ..)) in found.iter().enumerate() {
+            match tasks.last_mut() {
+                Some(last) if place.is_some() && last.place.map(|last| last.address) == place.map(|place| place.address) => {
+                    last.boxes.end = i + 1;
+                }
+                _ => tasks.push(Task { place: *place, boxes: i..i + 1 }),
+            }
+        }
+        let decoder = Chunked {
+            job: self,
+            chunks,
+            pipeline,
+            cache: cache.has_room(tasks.len(), per_chunk as usize).then_some(cache),
+            grids: &grids,
+            found: &found,
+            bytes: per_chunk,
+        };
+        let threads = self.threads.min((tasks.len() * per_chunk as usize).div_ceil(FOR_A_THREAD));
+        let From::Far(remote) = &store.place else {
+            let at_once = tasks.len().div_ceil(threads * 16).clamp(1, 64);
+            return pool::try_run(tasks.len().div_ceil(at_once), threads, |batch| {
+                let tasks = &tasks[batch * at_once..((batch + 1) * at_once).min(tasks.len())];
+                with_desk(|desk| tasks.iter().try_for_each(|task| decoder.task(store, store.source(), GAP, task, desk)))
+            });
+        };
+        // From far away, first all bytes of a batch come at once, and then threads decode them.
+        let mut tasks = &tasks[..];
+        while !tasks.is_empty() {
+            let mut bytes = 0;
+            let count = tasks.iter().take_while(|task| {
+                let fits = bytes < FAR_BATCH;
+                bytes += task.place.map_or(0, |place| place.len);
+                fits
+            });
+            let (batch, rest) = tasks.split_at(count.count());
+            tasks = rest;
+            let ranges = batch.iter().filter_map(|task| task.place).map(|place| {
+                store.position(place.address, place.len).map(|start| start..start + place.len)
+            });
+            let near = Fetched::new(&**remote, ranges.collect::<Result<Vec<_>>>()?)?;
+            pool::try_run(batch.len(), self.threads, |i| {
+                with_desk(|desk| decoder.task(store, &near, u64::MAX, &batch[i], desk))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+struct Chunked<'a> {
+    job: &'a Job<'a>,
+    chunks: &'a Chunks,
+    pipeline: &'a Pipeline,
+    cache: Option<&'a Cache>,
+    grids: &'a [Grid<'a>],
+    found: &'a [(Option<Place>, u32, usize)],
+    /// Bytes of a whole chunk without filters.
+    bytes: u64,
+}
+
+impl Chunked<'_> {
+    fn task(&self, store: &Store, source: &dyn Source, gap: u64, task: &Task, desk: &mut Desk) -> Result<()> {
+        let mut is_edge = false;
+        let mut patches = self.found[task.boxes.clone()].iter().map(|&(_, request, number)| {
+            self.grids[request as usize].patch(number, |axis, cell| {
+                is_edge |= (cell + 1) * self.chunks.shape[axis] > self.job.elements.shape[axis];
+            })
+        });
+        let first = patches.next().expect("somebody wants this chunk");
+        let rest: Vec<Patch<'_>> = patches.collect();
+        let patches = || std::iter::once(&first).chain(&rest);
+        let Some(place) = task.place else { return patches().try_for_each(|patch| self.job.fill(patch)) };
+        if self.pipeline.is_empty() || self.chunks.is_edge_plain && is_edge {
+            let start = store.position(place.address, self.bytes)?;
+            return patches().try_for_each(|patch| self.job.plain(source, start, patch, gap, desk));
+        }
+        let start = store.position(place.address, place.len)?;
+        let known = self.cache.and_then(|cache| cache.get(place.address));
+        let Desk { room, packed, chunk, gather } = desk;
+        let mut decode = |out: &mut [u8]| {
+            let range = start..start + place.len;
+            let bytes = match source.view(range) {
+                Some(bytes) => bytes,
+                None => {
+                    let len = place.len as usize;
+                    if packed.len() < len {
+                        packed.resize(len, 0);
+                    }
+                    source.read_at(&mut packed[..len], start)?;
+                    &packed[..len]
+                }
+            };
+            self.pipeline.undo(bytes, place.mask, out, room)
+        };
+        let (size, wants) = (self.job.size(), self.job.wants);
+        let mut decoded = None;
+        let bytes: &[u8] = if let Some(known) = &known {
+            known
+        } else if let (Some(row), []) = (first.only_row(), &rest[..])
+            && row.count * size == self.bytes as usize
+            && wants.len() == 1
+            && wants[0].is_in_place(size)
+        {
+            let out = self.job.out(0, &row);
+            decode(out)?;
+            wants[0].finish(out);
+            return Ok(());
+        } else if let Some(cache) = self.cache {
+            let mut out = cache.room(self.bytes as usize);
+            decode(&mut out)?;
+            decoded.insert(out)
+        } else {
+            let len = self.bytes as usize;
+            if chunk.len() < len {
+                *chunk = vec![0; len];
+            }
+            decode(&mut chunk[..len])?;
+            &chunk[..len]
+        };
+        for patch in patches() {
+            patch.rows(&mut |row| self.job.copy(bytes, 0, &row, gather))?;
+        }
+        if let (Some(cache), Some(decoded)) = (self.cache, decoded) {
+            cache.keep(place.address, decoded.into());
+        }
+        Ok(())
+    }
+}
+
+/// Parts of a source that is far away, in memory.
+struct Fetched {
+    /// Where each begins, in order.
+    parts: Vec<(u64, Vec<u8>)>,
+}
+
+impl Fetched {
+    fn new(remote: &dyn crate::store::Remote, mut ranges: Vec<Range<u64>>) -> Result<Self> {
+        ranges.sort_by_key(|range| range.start);
+        let mut merged: Vec<Range<u64>> = vec![];
+        for range in ranges {
+            match merged.last_mut() {
+                Some(last) if range.start <= last.end.saturating_add(FAR_GAP) => last.end = last.end.max(range.end),
+                _ => merged.push(range),
+            }
+        }
+        let bytes = remote.read_many(&merged)?;
+        if bytes.len() != merged.len()
+            || bytes.iter().zip(&merged).any(|(bytes, range)| bytes.len() as u64 != range.end - range.start)
+        {
+            return Err(crate::error::Error::File("the source has sent fewer bytes than it should".into()));
+        }
+        Ok(Self { parts: merged.into_iter().map(|range| range.start).zip(bytes).collect() })
+    }
+}
+
+impl Source for Fetched {
+    fn size(&self) -> u64 {
+        self.parts.last().map_or(0, |(start, bytes)| start + bytes.len() as u64)
+    }
+
+    fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
+        match self.view(at..at + out.len() as u64) {
+            Some(bytes) => {
+                out.copy_from_slice(bytes);
+                Ok(())
+            }
+            None => Err(crate::error::Error::Internal("bytes from far away were not asked for".into())),
+        }
+    }
+
+    fn view(&self, range: Range<u64>) -> Option<&[u8]> {
+        let i = self.parts.partition_point(|part| part.0 <= range.start).checked_sub(1)?;
+        let (start, bytes) = &self.parts[i];
+        bytes.get((range.start - start) as usize..(range.end - start) as usize)
+    }
+}

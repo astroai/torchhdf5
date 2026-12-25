@@ -1,0 +1,130 @@
+//! B-trees of version 2. They hold records of a fixed size, which only their users understand.
+
+use std::collections::HashSet;
+
+use crate::cursor::Cursor;
+use crate::error::{Result, damaged, unsupported};
+use crate::store::Store;
+
+/// Real trees have fewer than 10 levels.
+const MOST_LEVELS: usize = 32;
+
+/// What to look for in a tree.
+pub trait Search {
+    /// Whether a wanted record can lie between these two. None is the end of the tree.
+    fn is_between(&mut self, low: Option<&[u8]>, high: Option<&[u8]>) -> bool;
+
+    /// Takes a record, in the order of the tree. It may be one that nobody wants.
+    fn visit(&mut self, record: &[u8]) -> Result<()>;
+}
+
+/// Takes all records.
+pub struct All<F>(pub F);
+
+impl<F: FnMut(&[u8]) -> Result<()>> Search for All<F> {
+    fn is_between(&mut self, _: Option<&[u8]>, _: Option<&[u8]>) -> bool {
+        true
+    }
+
+    fn visit(&mut self, record: &[u8]) -> Result<()> {
+        self.0(record)
+    }
+}
+
+pub struct Tree<'a> {
+    store: &'a Store,
+    pub kind: u8,
+    record: usize,
+    root: Option<(u64, usize)>,
+    /// How many bytes a pointer to a node of this level takes behind its address: for the number of records in the
+    /// node, and for the number of those below it.
+    pointers: Vec<(usize, usize)>,
+}
+
+impl<'a> Tree<'a> {
+    pub fn open(store: &'a Store, address: u64) -> Result<Self> {
+        let sizes = store.sizes;
+        let head = store.checked(address, (4 + 2 + 4 + 2 + 2 + 2 + sizes.offset + 2 + sizes.length + 4) as u64, Some(b"BTHD"))?;
+        let mut cursor = Cursor::new(&head);
+        let (version, kind) = (cursor.u8()?, cursor.u8()?);
+        if version != 0 {
+            return unsupported(format!("version 2.{version} of B-trees is not known yet"));
+        }
+        let (node, record, depth) = (cursor.u32()? as usize, cursor.u16()? as usize, cursor.u16()? as usize);
+        cursor.skip(2)?;
+        let root = cursor.address(sizes)?;
+        let count = cursor.u16()? as usize;
+        if record == 0 || node < 10 + record || depth > MOST_LEVELS {
+            return damaged("a B-tree has impossible sizes");
+        }
+        // The sizes of the pointers follow from how many records fit into a node of each level.
+        let leaf = (node - 10) / record;
+        let own = bytes_for(leaf as u64);
+        let (mut pointers, mut most) = (vec![(own, 0)], leaf as u64);
+        for level in 1..=depth {
+            let pointer = sizes.offset + own + pointers[level - 1].1;
+            let here = (node.saturating_sub(10 + pointer) / (record + pointer)) as u64;
+            most = (here + 1).saturating_mul(most).saturating_add(here);
+            pointers.push((own, bytes_for(most)));
+        }
+        Ok(Self { store, kind, record, root: root.map(|root| (root, count)), pointers })
+    }
+
+    /// How many bytes a record has.
+    pub fn record(&self) -> usize {
+        self.record
+    }
+
+    pub fn search(&self, search: &mut impl Search) -> Result<()> {
+        match self.root {
+            Some(root) => self.node(root, self.pointers.len() - 1, None, None, search, &mut HashSet::new()),
+            None => Ok(()),
+        }
+    }
+
+    fn node(
+        &self,
+        (address, count): (u64, usize),
+        level: usize,
+        low: Option<&[u8]>,
+        high: Option<&[u8]>,
+        search: &mut impl Search,
+        seen: &mut HashSet<u64>,
+    ) -> Result<()> {
+        if !seen.insert(address) {
+            return damaged("a B-tree has the same node twice");
+        }
+        let sizes = self.store.sizes;
+        let records = count * self.record;
+        let (own, below) = if level > 0 { self.pointers[level - 1] } else { (0, 0) };
+        let pointers = if level > 0 { (count + 1) * (sizes.offset + own + below) } else { 0 };
+        let signature = if level > 0 { b"BTIN" } else { b"BTLF" };
+        let node = self.store.checked(address, (4 + 2 + records + pointers + 4) as u64, Some(signature))?;
+        if node[1] != self.kind {
+            return damaged("a B-tree has a node of another tree");
+        }
+        let (records, pointers) = node[2..].split_at(records);
+        let record = |i: usize| &records[i * self.record..][..self.record];
+        let mut cursor = Cursor::new(pointers);
+        for i in 0..=count {
+            if level > 0 {
+                let child = (cursor.place(sizes)?, cursor.uint(own)? as usize);
+                cursor.skip(below)?;
+                let low = if i > 0 { Some(record(i - 1)) } else { low };
+                let high = if i < count { Some(record(i)) } else { high };
+                if search.is_between(low, high) {
+                    self.node(child, level - 1, low, high, search, seen)?;
+                }
+            }
+            if i < count {
+                search.visit(record(i))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How many bytes a number up to this one takes.
+pub fn bytes_for(most: u64) -> usize {
+    most.max(1).ilog2() as usize / 8 + 1
+}

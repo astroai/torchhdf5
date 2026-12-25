@@ -1,0 +1,17 @@
+[package]
+name = "torchhdf5-codecs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Decoders for chunks of arrays: gzip, zstd, lz4, lzf, bzip2, blosc, and the filters that sort bytes and bits"
+license = "MIT"
+
+[dependencies]
+bolide-base = { path = "../../base/crates/bolide-base" }
+bzip2 = "0.6.1"
+libdeflater = "1.27.1"
+lz4_flex = { version = "1.0.0", default-features = false, features = ["std"] }
+zstd-safe = { version = "8.5.0", default-features = false }
+
+[lints]
+workspace = true

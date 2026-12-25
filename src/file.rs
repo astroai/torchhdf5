@@ -1,0 +1,271 @@
+//! Files, and the objects in them.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use bolide_base::Error;
+use bolide_base::lock::Lock;
+
+use crate::attribute::{self, Attribute};
+use crate::cache::{self, Cache};
+use crate::dataset::{About, Dataset};
+use crate::error::{Result, damaged, unsupported};
+use crate::link::{self, Link, Target};
+use crate::object::{Header, kind};
+use crate::store::{Place, Store};
+
+/// Which other files a file can lead to, by a link or by a dataset whose data is elsewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Others {
+    Never,
+    /// Those in its folder, and in the folders there. So a file from somebody else cannot show any other one.
+    Folder,
+    Anywhere,
+}
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// So many bytes of decoded chunks stay in memory.
+    pub cache: usize,
+    pub others: Others,
+    /// Let what is in files that are missing have the fill value, as the HDF5 library does.
+    pub fill_missing: bool,
+    /// Read a file also if another program has not closed it.
+    pub while_written: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { cache: cache::DEFAULT, others: Others::Folder, fill_missing: false, while_written: false }
+    }
+}
+
+/// Links can lead to links, but no real file has so many in a row.
+const MOST_LINKS: usize = 64;
+/// So many other files stay open. Many systems allow no more than 256 for a process.
+const MOST_OTHERS: usize = 32;
+/// So many objects stay known.
+const MOST_KNOWN: usize = 1 << 16;
+
+pub struct File {
+    pub(crate) store: Store,
+    pub(crate) cache: Cache,
+    path: Option<PathBuf>,
+    options: Options,
+    others: Lock<Vec<(PathBuf, Arc<File>)>>,
+    /// Where paths from the root lead, and what is there.
+    paths: Lock<HashMap<String, u64>>,
+    datasets: Lock<HashMap<u64, Arc<About>>>,
+}
+
+/// A group, a dataset, or a datatype with a name.
+pub enum Object {
+    Group(Group),
+    Dataset(Dataset),
+    Datatype,
+}
+
+impl File {
+    pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Arc<File>> {
+        let path = path.as_ref();
+        let source = Arc::new(bolide_base::File::open(path)?);
+        let file = Self::new(Place::Near(source), Some(path.to_path_buf()), options);
+        file.map_err(|error| error.at(path.display()))
+    }
+
+    /// A file that is somewhere else, for example in memory. Without a path, it leads to no other files.
+    pub fn new(place: Place, path: Option<PathBuf>, options: Options) -> Result<Arc<File>> {
+        let store = Store::open(place)?;
+        if store.is_open_elsewhere && !options.while_written {
+            return Err(Error::File(
+                "another program has this file open to write, or has ended without closing it, so what is in it may be \
+                 incomplete"
+                    .into(),
+            ));
+        }
+        Ok(Arc::new(File {
+            store,
+            cache: Cache::new(options.cache),
+            path,
+            options,
+            others: Lock::default(),
+            paths: Lock::default(),
+            datasets: Lock::default(),
+        }))
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn options(&self) -> &Options {
+        &self.options
+    }
+
+    pub fn root(self: &Arc<Self>) -> Group {
+        Group { file: self.clone(), address: self.store.root }
+    }
+
+    /// The object at an address, which a reference has.
+    pub fn at(self: &Arc<Self>, address: u64) -> Result<Object> {
+        let known = self.datasets.lock().get(&address).cloned();
+        if let Some(about) = known {
+            return Ok(Object::Dataset(Dataset { file: self.clone(), about }));
+        }
+        let header = Header::read(&self.store, address)?;
+        let has = |kind| header.find(kind).is_some();
+        if has(kind::LAYOUT) {
+            let about = Arc::new(About::parse(self, address, &header)?);
+            let mut datasets = self.datasets.lock();
+            let gone = (datasets.len() >= MOST_KNOWN).then(|| std::mem::take(&mut *datasets));
+            datasets.insert(address, about.clone());
+            drop(datasets);
+            drop(gone);
+            return Ok(Object::Dataset(Dataset { file: self.clone(), about }));
+        }
+        if [kind::SYMBOL_TABLE, kind::LINK_INFO, kind::LINK, kind::GROUP_INFO].into_iter().any(has) {
+            return Ok(Object::Group(Group { file: self.clone(), address }));
+        }
+        if has(kind::DATATYPE) {
+            return Ok(Object::Datatype);
+        }
+        damaged(format!("the object at {address} is neither a group nor a dataset"))
+    }
+
+    /// Another file that this one names. None means that it is not there, and that this is fine.
+    pub(crate) fn other(self: &Arc<Self>, name: &str) -> Result<Option<Arc<File>>> {
+        if name == "." {
+            return Ok(Some(self.clone()));
+        }
+        let Some(path) = self.locate(name)? else { return Ok(None) };
+        {
+            let mut others = self.others.lock();
+            if let Some(at) = others.iter().position(|other| other.0 == path) {
+                let known = others.remove(at);
+                let file = known.1.clone();
+                others.push(known);
+                return Ok(Some(file));
+            }
+        }
+        let file = File::open(&path, self.options.clone())?;
+        let mut others = self.others.lock();
+        others.push((path, file.clone()));
+        let gone = (others.len() > MOST_OTHERS).then(|| others.remove(0));
+        drop(others);
+        drop(gone);
+        Ok(Some(file))
+    }
+
+    /// Looks for a file as the HDF5 library does: next to this one, and then where the name itself leads.
+    pub(crate) fn locate(&self, name: &str) -> Result<Option<PathBuf>> {
+        let refuse = |why: &str| Err(Error::Forbidden(format!("this file refers to the file {name}, {why}")));
+        let Some(own) = &self.path else { return refuse("and nobody knows in which folder that is") };
+        if self.options.others == Others::Never {
+            return refuse("and it was opened without access to other files");
+        }
+        let folder = own.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        // An absolute path is from the machine where the file was written, so the folder of this one counts too.
+        let base = Path::new(name).file_name().map(|base| folder.join(base));
+        let tries = [Some(folder.join(name)), Some(PathBuf::from(name)), base];
+        let Some(found) = tries.into_iter().flatten().find(|path| path.is_file()) else {
+            if self.options.fill_missing {
+                return Ok(None);
+            }
+            return Err(Error::Missing(format!("this file refers to the file {name}, which is not there")));
+        };
+        if self.options.others == Others::Folder {
+            let real = |path: &Path| path.canonicalize().map_err(|error| Error::io(path, &error));
+            if !real(&found)?.starts_with(real(folder)?) {
+                return refuse("which is outside of its folder. Open it with access to files anywhere if you trust it");
+            }
+        }
+        Ok(Some(found))
+    }
+}
+
+#[derive(Clone)]
+pub struct Group {
+    pub file: Arc<File>,
+    pub address: u64,
+}
+
+impl Group {
+    fn header(&self) -> Result<Header> {
+        Header::read(&self.file.store, self.address)
+    }
+
+    /// Its links: in the order in which they were made, if the group knows it, and otherwise by name.
+    pub fn links(&self) -> Result<Vec<Link>> {
+        link::links(&self.file.store, &self.header()?)
+    }
+
+    pub fn names(&self) -> Result<Vec<String>> {
+        Ok(self.links()?.into_iter().map(|link| crate::cursor::text(&link.name)).collect())
+    }
+
+    /// The object to which a path leads, or None if there is none. A path that begins with a slash begins at the root.
+    pub fn get(&self, path: &str) -> Result<Option<Object>> {
+        let is_from_root = path.starts_with('/') || self.address == self.file.store.root;
+        if is_from_root {
+            let known = self.file.paths.lock().get(path).copied();
+            if let Some(address) = known {
+                return Ok(Some(self.file.at(address)?));
+            }
+        }
+        let Some((file, address)) = self.find(path, 0)? else { return Ok(None) };
+        if is_from_root && Arc::ptr_eq(&file, &self.file) {
+            let mut paths = file.paths.lock();
+            let gone = (paths.len() >= MOST_KNOWN).then(|| std::mem::take(&mut *paths));
+            paths.insert(path.into(), address);
+            drop(paths);
+            drop(gone);
+        }
+        Ok(Some(file.at(address)?))
+    }
+
+    fn find(&self, path: &str, links: usize) -> Result<Option<(Arc<File>, u64)>> {
+        if links > MOST_LINKS {
+            return damaged(format!("the links of {path} lead to each other"));
+        }
+        let start = if path.starts_with('/') { self.file.store.root } else { self.address };
+        let mut here = Group { file: self.file.clone(), address: start };
+        for name in path.split('/').filter(|name| !name.is_empty() && *name != ".") {
+            let header = here.header()?;
+            let target = match link::find(&here.file.store, &header, name.as_bytes())? {
+                None => return Ok(None),
+                Some(Target::Object(address)) => Some((here.file.clone(), address)),
+                Some(Target::Path(path)) => here.find(&path, links + 1)?,
+                Some(Target::Other { file, path }) => match here.file.other(&file)? {
+                    Some(file) => file.root().find(&path, links + 1)?,
+                    None => None,
+                },
+                Some(Target::Unknown(kind)) => return unsupported(format!("{name} is a link of the unknown kind {kind}")),
+            };
+            let Some((file, address)) = target else { return Ok(None) };
+            here = Group { file, address };
+        }
+        Ok(Some((here.file, here.address)))
+    }
+
+    pub fn attributes(&self) -> Attributes {
+        Attributes { file: self.file.clone(), address: self.address }
+    }
+}
+
+/// The attributes of an object.
+#[derive(Clone)]
+pub struct Attributes {
+    pub file: Arc<File>,
+    pub address: u64,
+}
+
+impl Attributes {
+    pub fn names(&self) -> Result<Vec<String>> {
+        attribute::names(&self.file.store, &Header::read(&self.file.store, self.address)?)
+    }
+
+    pub fn get(&self, name: &str) -> Result<Option<Attribute>> {
+        attribute::find(&self.file.store, &Header::read(&self.file.store, self.address)?, name.as_bytes())
+    }
+}

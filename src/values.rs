@@ -1,0 +1,187 @@
+//! Everything that a dataset or an attribute can have, in memory: tensors of numbers, texts, lists and references.
+
+use bolide_base::{Array, DType};
+
+use crate::attribute::Attribute;
+use crate::canvas::Canvas;
+use crate::columns::{Column, Item};
+use crate::cursor::Cursor;
+use crate::dataset::{Ask, Dataset, whole};
+use crate::datatype::{Datatype, Padding};
+use crate::error::{Error, Result, damaged, unsupported};
+use crate::heap::GlobalHeaps;
+use crate::read::Request;
+use crate::store::Store;
+
+pub enum Values {
+    Numbers(Array),
+    /// Mostly UTF-8, but nobody checks what a program writes.
+    Texts(Vec<Vec<u8>>),
+    /// Lists of different lengths, one after the other. List `i` goes from offset `i` to offset `i + 1`.
+    Lists { offsets: Vec<i64>, values: Vec<Part> },
+    /// Addresses of objects, for [`crate::File::at`]. None leads nowhere.
+    References(Vec<Option<u64>>),
+}
+
+/// The values of one column.
+pub struct Part {
+    /// Its name, if an element has several parts, and those of the parts that it is in.
+    pub names: Vec<String>,
+    pub shape: Vec<usize>,
+    pub values: Values,
+}
+
+impl Dataset {
+    /// Reads some boxes, which together have this shape.
+    pub fn load(
+        &self,
+        requests: &[Request],
+        shape: &[usize],
+        asks: &[Ask],
+        threads: Option<usize>,
+    ) -> Result<Vec<Part>> {
+        let columns = &self.about.columns;
+        load(&self.file.store, columns, asks, shape, |canvases| self.read(requests, asks, canvases, threads))
+    }
+
+    /// Reads all of it.
+    pub fn load_all(&self) -> Result<Vec<Part>> {
+        let shape = lengths(self.about.shape());
+        let count = if self.about.space.is_null { 0 } else { self.about.columns.len() };
+        let asks: Vec<Ask> = (0..count).map(|column| Ask { column, dtype: None }).collect();
+        self.load(&[whole(self.about.shape())], &shape, &asks, None)
+    }
+
+    /// Reads some boxes right into the memory of the caller. Its type and its shape have to fit.
+    pub fn load_into(&self, out: &mut [u8], requests: &[Request], ask: Ask, threads: Option<usize>) -> Result<()> {
+        self.read(requests, &[ask], &[Canvas::new(out)], threads)
+    }
+}
+
+impl Attribute {
+    pub fn load(&self, store: &Store) -> Result<Vec<Part>> {
+        if self.space.is_null {
+            return Ok(vec![]);
+        }
+        load_bytes(store, &self.datatype, &self.data, &self.space.shape)
+    }
+}
+
+/// Elements that are in memory already, as the file has them.
+fn load_bytes(store: &Store, datatype: &Datatype, data: &[u8], shape: &[u64]) -> Result<Vec<Part>> {
+    let columns = Column::of(datatype)?;
+    let asks: Vec<Ask> = (0..columns.len()).map(|column| Ask { column, dtype: None }).collect();
+    load(store, &columns, &asks, &lengths(shape), |canvases| {
+        crate::dataset::read_bytes(datatype, &columns, data, shape, canvases)
+    })
+}
+
+fn lengths(shape: &[u64]) -> Vec<usize> {
+    shape.iter().map(|&length| length as usize).collect()
+}
+
+fn load(
+    store: &Store,
+    columns: &[Column],
+    asks: &[Ask],
+    shape: &[usize],
+    fill: impl FnOnce(&[Canvas<'_>]) -> Result<()>,
+) -> Result<Vec<Part>> {
+    let mut arrays = vec![];
+    for ask in asks {
+        let Some(column) = columns.get(ask.column) else { return crate::error::argument("there is no such column") };
+        let shape: Vec<usize> = shape.iter().copied().chain(column.shape()).collect();
+        arrays.push(match (&column.item, ask.dtype) {
+            (Item::Number(_), Some(dtype)) => Array::new(dtype, &shape)?,
+            (Item::Number(number), None) => Array::new(number.dtype()?, &shape)?,
+            (_, None) => Array::new(DType::UInt8, &[&shape[..], &[column.size]].concat())?,
+            _ => return crate::error::argument("only numbers can become another type"),
+        });
+    }
+    let canvases: Vec<Canvas<'_>> = arrays.iter_mut().map(|array| Canvas::new(array.bytes_mut())).collect();
+    fill(&canvases)?;
+    drop(canvases);
+    let mut parts = vec![];
+    for (ask, array) in asks.iter().zip(arrays) {
+        let column = &columns[ask.column];
+        let shape = shape.iter().copied().chain(column.shape()).collect();
+        let values = match &column.item {
+            Item::Number(_) => Values::Numbers(array),
+            item => resolve(store, item, column.size, array.bytes())?,
+        };
+        parts.push(Part { names: column.names.clone(), shape, values });
+    }
+    Ok(parts)
+}
+
+/// Follows what a file has in place of texts and lists.
+fn resolve(store: &Store, item: &Item, size: usize, data: &[u8]) -> Result<Values> {
+    let mut heaps = GlobalHeaps::default();
+    let slots = data.chunks_exact(size);
+    match item {
+        Item::Number(_) => Err(Error::Internal("numbers are where they are".into())),
+        Item::Text(padding) => Ok(Values::Texts(slots.map(|text| trim(text, *padding).to_vec()).collect())),
+        Item::LongText => {
+            let texts = slots.map(|slot| {
+                let mut out = vec![];
+                follow(store, &mut heaps, slot, 1, &mut out)?;
+                Ok(out)
+            });
+            Ok(Values::Texts(texts.collect::<Result<_>>()?))
+        }
+        Item::List(base) => {
+            let (mut offsets, mut bytes) = (vec![0], vec![]);
+            for slot in slots {
+                follow(store, &mut heaps, slot, base.size, &mut bytes)?;
+                offsets.push((bytes.len() / base.size) as i64);
+            }
+            let count = (bytes.len() / base.size) as u64;
+            Ok(Values::Lists { offsets, values: load_bytes(store, base, &bytes, &[count])? })
+        }
+        Item::Reference(kind) => {
+            let references = slots.map(|slot| {
+                let mut cursor = Cursor::new(slot);
+                let address = cursor.address(store.sizes)?.filter(|&address| address != 0);
+                match (kind, address) {
+                    (0, address) => Ok(address),
+                    (1, None) => Ok(None),
+                    // The heap has the address of the dataset, and which part of it is meant.
+                    (1, Some(heap)) => {
+                        let heap = heaps.get(store, heap)?;
+                        Cursor::new(heap.get(cursor.u32()?)?).address(store.sizes)
+                    }
+                    _ => unsupported(format!("references of the kind {kind} are not known yet")),
+                }
+            });
+            Ok(Values::References(references.collect::<Result<_>>()?))
+        }
+    }
+}
+
+/// Adds the elements to which a slot leads: their number, and their place in the heap of the file.
+fn follow(store: &Store, heaps: &mut GlobalHeaps, slot: &[u8], size: usize, out: &mut Vec<u8>) -> Result<()> {
+    let mut cursor = Cursor::new(slot);
+    let count = cursor.u32()? as usize;
+    let (heap, index) = (cursor.address(store.sizes)?, cursor.u32()?);
+    let (Some(heap @ 1..), 1..) = (heap, count) else { return Ok(()) };
+    let heap = heaps.get(store, heap)?;
+    let object = heap.get(index)?;
+    match count.checked_mul(size).and_then(|len| object.get(..len)) {
+        Some(bytes) => {
+            let no_room = |_| Error::Memory("there is no room for all lists".into());
+            out.try_reserve(bytes.len()).map_err(no_room)?;
+            out.extend_from_slice(bytes);
+            Ok(())
+        }
+        None => damaged("a list is longer than its place in the heap"),
+    }
+}
+
+fn trim(text: &[u8], padding: Padding) -> &[u8] {
+    let end = |fill: u8| text.iter().rposition(|&byte| byte != fill).map_or(0, |last| last + 1);
+    match padding {
+        Padding::Zero => &text[..text.iter().position(|&byte| byte == 0).unwrap_or(text.len())],
+        Padding::Zeros => &text[..end(0)],
+        Padding::Spaces => &text[..end(b' ')],
+    }
+}

@@ -1,0 +1,424 @@
+//! Datasets: what is in them, and how to read it.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use bolide_base::{DType, Source, pool};
+
+use crate::canvas::Canvas;
+use crate::columns::{Column, Item, Want};
+use crate::cursor::Cursor;
+use crate::datatype::Datatype;
+use crate::error::{Result, argument, damaged, unsupported};
+use crate::file::{File, Object};
+use crate::filters::Pipeline;
+use crate::heap::{GlobalHeap, LocalHeap};
+use crate::layout::Layout;
+use crate::object::{Header, kind};
+use crate::read::{Axis, Elements, Request, Storage, read};
+use crate::space::Space;
+use crate::virtuals::{Mapping, Selection, are_apart};
+
+/// What the header of a dataset says.
+pub struct About {
+    pub address: u64,
+    pub space: Space,
+    pub datatype: Datatype,
+    /// The tensors that it makes: one, or one for each part of an element.
+    pub columns: Vec<Column>,
+    pub pipeline: Pipeline,
+    layout: Layout,
+    /// One element, as bytes.
+    fill: Vec<u8>,
+    outside: Outside,
+}
+
+/// Data that is not where the layout says.
+enum Outside {
+    Nothing,
+    /// In the header itself.
+    Memory(Vec<u8>),
+    /// In files without any format.
+    Files(Segments),
+    Mappings(Vec<Mapping>),
+}
+
+#[derive(Clone)]
+pub struct Dataset {
+    pub file: Arc<File>,
+    pub about: Arc<About>,
+}
+
+/// A column that somebody wants. Without a type, it is the one of the file.
+#[derive(Clone, Copy, Debug)]
+pub struct Ask {
+    pub column: usize,
+    pub dtype: Option<DType>,
+}
+
+impl About {
+    pub(crate) fn parse(file: &Arc<File>, address: u64, header: &Header) -> Result<Self> {
+        let store = &file.store;
+        let body = |kind| match header.find(kind) {
+            Some(message) => Ok(Some(message.body(store)?)),
+            None => Ok(None),
+        };
+        let (Some(space), Some(datatype), Some(layout)) =
+            (body(kind::DATASPACE)?, body(kind::DATATYPE)?, body(kind::LAYOUT)?)
+        else {
+            return damaged("a dataset has no shape or no type");
+        };
+        let mut space = Space::parse(&space, store.sizes)?;
+        let datatype = Datatype::parse(&datatype)?;
+        if (space.count() as u128) * (datatype.size as u128) > 1 << 62 {
+            return damaged("a dataset has an impossible number of elements");
+        }
+        let columns = Column::of(&datatype)?;
+        let layout = Layout::parse(&layout, store.sizes, &space, datatype.size as u64)?;
+        let pipeline = body(kind::FILTERS)?.map(|message| Pipeline::parse(&message)).transpose()?.unwrap_or_default();
+        let value = match (body(kind::FILL)?, body(kind::OLD_FILL)?) {
+            (Some(message), _) => fill_value(&message)?,
+            (None, Some(message)) => old_fill_value(&message)?,
+            (None, None) => None,
+        };
+        let fill = match value {
+            Some(value) if value.len() == datatype.size => value,
+            None => vec![0; datatype.size],
+            _ => return damaged("the fill value has another type than the dataset"),
+        };
+        let outside = match (&layout, body(kind::EXTERNAL_FILES)?) {
+            (Layout::Compact(bytes), _) => {
+                if (bytes.len() as u64) < space.count() * datatype.size as u64 {
+                    return damaged("a dataset has fewer bytes than elements");
+                }
+                Outside::Memory(bytes.clone())
+            }
+            (Layout::Virtual(Some((heap, index))), _) => {
+                let heap = GlobalHeap::open(store, *heap)?;
+                let mut mappings = Mapping::parse(heap.get(*index)?, store.sizes)?;
+                grow(file, &mut space, &mut mappings)?;
+                Outside::Mappings(mappings)
+            }
+            (Layout::Contiguous(_), Some(message)) => Outside::Files(Segments::open(file, &message)?),
+            _ => Outside::Nothing,
+        };
+        Ok(Self { address, space, datatype, columns, pipeline, layout, fill, outside })
+    }
+
+    pub fn shape(&self) -> &[u64] {
+        &self.space.shape
+    }
+
+    /// The shape of the chunks in which the data is written.
+    pub fn chunks(&self) -> Option<&[u64]> {
+        match &self.layout {
+            Layout::Chunked(chunks) => Some(&chunks.shape),
+            _ => None,
+        }
+    }
+
+    pub fn is_virtual(&self) -> bool {
+        matches!(self.layout, Layout::Virtual(_))
+    }
+}
+
+/// Virtual datasets can have parts without end. They are as long as what is there now.
+fn grow(file: &Arc<File>, space: &mut Space, mappings: &mut Vec<Mapping>) -> Result<()> {
+    let mut ends: Vec<Option<u64>> = vec![None; space.shape.len()];
+    let mut all = vec![];
+    for mapping in std::mem::take(mappings) {
+        let is_endless = mapping.end(&[u64::MAX; 32]).is_some();
+        if is_endless {
+            // The end of the data in the other dataset is the end here.
+            if let Some(source) = open(file, &mapping, true)?
+                && let Some((axis, end)) = mapping.end(source.about.shape())
+                && let Some(known) = ends.get_mut(axis)
+            {
+                *known = (*known).max(Some(end));
+            }
+            all.push(mapping);
+        } else if mapping.is_numbered() && mapping.here.has_no_end() {
+            for i in 0.. {
+                let block = mapping.numbered(i);
+                if open(file, &block, true)?.is_none() {
+                    break;
+                }
+                if let Some((axis, end)) = mapping.block_end(i)
+                    && let Some(known) = ends.get_mut(axis)
+                {
+                    *known = (*known).max(Some(end));
+                }
+                all.push(block);
+            }
+        } else {
+            all.push(mapping);
+        }
+    }
+    for (length, end) in space.shape.iter_mut().zip(ends) {
+        *length = end.map_or(*length, |end| end.max(*length));
+    }
+    *mappings = all;
+    Ok(())
+}
+
+/// The other dataset of a mapping. None means that it is not there, and that this is fine.
+fn open(file: &Arc<File>, mapping: &Mapping, may_be_missing: bool) -> Result<Option<Dataset>> {
+    let missing = || {
+        if may_be_missing || file.options().fill_missing {
+            return Ok(None);
+        }
+        let Mapping { file, path, .. } = mapping;
+        Err(crate::error::Error::Missing(format!(
+            "this dataset has data of the dataset {path} in the file {file}, which is not there"
+        )))
+    };
+    let other = match file.other(&mapping.file) {
+        Err(crate::error::Error::Missing(_)) => return missing(),
+        other => other?,
+    };
+    match other.map(|other| other.root().get(&mapping.path)).transpose()?.flatten() {
+        Some(Object::Dataset(dataset)) => Ok(Some(dataset)),
+        _ => missing(),
+    }
+}
+
+fn fill_value(message: &[u8]) -> Result<Option<Vec<u8>>> {
+    let mut cursor = Cursor::new(message);
+    let version = cursor.u8()?;
+    let has_value = match version {
+        1 | 2 => {
+            cursor.skip(2)?;
+            cursor.u8()? != 0
+        }
+        3 => cursor.u8()? & 0x20 != 0,
+        _ => return unsupported(format!("version {version} of fill values is not known yet")),
+    };
+    if !has_value {
+        return Ok(None);
+    }
+    old_fill_value(cursor.rest())
+}
+
+/// An empty value stands for zeros.
+fn old_fill_value(message: &[u8]) -> Result<Option<Vec<u8>>> {
+    let mut cursor = Cursor::new(message);
+    let len = cursor.u32()?;
+    if len == 0 || len == u32::MAX {
+        return Ok(None);
+    }
+    Ok(Some(cursor.take(len as usize)?.to_vec()))
+}
+
+/// Parts of files without any format, one after the other.
+struct Segments(Vec<(Range<u64>, bolide_base::File, u64)>);
+
+impl Segments {
+    fn open(file: &Arc<File>, message: &[u8]) -> Result<Self> {
+        let sizes = file.store.sizes;
+        let mut cursor = Cursor::new(message);
+        let version = cursor.u8()?;
+        if version != 1 {
+            return unsupported(format!("version {version} of the list of files with data is not known yet"));
+        }
+        cursor.skip(5)?;
+        let count = cursor.u16()?;
+        let names = LocalHeap::open(&file.store, cursor.place(sizes)?)?;
+        let (mut parts, mut start) = (vec![], 0u64);
+        for _ in 0..count {
+            let name = crate::cursor::text(names.text(cursor.length(sizes)?)?);
+            let (offset, mut len) = (cursor.length(sizes)?, cursor.length(sizes)?);
+            let Some(path) = file.locate(&name)? else {
+                return Err(crate::error::Error::Missing(format!("the file {name} with the data is not there")));
+            };
+            let raw = bolide_base::File::open(path)?;
+            if len == u64::MAX >> (64 - 8 * sizes.length) {
+                len = raw.size().saturating_sub(offset);
+            }
+            let Some(end) = start.checked_add(len) else { return damaged("a file with data is impossibly long") };
+            parts.push((start..end, raw, offset));
+            start = end;
+        }
+        Ok(Self(parts))
+    }
+}
+
+impl Source for Segments {
+    fn size(&self) -> u64 {
+        self.0.last().map_or(0, |part| part.0.end)
+    }
+
+    fn read_at(&self, mut out: &mut [u8], mut at: u64) -> Result<()> {
+        while !out.is_empty() {
+            let i = self.0.partition_point(|part| part.0.end <= at);
+            let Some((range, file, offset)) = self.0.get(i) else {
+                return damaged("the files with the data are shorter than the dataset");
+            };
+            let here = (range.end - at).min(out.len() as u64);
+            let (now, later) = out.split_at_mut(here as usize);
+            file.read_at(now, offset.saturating_add(at - range.start))?;
+            (out, at) = (later, at + here);
+        }
+        Ok(())
+    }
+}
+
+/// Bytes that are in memory already.
+struct Memory<'a>(&'a [u8]);
+
+impl Source for Memory<'_> {
+    fn size(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
+        match self.view(at..at.saturating_add(out.len() as u64)) {
+            Some(bytes) => {
+                out.copy_from_slice(bytes);
+                Ok(())
+            }
+            None => damaged("a dataset has fewer bytes than elements"),
+        }
+    }
+
+    fn view(&self, range: Range<u64>) -> Option<&[u8]> {
+        self.0.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
+    }
+}
+
+impl Dataset {
+    /// Fills one canvas for each column that somebody asks for.
+    pub(crate) fn read(
+        &self,
+        requests: &[Request],
+        asks: &[Ask],
+        canvases: &[Canvas<'_>],
+        threads: Option<usize>,
+    ) -> Result<()> {
+        let about = &*self.about;
+        let mut wants = vec![];
+        for ask in asks {
+            let Some(column) = about.columns.get(ask.column) else { return argument("there is no such column") };
+            wants.push(Want::new(column, ask.dtype)?);
+        }
+        let store = &self.file.store;
+        let storage = match (&about.outside, &about.layout) {
+            (Outside::Memory(bytes), _) => return self.elements(Storage::Flat(&Memory(bytes), 0), requests, &wants, canvases, threads),
+            (Outside::Files(files), _) => Storage::Flat(files, 0),
+            (Outside::Mappings(mappings), _) => return self.gather(mappings, requests, asks, &wants, canvases, threads),
+            (_, Layout::Contiguous(Some(address))) => {
+                let bytes = about.space.count() * about.datatype.size as u64;
+                Storage::Flat(store.source(), store.position(*address, bytes)?)
+            }
+            (_, Layout::Chunked(chunks)) => {
+                Storage::Chunked { store, chunks, pipeline: &about.pipeline, cache: &self.file.cache }
+            }
+            _ => Storage::Nowhere,
+        };
+        self.elements(storage, requests, &wants, canvases, threads)
+    }
+
+    fn elements(
+        &self,
+        storage: Storage<'_>,
+        requests: &[Request],
+        wants: &[Want],
+        canvases: &[Canvas<'_>],
+        threads: Option<usize>,
+    ) -> Result<()> {
+        let About { space, datatype, fill, .. } = &*self.about;
+        read(&Elements { storage, shape: &space.shape, size: datatype.size, fill }, requests, wants, canvases, threads)
+    }
+
+    /// Reads a virtual dataset out of all others that have a part of it.
+    fn gather(
+        &self,
+        mappings: &[Mapping],
+        requests: &[Request],
+        asks: &[Ask],
+        wants: &[Want],
+        canvases: &[Canvas<'_>],
+        threads: Option<usize>,
+    ) -> Result<()> {
+        // Which parts of the other datasets are needed.
+        let mut parts: Vec<(Dataset, Vec<Request>)> = vec![];
+        for mapping in mappings.iter().filter(|mapping| mapping.here != Selection::Nothing) {
+            if !requests.iter().any(|request| mapping.touches(request)) {
+                continue;
+            }
+            let Some(source) = open(&self.file, mapping, false)? else { continue };
+            let mut needed = vec![];
+            for request in requests {
+                needed.extend(mapping.requests(request, self.about.shape(), source.about.shape())?);
+            }
+            if !needed.is_empty() {
+                parts.push((source, needed));
+            }
+        }
+        // Some elements can be in no part, and some in several. Then the last one counts.
+        let count = |requests: &[Request]| requests.iter().map(Request::count).sum::<usize>();
+        let are_apart = are_apart(mappings);
+        if !are_apart || parts.iter().map(|part| count(&part.1)).sum::<usize>() < count(requests) {
+            self.elements(Storage::Nowhere, requests, wants, canvases, threads)?;
+        }
+        let mut jobs = vec![];
+        for (source, needed) in &parts {
+            jobs.push((source, needed, source.like(self, asks)?));
+        }
+        let threads = threads.unwrap_or_else(pool::available);
+        if jobs.len() < threads || !are_apart {
+            return jobs.iter().try_for_each(|(source, needed, asks)| source.read(needed, asks, canvases, Some(threads)));
+        }
+        pool::try_run(jobs.len(), threads, |i| {
+            let (source, needed, asks) = &jobs[i];
+            source.read(needed, asks, canvases, Some(1))
+        })
+    }
+
+    /// The same columns as in another dataset, with the types that they have there.
+    fn like(&self, virtual_one: &Dataset, asks: &[Ask]) -> Result<Vec<Ask>> {
+        let is_same_file = Arc::ptr_eq(&self.file, &virtual_one.file);
+        let (own, others) = (&self.about.columns, &virtual_one.about.columns);
+        let find = |ask: &Ask| {
+            let wanted = &others[ask.column];
+            let place = own.iter().position(|column| column.names == wanted.names);
+            let Some(column) = place.filter(|&i| own[i].shape().eq(wanted.shape())) else {
+                return unsupported("a part of a virtual dataset has another type than the dataset");
+            };
+            match (&own[column].item, &wanted.item) {
+                (Item::Number(_), Item::Number(number)) => {
+                    let dtype = ask.dtype.map_or_else(|| number.dtype(), Ok)?;
+                    Ok(Ask { column, dtype: Some(dtype) })
+                }
+                // Texts and lists of any length are in the heap of one file. Here nobody would know of which.
+                (one, other) if one == other && own[column].size == wanted.size => match one {
+                    Item::LongText | Item::List(_) | Item::Reference(_) if !is_same_file => {
+                        unsupported("a virtual dataset with texts or lists of other files cannot be read yet")
+                    }
+                    _ => Ok(Ask { column, dtype: None }),
+                },
+                _ => unsupported("a part of a virtual dataset has another type than the dataset"),
+            }
+        };
+        asks.iter().map(find).collect()
+    }
+}
+
+/// Makes tensors of elements that are in memory, as the file has them.
+pub(crate) fn read_bytes(
+    datatype: &Datatype,
+    columns: &[Column],
+    data: &[u8],
+    shape: &[u64],
+    canvases: &[Canvas<'_>],
+) -> Result<()> {
+    let wants = columns.iter().map(|column| Want::new(column, None)).collect::<Result<Vec<_>>>()?;
+    let fill = vec![0; datatype.size];
+    let elements = Elements { storage: Storage::Flat(&Memory(data), 0), shape, size: datatype.size, fill: &fill };
+    read(&elements, &[whole(shape)], &wants, canvases, None)
+}
+
+/// All elements of a dataset.
+pub fn whole(shape: &[u64]) -> Request {
+    let axes = shape.iter().map(|&length| Axis::Range { start: 0, step: 1, count: length as usize }).collect();
+    Request::new(axes)
+}

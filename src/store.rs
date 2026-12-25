@@ -1,0 +1,285 @@
+//! The structures of a file as checked bytes, and the superblock, which says how to read all others.
+
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::ops::{Deref, Range};
+use std::sync::Arc;
+
+use bolide_base::Source;
+use bolide_base::lock::Lock;
+
+use crate::cursor::{Cursor, Sizes, lookup3};
+use crate::error::{Result, damaged, unsupported};
+
+/// Structures are small and lie close together, so they are read in blocks of this size, which stay in memory.
+const BLOCK: u64 = 16 << 10;
+/// From far away, where every read costs a wait.
+const REMOTE_BLOCK: u64 = 256 << 10;
+/// So many bytes of blocks, and as many of structures, stay in memory.
+const KEPT: u64 = 64 << 20;
+
+/// A source where every read costs a wait, such as a server. Many reads at the same time cost one wait.
+pub trait Remote: Source {
+    fn read_many(&self, ranges: &[Range<u64>]) -> Result<Vec<Vec<u8>>>;
+}
+
+/// Where the bytes of a file are.
+#[derive(Clone)]
+pub enum Place {
+    Near(Arc<dyn Source>),
+    Far(Arc<dyn Remote>),
+}
+
+impl Place {
+    fn source(&self) -> &dyn Source {
+        match self {
+            Place::Near(source) => source,
+            Place::Far(source) => &**source,
+        }
+    }
+}
+
+const SIGNATURE: &[u8; 8] = b"\x89HDF\r\n\x1a\n";
+
+/// A piece of a block, or bytes of its own.
+#[derive(Clone)]
+pub struct Bytes {
+    block: Arc<[u8]>,
+    range: Range<usize>,
+}
+
+impl Bytes {
+    /// Leaves out the first bytes.
+    pub fn skip(&mut self, n: usize) {
+        self.range.start = (self.range.start + n).min(self.range.end);
+    }
+}
+
+impl Deref for Bytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.block[self.range.clone()]
+    }
+}
+
+/// What was read lately. When there is too much of it, all of it goes.
+struct Kept<K, V> {
+    map: HashMap<K, V>,
+    bytes: u64,
+}
+
+impl<K, V> Default for Kept<K, V> {
+    fn default() -> Self {
+        Self { map: HashMap::new(), bytes: 0 }
+    }
+}
+
+impl<K: Eq + Hash, V> Kept<K, V> {
+    /// The answer is what has to go, for the caller to drop after opening the lock.
+    #[must_use]
+    fn keep(&mut self, key: K, value: V, bytes: u64) -> Option<HashMap<K, V>> {
+        let gone = (self.bytes > KEPT).then(|| std::mem::take(self).map);
+        self.bytes += bytes;
+        self.map.insert(key, value);
+        gone
+    }
+}
+
+pub struct Store {
+    pub place: Place,
+    size: u64,
+    /// Where address 0 is. Some programs put their own bytes in front of the HDF5 file.
+    base: u64,
+    pub sizes: Sizes,
+    pub root: u64,
+    /// The object header with messages about the whole file.
+    pub extension: Option<u64>,
+    /// Another program has the file open to write, or ended without closing it.
+    pub is_open_elsewhere: bool,
+    blocks: Lock<Kept<u64, Arc<[u8]>>>,
+    /// Structures whose checksums were right.
+    structures: Lock<Kept<(u64, u64), Bytes>>,
+}
+
+impl Store {
+    pub fn open(place: Place) -> Result<Self> {
+        let len = place.source().size();
+        let mut store = Store {
+            place,
+            size: len,
+            base: 0,
+            sizes: Sizes { offset: 8, length: 8 },
+            root: 0,
+            extension: None,
+            is_open_elsewhere: false,
+            blocks: Lock::default(),
+            structures: Lock::default(),
+        };
+        let mut start = 0;
+        while start + 8 > len || *store.bytes(start, 8)? != SIGNATURE[..] {
+            start = if start == 0 { 512 } else { start * 2 };
+            if start + 8 > len {
+                return damaged("this is not an HDF5 file: its signature is missing");
+            }
+        }
+        let head = store.bytes(start, 128.min(len - start))?;
+        let mut cursor = Cursor::new(&head);
+        cursor.skip(8)?;
+        let version = cursor.u8()?;
+        let (base, end) = match version {
+            0 | 1 => {
+                cursor.skip(4)?;
+                store.sizes = sizes_of(cursor.u8()?, cursor.u8()?)?;
+                // The unused byte, the sizes of nodes, which the nodes say too, and the flags. Version 1 has 4 more.
+                cursor.skip(if version == 0 { 9 } else { 13 })?;
+                let base = cursor.place(store.sizes)?;
+                cursor.address(store.sizes)?;
+                let end = cursor.place(store.sizes)?;
+                if cursor.address(store.sizes)?.is_some() {
+                    return unsupported("this file is one part of a file that was written in several parts");
+                }
+                cursor.address(store.sizes)?;
+                store.root = cursor.place(store.sizes)?;
+                (base, end)
+            }
+            2 | 3 => {
+                store.sizes = sizes_of(cursor.u8()?, cursor.u8()?)?;
+                // One flag says that somebody has the file open to write, and another one that this may go on while we read.
+                store.is_open_elsewhere = version == 3 && cursor.u8()? & 0b101 == 1;
+                if version == 2 {
+                    cursor.skip(1)?;
+                }
+                let base = cursor.place(store.sizes)?;
+                store.extension = cursor.address(store.sizes)?;
+                let end = cursor.place(store.sizes)?;
+                store.root = cursor.place(store.sizes)?;
+                let checked = lookup3(&head[..cursor.at()]);
+                if cursor.u32()? != checked {
+                    return damaged("the checksum of the superblock is wrong");
+                }
+                (base, end)
+            }
+            _ => return unsupported(format!("version {version} of the HDF5 file format is not known yet")),
+        };
+        // If bytes were put in front of the file afterwards, its base is out of date, and the signature is right.
+        store.base = start;
+        let end = end.saturating_sub(base).saturating_add(start);
+        if end > len {
+            return damaged(format!("it should have {end} bytes and has {len}, so a part of it is missing"));
+        }
+        store.blocks = Lock::default();
+        Ok(store)
+    }
+
+    pub fn source(&self) -> &dyn Source {
+        self.place.source()
+    }
+
+    /// How many bytes there are from address 0 on.
+    pub fn len(&self) -> u64 {
+        self.size.saturating_sub(self.base)
+    }
+
+    /// Where these bytes are in the source, which has all of them.
+    pub fn position(&self, address: u64, bytes: u64) -> Result<u64> {
+        match address.checked_add(bytes) {
+            Some(end) if end <= self.len() => Ok(self.base + address),
+            _ => damaged(format!("{bytes} bytes at {address} would lie behind the end of the file")),
+        }
+    }
+
+    /// The bytes of a structure. Nothing is allocated for bytes that the file does not have.
+    pub fn bytes(&self, address: u64, len: u64) -> Result<Bytes> {
+        let start = self.position(address, len)?;
+        let size = if let Place::Far(_) = self.place { REMOTE_BLOCK } else { BLOCK };
+        let (first, last) = (start / size, (start + len.max(1) - 1) / size);
+        if first == last {
+            let from = (start % size) as usize;
+            return Ok(Bytes { block: self.block(first, size)?, range: from..from + len as usize });
+        }
+        let mut whole = vec![0; len as usize];
+        if last - first > 4 {
+            self.source().read_at(&mut whole, start)?;
+        } else {
+            for number in first..=last {
+                let (block, at) = (self.block(number, size)?, number * size);
+                let (from, to) = (start.max(at), (start + len).min(at + size));
+                whole[(from - start) as usize..(to - start) as usize]
+                    .copy_from_slice(&block[(from - at) as usize..(to - at) as usize]);
+            }
+        }
+        Ok(Bytes { range: 0..whole.len(), block: whole.into() })
+    }
+
+    fn block(&self, number: u64, size: u64) -> Result<Arc<[u8]>> {
+        let known = self.blocks.lock().map.get(&number).cloned();
+        if let Some(block) = known {
+            return Ok(block);
+        }
+        let start = number * size;
+        let mut block = vec![0; size.min(self.size.saturating_sub(start)) as usize];
+        self.source().read_at(&mut block, start)?;
+        let block: Arc<[u8]> = block.into();
+        let gone = self.blocks.lock().keep(number, block.clone(), size);
+        drop(gone);
+        Ok(block)
+    }
+
+    /// The same for long structures without a checksum, which are needed again and again.
+    pub fn kept(&self, address: u64, len: u64) -> Result<Bytes> {
+        if len <= BLOCK {
+            return self.bytes(address, len);
+        }
+        let known = self.structures.lock().map.get(&(address, len)).cloned();
+        if let Some(bytes) = known {
+            return Ok(bytes);
+        }
+        let bytes = self.bytes(address, len)?;
+        let gone = self.structures.lock().keep((address, len), bytes.clone(), len);
+        drop(gone);
+        Ok(bytes)
+    }
+
+    /// A structure that ends with a checksum, and may begin with a signature. The answer has neither.
+    pub fn checked(&self, address: u64, len: u64, signature: Option<&[u8; 4]>) -> Result<Bytes> {
+        let known = self.structures.lock().map.get(&(address, len)).cloned();
+        if let Some(bytes) = known {
+            return Ok(bytes);
+        }
+        if len < 8 {
+            return damaged("a structure is too short");
+        }
+        let mut bytes = self.bytes(address, len)?;
+        if let Some(signature) = signature {
+            Cursor::new(&bytes).signature(signature)?;
+        }
+        check(&bytes)?;
+        bytes.range.end -= 4;
+        bytes.skip(if signature.is_some() { 4 } else { 0 });
+        let gone = self.structures.lock().keep((address, len), bytes.clone(), len);
+        drop(gone);
+        Ok(bytes)
+    }
+}
+
+/// Compares the last 4 bytes with the checksum of all others.
+pub fn check(bytes: &[u8]) -> Result<()> {
+    match bytes.split_last_chunk::<4>() {
+        Some((body, sum)) if lookup3(body) == u32::from_le_bytes(*sum) => Ok(()),
+        _ => damaged("a checksum is wrong"),
+    }
+}
+
+fn sizes_of(offset: u8, length: u8) -> Result<Sizes> {
+    if [offset, length].iter().any(|size| ![2, 4, 8].contains(size)) {
+        return unsupported(format!("addresses of {offset} bytes and lengths of {length} bytes"));
+    }
+    Ok(Sizes { offset: offset.into(), length: length.into() })
+}
+
+impl From<Vec<u8>> for Bytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self { range: 0..bytes.len(), block: bytes.into() }
+    }
+}
