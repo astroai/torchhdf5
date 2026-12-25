@@ -15,7 +15,8 @@ use crate::filters::Pipeline;
 use crate::heap::{GlobalHeap, LocalHeap};
 use crate::layout::Layout;
 use crate::object::{Header, kind};
-use crate::read::{Axis, Elements, Request, Storage, read};
+use crate::read::{Elements, Storage, read};
+use crate::request::{Axis, Request};
 use crate::space::Space;
 use crate::virtuals::{Mapping, Selection, are_apart};
 

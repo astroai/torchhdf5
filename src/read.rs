@@ -1,7 +1,6 @@
 //! Reads a part of a dataset into tensors. Threads decode different chunks at the same time, each of them right into
 //! the place where its numbers belong, if the numbers need nothing else.
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::Arc;
@@ -16,14 +15,15 @@ use crate::error::{Result, argument, damaged};
 use crate::filters::{Pipeline, Room};
 use crate::index::{Cells, Place, find};
 use crate::layout::Chunks;
+use crate::near::{Ahead, Fetched};
+use crate::patch::{Grid, Patch, Pieces, Row};
+use crate::request::Request;
 use crate::store::{Place as From, Store};
 
 /// Data without filters is split into pieces of about so many bytes, which threads read at the same time.
 const PIECE: u64 = 2 << 20;
 /// Rows with so many bytes between them are read at once, because one read more takes as long as that.
 const GAP: u64 = 8 << 10;
-/// The same for a source that is far away.
-const FAR_GAP: u64 = 128 << 10;
 /// Rows are read at once up to so many bytes, which still fit into a cache.
 const AT_ONCE: u64 = 512 << 10;
 /// Rows with fewer elements than this are converted together.
@@ -34,136 +34,10 @@ const LONG: usize = 16 << 10;
 const FOR_A_THREAD: usize = 128 << 10;
 /// So many bytes come from far away at once, and are in memory until they are decoded.
 const FAR_BATCH: u64 = 64 << 20;
-
-/// Which elements somebody wants along an axis.
-#[derive(Clone, Debug)]
-pub enum Axis {
-    Range {
-        start: u64,
-        step: u64,
-        count: usize,
-    },
-    /// Any elements, see [`Axis::of`].
-    List(List),
-}
-
-/// Elements in order, each with its place in the output. No two have the same place.
-#[derive(Clone, Debug)]
-pub struct List(pub(crate) Vec<(u64, usize)>);
-
-impl std::ops::Deref for List {
-    type Target = [(u64, usize)];
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl Axis {
-    /// These elements, in any order and as often as somebody wants them.
-    pub fn of(elements: &[u64]) -> Axis {
-        if let [start, rest @ ..] = elements {
-            let step = rest.first().map_or(1, |next| next.saturating_sub(*start));
-            if step > 0
-                && elements.iter().enumerate().all(|(i, &element)| Some(element) == start.checked_add(i as u64 * step))
-            {
-                return Axis::Range { start: *start, step, count: elements.len() };
-            }
-        }
-        let mut list: Vec<(u64, usize)> = elements.iter().copied().zip(0..).collect();
-        if !list.is_sorted() {
-            list.sort_unstable();
-        }
-        Axis::List(List(list))
-    }
-
-    pub fn count(&self) -> usize {
-        match self {
-            Axis::Range { count, .. } => *count,
-            Axis::List(list) => list.len(),
-        }
-    }
-
-    fn is_inside(&self, length: u64) -> bool {
-        match self {
-            Axis::Range { count: 0, .. } => true,
-            Axis::Range { step: 0, .. } => false,
-            Axis::Range { start, step, count } => {
-                let last = (*count as u64 - 1).checked_mul(*step).and_then(|last| last.checked_add(*start));
-                last.is_some_and(|last| last < length)
-            }
-            Axis::List(list) => list.last().is_none_or(|last| last.0 < length),
-        }
-    }
-
-    /// The chunks of this length that it touches, and which of its elements are in each of them.
-    fn split(&self, chunk: u64) -> (Vec<u64>, Vec<Range<usize>>) {
-        let (mut cells, mut parts) = (vec![], vec![]);
-        let mut at = 0;
-        while at < self.count() {
-            let (cell, end) = match self {
-                Axis::Range { start, step, count } => {
-                    let first = start + at as u64 * step;
-                    let cell = first / chunk;
-                    let left = (cell + 1) * chunk - first;
-                    (cell, (*count as u64).min(at as u64 + left.div_ceil(*step)) as usize)
-                }
-                Axis::List(list) => {
-                    let cell = list[at].0 / chunk;
-                    let end = at + list[at..].partition_point(|element| element.0 / chunk == cell);
-                    (cell, end)
-                }
-            };
-            cells.push(cell);
-            parts.push(at..end);
-            at = end;
-        }
-        (cells, parts)
-    }
-}
-
-/// A box of a dataset.
-///
-/// The output has its first element at `base`, and the next one along each axis `steps` elements further on. Boxes that
-/// are read at the same time have no place of the output in common.
-#[derive(Clone, Debug)]
-pub struct Request {
-    pub(crate) axes: Vec<Axis>,
-    pub(crate) base: usize,
-    pub(crate) steps: Vec<usize>,
-}
-
-impl Request {
-    /// A box that fills the whole output.
-    pub fn new(axes: Vec<Axis>) -> Self {
-        let mut steps = vec![1; axes.len()];
-        for axis in (1..axes.len()).rev() {
-            steps[axis - 1] = steps[axis] * axes[axis].count();
-        }
-        Request { axes, base: 0, steps }
-    }
-
-    pub fn count(&self) -> usize {
-        self.axes.iter().map(Axis::count).product()
-    }
-}
-
-/// Puts boxes one after the other into the output, which has room for so many elements.
-pub fn in_a_row(requests: &[Request], room: usize) -> Result<Cow<'_, [Request]>> {
-    let mut all = 0usize;
-    let mut placed = Cow::Borrowed(requests);
-    for (i, request) in requests.iter().enumerate() {
-        if request.base != all {
-            placed.to_mut()[i].base = all;
-        }
-        let count = request.axes.iter().try_fold(1usize, |count, axis| count.checked_mul(axis.count()));
-        all = count.and_then(|count| all.checked_add(count)).unwrap_or(usize::MAX);
-    }
-    if all != room {
-        return argument(format!("there is room for {room} elements, and the selection has {all}"));
-    }
-    Ok(placed)
-}
+/// Smaller chunks that follow each other are read together,
+const SMALL: u64 = 16 << 10;
+/// up to so many bytes.
+const AHEAD: u64 = 128 << 10;
 
 /// Where the bytes of the elements are.
 pub enum Storage<'a> {
@@ -212,11 +86,6 @@ thread_local! {
     static DESK: RefCell<Desk> = RefCell::default();
 }
 
-/// Smaller chunks that follow each other are read together,
-const SMALL: u64 = 16 << 10;
-/// up to so many bytes.
-const AHEAD: u64 = 128 << 10;
-
 /// Buffers above this size do not stay with a thread.
 const KEPT: usize = 16 << 20;
 
@@ -229,199 +98,6 @@ fn with_desk<T>(work: impl FnOnce(&mut Desk) -> T) -> T {
         desk.room.shrink(KEPT);
         answer
     })
-}
-
-/// The parts of a chunk that go to the output, on one axis.
-#[derive(Clone, Copy, Debug)]
-enum Leg<'a> {
-    /// Elements at the same distance from each other, in the chunk and in the output.
-    Even {
-        count: usize,
-        from: usize,
-        to: usize,
-    },
-    List {
-        list: &'a [(u64, usize)],
-        start: u64,
-        from: usize,
-        to: usize,
-    },
-}
-
-/// Elements of a chunk that are next to each other in the output.
-#[derive(Clone, Copy, Debug)]
-struct Row {
-    from: usize,
-    /// Elements from one to the next in the chunk.
-    step: usize,
-    count: usize,
-    to: usize,
-}
-
-/// Elements that are next to each other, and others like them.
-#[derive(Clone, Copy, Debug)]
-struct Pieces {
-    /// The first element, and its place.
-    from: usize,
-    to: usize,
-    len: usize,
-    strides: [Stride; 3],
-}
-
-/// A box of a chunk, and where it goes.
-#[derive(Clone, Debug)]
-struct Patch<'a> {
-    from: usize,
-    to: usize,
-    legs: Vec<Leg<'a>>,
-}
-
-impl<'a> Patch<'a> {
-    fn new() -> Self {
-        Patch { from: 0, to: 0, legs: vec![] }
-    }
-
-    /// Adds an axis in front of the others. `from` and `to` are the distances of neighbours on it.
-    fn add(&mut self, axis: &'a Axis, part: &Range<usize>, chunk_start: u64, from: usize, to: usize) {
-        if let Axis::List(list) = axis
-            && part.len() == 1
-        {
-            let (element, place) = list[part.start];
-            self.from += (element - chunk_start) as usize * from;
-            self.to += place * to;
-            return;
-        }
-        let leg = match axis {
-            Axis::Range { start, step, .. } => {
-                self.from += (start + part.start as u64 * step - chunk_start) as usize * from;
-                self.to += part.start * to;
-                if part.len() == 1 {
-                    return;
-                }
-                let from = *step as usize * from;
-                // Neighbours of this axis can continue what comes behind it.
-                if let Some(Leg::Even { count, from: inner_from, to: inner_to }) = self.legs.first_mut()
-                    && (*count * *inner_from, *count * *inner_to) == (from, to)
-                {
-                    *count *= part.len();
-                    return;
-                }
-                Leg::Even { count: part.len(), from, to }
-            }
-            Axis::List(list) => Leg::List { list: &list[part.clone()], start: chunk_start, from, to },
-        };
-        self.legs.insert(0, leg);
-    }
-
-    /// Calls `work` with all rows, in the order of the chunk.
-    fn rows(&self, work: &mut dyn FnMut(Row) -> Result<()>) -> Result<()> {
-        fn walk(legs: &[Leg<'_>], row: Row, work: &mut dyn FnMut(Row) -> Result<()>) -> Result<()> {
-            let Some((leg, inner)) = legs.split_first() else { return work(row) };
-            match *leg {
-                Leg::Even { count, from, to: 1 } if inner.is_empty() => work(Row { step: from, count, ..row }),
-                Leg::Even { count, from, to } => (0..count)
-                    .try_for_each(|i| walk(inner, Row { from: row.from + i * from, to: row.to + i * to, ..row }, work)),
-                Leg::List { list, start, from, to } => list.iter().try_for_each(|&(element, place)| {
-                    let from = row.from + (element - start) as usize * from;
-                    walk(inner, Row { from, to: row.to + place * to, ..row }, work)
-                }),
-            }
-        }
-        walk(&self.legs, Row { from: self.from, step: 1, count: 1, to: self.to }, work)
-    }
-
-    /// The elements of a row.
-    fn row(&self) -> usize {
-        match self.legs.last() {
-            Some(Leg::Even { count, to: 1, .. }) => *count,
-            _ => 1,
-        }
-    }
-
-    /// How many elements it has, and the number of the last one in the chunk.
-    fn extent(&self) -> (usize, usize) {
-        self.legs.iter().fold((1, self.from), |(all, last), leg| match leg {
-            Leg::Even { count, from, .. } => (all * count, last + (count - 1) * from),
-            Leg::List { list, start, from, .. } => {
-                let end = list.last().map_or(0, |(element, _)| (element - start) as usize);
-                (all * list.len(), last + end * from)
-            }
-        })
-    }
-
-    /// Splits it into pieces of elements that are next to each other, in the chunk and in the output. A piece has one
-    /// element if `is_long` says no to more.
-    fn boxes(&self, is_long: impl Fn(usize) -> bool, work: &mut dyn FnMut(Pieces)) {
-        fn walk(legs: &[Leg<'_>], pieces: Pieces, work: &mut dyn FnMut(Pieces)) {
-            let Some((leg, inner)) = legs.split_first() else { return work(pieces) };
-            let mut next = |from, to| {
-                walk(inner, Pieces { from: pieces.from + from, to: pieces.to + to, ..pieces }, work);
-            };
-            match *leg {
-                Leg::Even { count, from, to } => (0..count).for_each(|i| next(i * from, i * to)),
-                Leg::List { list, start, from, to } => {
-                    list.iter().for_each(|&(element, place)| next((element - start) as usize * from, place * to));
-                }
-            }
-        }
-        let (mut legs, mut len) = (&self.legs[..], 1);
-        if let [outer @ .., Leg::Even { count, from: 1, to: 1 }] = legs
-            && is_long(*count)
-        {
-            (legs, len) = (outer, *count);
-        }
-        let mut strides = [Stride { count: 1, from: 0, to: 0 }; 3];
-        for stride in strides.iter_mut().rev() {
-            let [outer @ .., Leg::Even { count, from, to }] = legs else { break };
-            (legs, *stride) = (outer, Stride { count: *count, from: *from, to: *to });
-        }
-        walk(legs, Pieces { from: self.from, to: self.to, len, strides }, work);
-    }
-
-    /// The only row, if all of it is one, without gaps in the chunk.
-    fn only_row(&self) -> Option<Row> {
-        match self.legs[..] {
-            [] => Some(Row { from: self.from, step: 1, count: 1, to: self.to }),
-            [Leg::Even { count, from: 1, to: 1 }] => Some(Row { from: self.from, step: 1, count, to: self.to }),
-            _ => None,
-        }
-    }
-}
-
-/// How the boxes that somebody wants lie on the chunks.
-struct Grid<'a> {
-    request: &'a Request,
-    chunk: &'a [u64],
-    /// For each axis: the chunks, and which elements are in each.
-    cells: Vec<Vec<u64>>,
-    parts: Vec<Vec<Range<usize>>>,
-}
-
-impl<'a> Grid<'a> {
-    fn new(request: &'a Request, chunk: &'a [u64]) -> Self {
-        let (cells, parts) = request.axes.iter().zip(chunk).map(|(axis, &chunk)| axis.split(chunk)).unzip();
-        Grid { request, chunk, cells, parts }
-    }
-
-    fn count(&self) -> usize {
-        self.cells.iter().map(Vec::len).product()
-    }
-
-    /// The box of the chunk with this number, and calls `cell` with the number of the chunk on each axis.
-    fn patch(&self, mut number: usize, mut cell: impl FnMut(usize, u64)) -> Patch<'a> {
-        let mut patch = Patch::new();
-        patch.to = self.request.base;
-        let mut step = 1;
-        for axis in (0..self.chunk.len()).rev() {
-            let (cells, chunk) = (&self.cells[axis], self.chunk[axis]);
-            let i = number % cells.len();
-            number /= cells.len();
-            cell(axis, cells[i]);
-            patch.add(&self.request.axes[axis], &self.parts[axis][i], cells[i] * chunk, step, self.request.steps[axis]);
-            step *= chunk as usize;
-        }
-        patch
-    }
 }
 
 /// A chunk, or a piece of data that has none, with everything that is wanted from it.
@@ -909,84 +585,5 @@ impl Chunked<'_> {
             cache.keep((self.owner, place.address), decoded.into());
         }
         Ok(())
-    }
-}
-
-/// A source of which some bytes are in memory.
-struct Ahead<'a> {
-    source: &'a dyn Source,
-    start: u64,
-    bytes: &'a [u8],
-}
-
-impl Source for Ahead<'_> {
-    fn size(&self) -> u64 {
-        self.source.size()
-    }
-
-    fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
-        match self.view(at..at + out.len() as u64) {
-            Some(bytes) => {
-                out.copy_from_slice(bytes);
-                Ok(())
-            }
-            None => self.source.read_at(out, at),
-        }
-    }
-
-    fn view(&self, range: Range<u64>) -> Option<&[u8]> {
-        let here = range.start.checked_sub(self.start).and_then(|start| {
-            let end = usize::try_from(range.end - self.start).ok()?;
-            self.bytes.get(start as usize..end)
-        });
-        here.or_else(|| self.source.view(range))
-    }
-}
-
-/// Parts of a source that is far away, in memory.
-struct Fetched {
-    /// Where each begins, in order.
-    parts: Vec<(u64, Vec<u8>)>,
-}
-
-impl Fetched {
-    fn new(remote: &dyn crate::store::Remote, mut ranges: Vec<Range<u64>>) -> Result<Self> {
-        ranges.sort_by_key(|range| range.start);
-        let mut merged: Vec<Range<u64>> = vec![];
-        for range in ranges {
-            match merged.last_mut() {
-                Some(last) if range.start <= last.end.saturating_add(FAR_GAP) => last.end = last.end.max(range.end),
-                _ => merged.push(range),
-            }
-        }
-        let bytes = remote.read_many(&merged)?;
-        if bytes.len() != merged.len()
-            || bytes.iter().zip(&merged).any(|(bytes, range)| bytes.len() as u64 != range.end - range.start)
-        {
-            return Err(crate::error::Error::File("the source has sent fewer bytes than it should".into()));
-        }
-        Ok(Self { parts: merged.into_iter().map(|range| range.start).zip(bytes).collect() })
-    }
-}
-
-impl Source for Fetched {
-    fn size(&self) -> u64 {
-        self.parts.last().map_or(0, |(start, bytes)| start + bytes.len() as u64)
-    }
-
-    fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
-        match self.view(at..at + out.len() as u64) {
-            Some(bytes) => {
-                out.copy_from_slice(bytes);
-                Ok(())
-            }
-            None => Err(crate::error::Error::Internal("bytes from far away were not asked for".into())),
-        }
-    }
-
-    fn view(&self, range: Range<u64>) -> Option<&[u8]> {
-        let i = self.parts.partition_point(|part| part.0 <= range.start).checked_sub(1)?;
-        let (start, bytes) = &self.parts[i];
-        bytes.get((range.start - start) as usize..(range.end - start) as usize)
     }
 }

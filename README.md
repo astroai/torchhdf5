@@ -46,6 +46,24 @@ Attributes are plain values of Python: numbers, `str`, lists and dicts.
 Numbers never change silently. A number that does not fit the type that you ask for is an error, and so are floats that
 should become whole numbers.
 
+## If you know h5py
+
+| h5py | torchhdf5 |
+| --- | --- |
+| `torch.from_numpy(data[...])` | `data[...]` |
+| `file.visititems(f)` | `for name, thing in file.walk()` |
+| `data[np.unique(rows)]`, then put in order again | `data[rows]` |
+| `torch.stack([... for start in starts])` | `data.crops(starts, shape)` |
+| `data.astype("f4")[...]` | `data.read(dtype="float32")` |
+| `data.read_direct(array)` | `data.read(out=tensor)`; pinned memory is fine, and quick to copy to a GPU |
+| `table.fields(["x", "y"])[...]` | `table["x", "y"]`, or `table.read(["x", "y"])` |
+| `texts.asstr()[...]` | `texts[...]` |
+| `h5py.File(path, rdcc_nbytes=n)`, for each dataset | `h5.File(path, cache=n)`, for the whole file |
+| `h5py.File(path, swmr=True)` | `h5.File(path, while_written=True)` |
+| `import hdf5plugin` | not needed |
+
+A step can be more than 1 but not negative, and two lists of rows and columns at once are not allowed, as in h5py.
+
 ## Files
 
 `h5.File(source, library="torch", *, cache=64 << 20, other_files="folder", fill_missing=False, while_written=False)`

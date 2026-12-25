@@ -12,7 +12,7 @@ use crate::dataset::{Ask, Dataset, whole};
 use crate::datatype::{Datatype, Padding};
 use crate::error::{Error, Result, argument, damaged, unsupported};
 use crate::heap::GlobalHeaps;
-use crate::read::{Request, in_a_row};
+use crate::request::{Request, in_a_row};
 use crate::store::Store;
 
 pub enum Values {

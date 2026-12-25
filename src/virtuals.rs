@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use crate::cursor::{Cursor, Sizes};
 use crate::error::{Result, damaged, unsupported};
-use crate::read::{Axis, List, Request};
+use crate::request::{Axis, List, Request};
 use crate::store::check;
 
 /// Elements along one axis: blocks of `block` elements, which begin `stride` elements apart. None has no end.
