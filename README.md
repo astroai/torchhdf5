@@ -76,6 +76,41 @@ In existing files, h5py changes what `h5.Writer` has written, and nothing here c
 
 A step can be more than 1 but not negative, and two lists of rows and columns at once are not allowed, as in h5py.
 
+## How fast it is
+
+Times in milliseconds with files in the memory of the system, on one thread and on 4, of an Intel Xeon with 4 processors
+at 2.6 GHz. h5py 3.16 uses HDF5 2.0 and does not get faster with threads. Both keep up to 256 MB of decoded chunks. All
+answers are the same.
+
+| question | 1 thread | 4 threads | h5py |
+| --- | --- | --- | --- |
+| Galaxy10, images, gzip: all 21,785 | 1280 | 322 | 3610 |
+| Galaxy10: 64 random images | 717 | | 1800 |
+| GOES-16, weather satellite, gzip: a whole image | 440 | 133 | 999 |
+| GOES-16: 100 random boxes | 35 | | 87 |
+| LIGO, gravitational waves, gzip: all 16.8 million numbers | 377 | 101 | 741 |
+| NCEP, pressure of the air, gzip: a year on the whole Earth | 79 | 22 | 207 |
+| NCEP: a year at one place | 0.90 | | 5.4 |
+| PBMC, genes of 10,000 cells, gzip: all numbers | 179 | 48 | 807 |
+| PBMC: 100 random cells | 18 | | 58 |
+| TopTag, particle physics, blosc: 2 fields of a table of 1.3 GB | 143 | | 230 |
+| Fashion-MNIST as plain float32: all 60,000 images | 32 | 9.3 | 50 |
+| Fashion-MNIST: 256 random images | 0.46 | | 15 |
+| MobileNet, weights of a model: all 262 arrays | 5.3 | | 57 |
+| Robomimic, robots: the names and shapes of 342 arrays | 1.3 | | 42 |
+| write NCEP again, gzip 4 | 380 | 106 | 857 |
+| write 31 MB without compression | 7.1 | | 7.8 |
+
+On storage that takes 20 milliseconds to answer, which a small program simulates here, with 4 threads:
+
+| question | torchhdf5 | h5py |
+| --- | --- | --- |
+| GOES-16: a whole image | 360 | 13,800 |
+| Fashion-MNIST: all images | 460 | 14,800 |
+| Fashion-MNIST: 200 random images | 210 | 3,900 |
+| Robomimic: all arrays, with `load()` | 730 | 10,700 |
+| one virtual dataset over 200 files | 230 | 4,300 |
+
 ## Files
 
 `h5.File(source, library="torch", *, cache=64 << 20, other_files="folder", fill_missing=False, while_written=False)`
