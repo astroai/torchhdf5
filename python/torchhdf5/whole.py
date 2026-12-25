@@ -15,7 +15,8 @@ def load(path, library="torch", *, threads=None, **options):
 def save(path, data, *, attrs=None, replace=False, threads=None, **how):
     """Writes a dict of tensors, texts, numbers and other dicts, which become groups.
 
-    `how` is what `Writer.write` takes, and goes for all of them: `compression`, `level`, `chunks` and `shuffle`.
+    `how` is what `Writer.write` takes, and goes for all of them: `compression`, `level`, `chunks`, `shuffle` and
+    `checksum`.
     Unless `replace` is true, there must be no file with this name. The file is there when it is complete.
     """
     with Writer(path, replace=replace, threads=threads) as file:

@@ -44,7 +44,8 @@ impl PyWriter {
     ///
     /// `compression` is "gzip", "zstd" or "lz4". `chunks` is a shape, the number of rows, or True for a shape that suits
     /// most uses. `shuffle` sorts the bytes of numbers before they are compressed, which it does unless it is False.
-    #[pyo3(signature = (name, data, *, compression=None, level=None, chunks=None, shuffle=None, attrs=None))]
+    /// With `checksum`, a chunk that has changed on a disk is an error for everybody who reads it.
+    #[pyo3(signature = (name, data, *, compression=None, level=None, chunks=None, shuffle=None, checksum=false, attrs=None))]
     #[expect(clippy::too_many_arguments)]
     fn write(
         &self,
@@ -54,16 +55,18 @@ impl PyWriter {
         level: Option<i32>,
         chunks: Option<Bound<'_, PyAny>>,
         shuffle: Option<bool>,
+        checksum: bool,
         attrs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<()> {
         let codec = codec(compression, level)?;
-        self.put(name, data, &How { codec, chunks, shuffle }, false)?;
+        self.put(name, data, &How { codec, chunks, shuffle, checksum }, false)?;
         attrs.map_or(Ok(()), |attrs| self.set_attrs(name, attrs))
     }
 
     /// Adds rows at the end of a dataset. The first call makes it, and says how it is packed. An empty list has no type,
     /// so it adds nothing.
-    #[pyo3(signature = (name, data, *, compression=None, level=None, chunks=None, shuffle=None))]
+    #[pyo3(signature = (name, data, *, compression=None, level=None, chunks=None, shuffle=None, checksum=false))]
+    #[expect(clippy::too_many_arguments)]
     fn append(
         &self,
         name: &str,
@@ -72,9 +75,10 @@ impl PyWriter {
         level: Option<i32>,
         chunks: Option<Bound<'_, PyAny>>,
         shuffle: Option<bool>,
+        checksum: bool,
     ) -> PyResult<()> {
         let codec = codec(compression, level)?;
-        self.put(name, data, &How { codec, chunks, shuffle }, true)
+        self.put(name, data, &How { codec, chunks, shuffle, checksum }, true)
     }
 
     fn __setitem__(&self, name: &str, data: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -137,6 +141,7 @@ struct How<'py> {
     codec: Option<Codec>,
     chunks: Option<Bound<'py, PyAny>>,
     shuffle: Option<bool>,
+    checksum: bool,
 }
 
 impl How<'_> {
@@ -155,7 +160,7 @@ impl How<'_> {
                 _ => Split::Into(chunks.extract()?),
             },
         };
-        Ok(Packing { codec: self.codec, split, shuffle: self.shuffle })
+        Ok(Packing { codec: self.codec, split, shuffle: self.shuffle, checksum: self.checksum })
     }
 }
 

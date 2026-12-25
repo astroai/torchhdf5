@@ -488,7 +488,8 @@ impl Job<'_> {
             });
         }
         let at_once = tasks.len().div_ceil(threads * 16).clamp(1, 256);
-        let bytes = tasks.iter().filter_map(|task| task.place).map(|place| place.len).sum();
+        let sizes = tasks.iter().filter_map(|task| task.place).map(|place| place.len);
+        let bytes = sizes.fold(0, u64::saturating_add);
         let soon = Soon::new(store.source(), tasks.len(), bytes, &ranges);
         pool::try_run(tasks.len().div_ceil(at_once), threads, |batch| {
             let numbers = batch * at_once..((batch + 1) * at_once).min(tasks.len());

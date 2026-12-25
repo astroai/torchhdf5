@@ -124,6 +124,8 @@ with h5.Writer("data.h5") as file:
   others need a plugin there. Chunks are packed on all processors.
 - `chunks` is a shape, a number of rows, or True. Without it, compressed data has chunks of about 256 KB. Chunks of one
   batch are best for training, and those of the shape of a crop for crops.
+- `checksum=True` gives each chunk a checksum. A chunk that has changed on a disk is an error then, and not wrong
+  numbers.
 - `bfloat16` has no type of its own in other libraries, so h5py reads it as `float32`.
 
 The same data gives the same bytes, whatever the time and the number of threads. Every library since HDF5 1.8 can read

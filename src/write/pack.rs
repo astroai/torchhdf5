@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 
 use bolide_base::pool;
-use torchhdf5_codecs::{Buffer, Encoder, shuffle};
+use torchhdf5_codecs::{Buffer, Encoder, fletcher32, shuffle};
 
 use super::pen::{Pen, Type};
 use super::sink::Sink;
@@ -41,12 +41,15 @@ pub struct Packing {
     /// Whether the first bytes of all numbers come first, then all second bytes, and so on. This helps the codec, so it
     /// is what happens if nobody says no.
     pub shuffle: Option<bool>,
+    /// Whether each chunk gets a checksum. Then nobody reads a chunk that has changed on a disk or on its way.
+    pub checksum: bool,
 }
 
 impl Packing {
     /// One element, or none, cannot have chunks.
     pub(super) fn is_chunked(&self, shape: &[u64]) -> bool {
-        !shape.is_empty() && !shape.contains(&0) && (self.codec.is_some() || self.split != Split::IfNeeded)
+        let is_needed = self.codec.is_some() || self.checksum || self.split != Split::IfNeeded;
+        !shape.is_empty() && !shape.contains(&0) && is_needed
     }
 }
 
@@ -67,6 +70,7 @@ pub struct Chunks {
     size: u64,
     codec: Option<Codec>,
     is_shuffled: bool,
+    has_checksums: bool,
     pub can_grow: bool,
     places: Vec<Place>,
     /// Rows at the end that do not fill a chunk yet.
@@ -79,6 +83,7 @@ struct Packed {
     bytes: Buffer,
     len: usize,
     mask: u32,
+    checksum: Option<[u8; 4]>,
 }
 
 #[derive(Default)]
@@ -116,6 +121,7 @@ impl Chunks {
             size,
             codec: packing.codec,
             is_shuffled,
+            has_checksums: packing.checksum,
             can_grow,
             places: vec![],
             waiting: vec![],
@@ -134,6 +140,9 @@ impl Chunks {
             Some(Codec::Zstd(level)) => filters.push((32015, Some(level as u32))),
             Some(Codec::Lz4) => filters.push((32004, Some(0))),
             None => {}
+        }
+        if self.has_checksums {
+            filters.push((3, None));
         }
         if filters.is_empty() {
             return None;
@@ -220,11 +229,14 @@ impl Chunks {
             })?;
             for chunk in &packed[..some] {
                 let bytes = &chunk.bytes.bytes()[..chunk.len];
-                let address = sink.aligned(bytes.len() as u64, 1);
-                self.places.push(Place { address, len: chunk.len as u32, mask: chunk.mask });
+                let sum = chunk.checksum.as_ref().map_or(&[][..], |sum| sum);
+                let len = bytes.len() + sum.len();
+                let address = sink.aligned(len as u64, 1);
+                self.places.push(Place { address, len: len as u32, mask: chunk.mask });
                 run.extend_from_slice(bytes);
+                run.extend_from_slice(sum);
                 if run.len() >= AT_ONCE {
-                    sink.write_at(&run, address + bytes.len() as u64 - run.len() as u64)?;
+                    sink.write_at(&run, address + len as u64 - run.len() as u64)?;
                     run.clear();
                 }
             }
@@ -297,6 +309,7 @@ impl Chunks {
                 (len, if self.codec.is_some() { 1 << u32::from(self.is_shuffled) } else { 0 })
             }
         };
+        out.checksum = self.has_checksums.then(|| fletcher32(&out.bytes.bytes()[..out.len]).to_le_bytes());
         Ok(())
     }
 }

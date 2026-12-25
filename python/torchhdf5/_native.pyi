@@ -144,6 +144,7 @@ class Writer:
         level: int | None = None,
         chunks: Chunks = None,
         shuffle: bool | None = None,
+        checksum: bool = False,
         attrs: dict[str, Any] | None = None,
     ) -> None: ...
     def append(
@@ -155,6 +156,7 @@ class Writer:
         level: int | None = None,
         chunks: Chunks = None,
         shuffle: bool | None = None,
+        checksum: bool = False,
     ) -> None: ...
     def __setitem__(self, name: str, data: Any) -> None: ...
     def group(self, name: str, attrs: dict[str, Any] | None = None) -> None: ...

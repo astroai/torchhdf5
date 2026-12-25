@@ -7,7 +7,7 @@ mod szip;
 
 use std::ops::Range;
 
-use torchhdf5_codecs::{Buffer, Decoder, lzf, unshuffle};
+use torchhdf5_codecs::{Buffer, Decoder, fletcher32, lzf, unshuffle};
 
 use crate::cursor::{Cursor, text};
 use crate::error::{Result, damaged, unsupported};
@@ -267,30 +267,4 @@ fn check_fletcher32(bytes: &[u8]) -> Result<usize> {
         return damaged("the checksum of a chunk is wrong");
     }
     Ok(data.len())
-}
-
-fn fletcher32(data: &[u8]) -> u32 {
-    let (words, odd) = data.as_chunks::<2>();
-    let (mut a, mut b) = (0u64, 0u64);
-    // So many sums of 16 bits fit into 64 bits, also when they are summed again.
-    for part in words.chunks(1 << 16) {
-        for word in part {
-            a += u64::from(u16::from_be_bytes(*word));
-            b += a;
-        }
-        (a, b) = (fold(a), fold(b));
-    }
-    if let [last] = odd {
-        a = fold(a + (u64::from(*last) << 8));
-        b = fold(b + a);
-    }
-    (b as u32) << 16 | a as u32
-}
-
-/// The number modulo 65535 as this checksum has it, which never makes 0 of anything but 0.
-fn fold(mut sum: u64) -> u64 {
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    sum
 }

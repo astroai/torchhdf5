@@ -6,6 +6,7 @@
 
 mod blosc;
 mod buffer;
+mod checksum;
 mod encode;
 mod lz;
 mod shuffle;
@@ -14,6 +15,7 @@ pub mod wide;
 
 pub use bolide_base::{Error, Result};
 pub use buffer::Buffer;
+pub use checksum::fletcher32;
 pub use encode::{Encoder, shuffle};
 pub use lz::{lz4, lzf};
 pub use shuffle::{unshuffle, unshuffle_bits};

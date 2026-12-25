@@ -21,6 +21,8 @@ WAYS = [
     {"compression": "zstd"},
     {"compression": "lz4"},
     {"chunks": 3, "shuffle": True},
+    {"checksum": True},
+    {"compression": "gzip", "checksum": True, "chunks": 2},
 ]
 
 
@@ -310,6 +312,25 @@ def test_the_same_bytes(tmp_path):
         with h5.Writer(tmp_path / str(i), threads=[1, 4, None][i]) as file:
             file.write("x", torch.arange(1_000_000) % 1000, compression="zstd", chunks=5000)
     assert len({(tmp_path / str(i)).read_bytes() for i in range(3)}) == 1
+
+
+def test_checksums(tmp_path):
+    path = tmp_path / "file.h5"
+    data = torch.randint(0, 255, (10, 1001), dtype=torch.uint8)
+    h5.save(path, {"x": data}, checksum=True, chunks=1)
+    with h5py.File(path) as file:
+        assert file["x"].fletcher32
+        place = file["x"].id.get_chunk_info(3).byte_offset
+        np.testing.assert_array_equal(file["x"][...], data.numpy())
+    bytes = bytearray(path.read_bytes())
+    bytes[place + 500] ^= 1
+    path.write_bytes(bytes)
+    dataset = h5.File(path)["x"]
+    assert torch.equal(dataset[:3], data[:3])
+    with pytest.raises(OSError, match="checksum"):
+        dataset[3]
+    with h5py.File(path) as file, pytest.raises(OSError, match="filter returned failure"):
+        file["x"][3]
 
 
 def test_wrong_calls(tmp_path):
