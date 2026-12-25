@@ -17,7 +17,8 @@ pub fn lzf(packed: &[u8], out: &mut [u8]) -> Result<usize> {
             if head < 32 {
                 let n = head + 1;
                 // Most rows are short, and 32 bytes at once are as fast as one.
-                if let (Some(source), Some(target)) = (packed[from..].first_chunk::<32>(), out[to..].first_chunk_mut()) {
+                if let (Some(source), Some(target)) = (packed[from..].first_chunk::<32>(), out[to..].first_chunk_mut())
+                {
                     *target = *source;
                 } else {
                     out.get_mut(to..to + n)?.copy_from_slice(packed.get(from..from + n)?);

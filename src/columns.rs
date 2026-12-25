@@ -109,7 +109,8 @@ impl Column {
                 };
                 let kind = Kind::Integer { order, bits, is_signed };
                 self.labels = labels(Number { size: base.size, kind, is_complex: false }, names)?;
-                let has = |name: &str, value| self.labels.iter().any(|label| (label.0.as_str(), label.1) == (name, value));
+                let has =
+                    |name: &str, value| self.labels.iter().any(|label| (label.0.as_str(), label.1) == (name, value));
                 if self.labels.len() == 2 && has("FALSE", 0) && has("TRUE", 1) {
                     self.labels.clear();
                     number(Kind::Bool)

@@ -191,7 +191,8 @@ impl<'a> FractalHeap<'a> {
             0 => {
                 let (offset, len) = (cursor.uint(self.sizes.0)?, cursor.uint(self.sizes.1)?);
                 let (block, start) = self.block_with(offset)?;
-                let range = usize::try_from(offset - start).ok().and_then(|from| Some(from..from.checked_add(len as usize)?));
+                let range =
+                    usize::try_from(offset - start).ok().and_then(|from| Some(from..from.checked_add(len as usize)?));
                 match range.and_then(|range| block.get(range)) {
                     Some(bytes) => Ok(bytes.to_vec()),
                     None => damaged("an object leaves its heap"),
@@ -273,7 +274,8 @@ impl<'a> FractalHeap<'a> {
             let len = head as u64 + direct * entry + (all - direct) * sizes.offset as u64 + 4;
             let block = self.store.checked(address, len, Some(b"FHIB"))?;
             let number = u64::from(row) * self.width + column;
-            let at = if number < direct { number * entry } else { direct * entry + (number - direct) * sizes.offset as u64 };
+            let at =
+                if number < direct { number * entry } else { direct * entry + (number - direct) * sizes.offset as u64 };
             let mut cursor = Cursor::new(&block);
             cursor.skip(head - 4 + at as usize)?;
             address = cursor.place(sizes)?;

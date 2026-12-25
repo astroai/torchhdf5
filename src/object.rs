@@ -24,6 +24,7 @@ pub mod kind {
     pub const SYMBOL_TABLE: u16 = 0x11;
     pub const SHARED_TABLE: u16 = 0x0f;
     pub const ATTRIBUTE_INFO: u16 = 0x15;
+    pub const CACHE_IMAGE: u16 = 0x18;
 }
 
 /// No real header comes close. A damaged one could name the same bytes again and again.
@@ -84,14 +85,13 @@ impl Header {
         if cursor.u8()? != 1 {
             return damaged(format!("there is no object at {address}"));
         }
-        cursor.skip(1)?;
-        let count = cursor.u16()?;
-        cursor.skip(4)?;
+        // The number of messages, which some old programs have written wrong, and the number of links to this object.
+        cursor.skip(7)?;
         let mut blocks = Blocks::new(address + 16, u64::from(cursor.u32()?));
         while let Some((address, len)) = blocks.next(self, store)? {
             let block = store.bytes(address, len)?;
             let mut cursor = Cursor::new(&block);
-            while cursor.left() >= 8 && self.messages.len() < count.into() {
+            while cursor.left() >= 8 {
                 let (kind, len, flags) = (cursor.u16()?, cursor.u16()?, cursor.u8()?);
                 cursor.skip(3)?;
                 self.add(kind, flags, 0, &block, &mut cursor, len.into())?;
@@ -145,8 +145,10 @@ impl Header {
     ) -> Result<()> {
         let start = cursor.at();
         cursor.skip(len)?;
-        if kind > 0x18 && flags & 0x80 != 0 {
-            return unsupported(format!("an object has a message of kind {kind}, which only newer programs understand"));
+        if (kind == 9 || kind > 0x18) && flags & 0x80 != 0 {
+            return unsupported(format!(
+                "an object has a message of kind {kind}, which only newer programs understand"
+            ));
         }
         let (is_shared, block) = (flags & 2 != 0, block.clone());
         self.messages.push(Message { kind, order, is_shared, block, start, end: start + len });

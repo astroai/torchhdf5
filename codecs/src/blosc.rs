@@ -87,7 +87,9 @@ fn undo(packed: &[u8], out: &mut [u8], decoder: &mut Decoder) -> Result<usize> {
             _ => return unsupported("this chunk of blosc2 has a kind of values that is not known"),
         }
         if is_varied || more & 1 != 0 {
-            return unsupported("chunks of blosc2 with dictionaries or with blocks of several sizes cannot be read yet");
+            return unsupported(
+                "chunks of blosc2 with dictionaries or with blocks of several sizes cannot be read yet",
+            );
         }
     }
     if all == 0 {
@@ -113,11 +115,17 @@ fn undo(packed: &[u8], out: &mut [u8], decoder: &mut Decoder) -> Result<usize> {
 }
 
 impl Head {
-    fn undo_block(&self, packed: &[u8], out: &mut [u8], buffers: &mut [Vec<u8>; 2], decoder: &mut Decoder) -> Result<()> {
+    fn undo_block(
+        &self,
+        packed: &[u8],
+        out: &mut [u8],
+        buffers: &mut [Vec<u8>; 2],
+        decoder: &mut Decoder,
+    ) -> Result<()> {
         let is_last = out.len() < self.block;
         let can_split = self.is_new || self.size <= 16 && self.block / self.size >= LEAST_STREAM;
         let streams = if self.flags & IS_ONE_STREAM == 0 && can_split && !is_last { self.size } else { 1 };
-        if out.len() % streams != 0 {
+        if !out.len().is_multiple_of(streams) {
             return damaged("a block of blosc cannot be split");
         }
         let [sorted, room] = buffers;
@@ -156,7 +164,7 @@ impl Head {
         self.undo_filters(sorted, out, room)
     }
 
-    fn undo_filters(&self, sorted: &mut Vec<u8>, out: &mut [u8], room: &mut Vec<u8>) -> Result<()> {
+    fn undo_filters(&self, sorted: &mut [u8], out: &mut [u8], room: &mut Vec<u8>) -> Result<()> {
         let mut filters = self.filters;
         if !self.is_new {
             let shuffles = self.flags & SHUFFLED != 0 && self.size > 1;
@@ -175,7 +183,7 @@ impl Head {
                     shuffle::unshuffle(size, sorted, out)?;
                 }
                 // Until version 2 of the format, nothing was sorted if the numbers were no multiple of 8.
-                2 if self.version <= 2 && out.len() / self.size % 8 != 0 => continue,
+                2 if self.version <= 2 && !(out.len() / self.size).is_multiple_of(8) => continue,
                 2 => {
                     shuffle::bits(self.size, sorted, out, room)?;
                 }
@@ -244,7 +252,7 @@ fn undo_file(packed: &[u8], out: &mut [u8], decoder: &mut Decoder) -> Result<usi
         let bytes = packed.get(at..at + len)?;
         Some(bytes.iter().fold(0usize, |number, &byte| number << 8 | usize::from(byte)))
     };
-    let (Some(head), Some(all), Some(len)) = (number(12, 4), number(30, 8), number(39, 8)) else { return short() };
+    let (Some(head), Some(all), Some(len)) = (number(11, 4), number(30, 8), number(39, 8)) else { return short() };
     if all > out.len() {
         return damaged("a chunk is longer than it should be");
     }
@@ -288,8 +296,8 @@ impl Blocks {
         let about = head.get(place + 5..)?;
         let axes = usize::from(*about.get(2)?);
         let list = |start: usize| -> Option<Vec<usize>> {
-            let lengths = about.get(start + 1..)?.get(..5 * axes)?.chunks_exact(5);
-            Some(lengths.map(|length| u32::from_be_bytes([length[1], length[2], length[3], length[4]]) as usize).collect())
+            let lengths = about.get(start + 1..)?.get(..5 * axes)?.as_chunks().0.iter();
+            Some(lengths.map(|&[_, a, b, c, d]| u32::from_be_bytes([a, b, c, d]) as usize).collect())
         };
         let chunk = 3 + 1 + 9 * axes;
         Some(Blocks { chunk: list(chunk)?, block: list(chunk + 1 + 5 * axes)? })
@@ -302,7 +310,8 @@ impl Blocks {
         if axes == 0 || self.block.contains(&0) {
             return wrong();
         }
-        let counts: Vec<usize> = self.chunk.iter().zip(&self.block).map(|(chunk, block)| chunk.div_ceil(*block)).collect();
+        let counts: Vec<usize> =
+            self.chunk.iter().zip(&self.block).map(|(chunk, block)| chunk.div_ceil(*block)).collect();
         let sizes = (product(&self.chunk), product(&self.block), product(&counts));
         let (Some(numbers @ 1..), Some(block), Some(count)) = sizes else { return wrong() };
         let size = out.len() / numbers;

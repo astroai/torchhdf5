@@ -1,5 +1,7 @@
 //! Virtual datasets, whose elements are in other datasets, mostly of other files.
 
+use std::ops::Range;
+
 use crate::cursor::{Cursor, Sizes};
 use crate::error::{Result, damaged, unsupported};
 use crate::read::{Axis, Request};
@@ -53,7 +55,8 @@ impl Mapping {
                     return cursor.text();
                 }
                 let other = usize::try_from(cursor.length(sizes)?).ok().and_then(|i| mappings.get(i));
-                other.map_or_else(|| damaged("a name of a virtual dataset is missing"), |other| Ok(known(other).clone()))
+                other
+                    .map_or_else(|| damaged("a name of a virtual dataset is missing"), |other| Ok(known(other).clone()))
             };
             let file = if flags & 4 != 0 { ".".into() } else { name(1, |mapping| &mapping.file)? };
             let path = name(2, |mapping| &mapping.path)?;
@@ -99,6 +102,12 @@ impl Mapping {
         let axis = slabs.iter().position(Slab::is_endless)?;
         let Slab { start, stride, block, .. } = slabs[axis];
         Some((axis, i.checked_mul(stride)?.checked_add(start)?.checked_add(block?)?))
+    }
+
+    /// Where the elements end that are planned for it along an axis, if they have an end.
+    pub fn planned_end(&self, axis: usize) -> u64 {
+        let Selection::Slabs(slabs) = &self.here else { return 0 };
+        slabs.get(axis).filter(|slab| !slab.is_endless()).map_or(0, Slab::limit)
     }
 
     /// Whether a box can want something of it. It is quicker to ask this than to open the other dataset.
@@ -155,12 +164,8 @@ impl Mapping {
         }
         for (here_axis, source_axis) in here_long.into_iter().zip(source_long) {
             let step = request.steps[here_axis];
-            let (axis, first) = overlap(
-                &request.axes[here_axis],
-                &here[here_axis],
-                &source[source_axis],
-                source_shape[source_axis],
-            );
+            let (axis, first) =
+                overlap(&request.axes[here_axis], &here[here_axis], &source[source_axis], source_shape[source_axis]);
             if axis.count() == 0 {
                 return Ok(vec![]);
             }
@@ -192,7 +197,8 @@ pub fn are_apart(mappings: &[Mapping]) -> bool {
             return true;
         }
     }
-    let is_apart = |one: &[(u64, u64)], other: &[(u64, u64)]| one.iter().zip(other).any(|(a, b)| a.1 <= b.0 || b.1 <= a.0);
+    let is_apart =
+        |one: &[(u64, u64)], other: &[(u64, u64)]| one.iter().zip(other).any(|(a, b)| a.1 <= b.0 || b.1 <= a.0);
     boxes.len() <= 1024 && (1..boxes.len()).all(|i| boxes[..i].iter().all(|other| is_apart(&boxes[i], other)))
 }
 
@@ -200,7 +206,8 @@ pub fn are_apart(mappings: &[Mapping]) -> bool {
 fn places(axis: &Axis, element: u64) -> Vec<usize> {
     match axis {
         Axis::Range { start, step, count } => {
-            let place = element.checked_sub(*start).filter(|distance| distance % step == 0).map(|distance| distance / step);
+            let place =
+                element.checked_sub(*start).filter(|distance| distance % step == 0).map(|distance| distance / step);
             place.filter(|&place| place < *count as u64).map(|place| place as usize).into_iter().collect()
         }
         Axis::List(list) => {
@@ -262,7 +269,8 @@ impl Slab {
         let there = length.saturating_sub(self.start);
         let Some(block) = self.block else { return there };
         let blocks = (there / self.stride).min(self.count.unwrap_or(u64::MAX));
-        let more = if self.count.is_none_or(|count| blocks < count) { (there - blocks * self.stride).min(block) } else { 0 };
+        let more =
+            if self.count.is_none_or(|count| blocks < count) { (there - blocks * self.stride).min(block) } else { 0 };
         blocks.saturating_mul(block).saturating_add(more)
     }
 
@@ -283,6 +291,110 @@ impl Slab {
     /// Where it ends if it has so many elements.
     fn end_of(&self, count: u64) -> u64 {
         if count == 0 { 0 } else { self.at(count - 1) + 1 }
+    }
+}
+
+/// How a selection is written.
+enum Form {
+    Nothing,
+    All,
+    Points { axes: usize, bytes: usize },
+    Regular { axes: usize, bytes: usize },
+    Blocks { axes: usize, bytes: usize },
+}
+
+impl Form {
+    fn parse(cursor: &mut Cursor<'_>) -> Result<Form> {
+        let (kind, version) = (cursor.u32()?, cursor.u32()?);
+        let (is_regular, bytes) = match (kind, version) {
+            (0 | 3, _) => {
+                cursor.skip(8)?;
+                return Ok(if kind == 0 { Form::Nothing } else { Form::All });
+            }
+            (1 | 2, 1) => {
+                cursor.skip(8)?;
+                (false, 4)
+            }
+            (1, 2) => (false, usize::from(cursor.u8()?)),
+            (2, 2) => {
+                let flags = cursor.u8()?;
+                cursor.skip(4)?;
+                (flags & 1 != 0, 8)
+            }
+            (2, 3) => (cursor.u8()? & 1 != 0, usize::from(cursor.u8()?)),
+            _ => return unsupported(format!("version {version} of selections of the kind {kind} is not known yet")),
+        };
+        let axes = cursor.u32()? as usize;
+        if ![2, 4, 8].contains(&bytes) || !(1..=32).contains(&axes) {
+            return damaged("a selection has impossible sizes");
+        }
+        Ok(match kind {
+            1 => Form::Points { axes, bytes },
+            _ if is_regular => Form::Regular { axes, bytes },
+            _ => Form::Blocks { axes, bytes },
+        })
+    }
+}
+
+/// Blocks one by one, each with its start and its length on each axis.
+fn corners(cursor: &mut Cursor<'_>, axes: usize, bytes: usize) -> Result<Vec<Vec<(u64, u64)>>> {
+    let count = cursor.uint(bytes)?;
+    if count == 0 || count.saturating_mul(2 * (axes * bytes) as u64) > cursor.left() as u64 {
+        return damaged("a selection has impossible sizes");
+    }
+    let mut blocks = vec![];
+    for _ in 0..count {
+        let starts = (0..axes).map(|_| cursor.uint(bytes)).collect::<Result<Vec<_>>>()?;
+        let mut block = vec![];
+        for start in starts {
+            let end = cursor.uint(bytes)?;
+            if end < start || end >= 1 << 62 {
+                return damaged("a selection has impossible sizes");
+            }
+            block.push((start, end - start + 1));
+        }
+        blocks.push(block);
+    }
+    Ok(blocks)
+}
+
+/// More boxes than this are not listed one by one.
+const MOST_BOXES: u64 = 1 << 20;
+
+/// The boxes of a selection, each with its elements on each axis. None stands for the whole dataset.
+pub fn boxes(bytes: &[u8]) -> Result<Option<Vec<Vec<Range<u64>>>>> {
+    let mut cursor = Cursor::new(bytes);
+    let range = |(start, len): (u64, u64)| start..start.saturating_add(len);
+    match Form::parse(&mut cursor)? {
+        Form::Nothing => Ok(Some(vec![])),
+        Form::All => Ok(None),
+        Form::Points { axes, bytes } => {
+            let count = cursor.uint(bytes)?;
+            if count.saturating_mul((axes * bytes) as u64) > cursor.left() as u64 {
+                return damaged("a selection has impossible sizes");
+            }
+            let mut point = || (0..axes).map(|_| Ok(range((cursor.uint(bytes)?, 1)))).collect::<Result<_>>();
+            Ok(Some((0..count).map(|_| point()).collect::<Result<_>>()?))
+        }
+        Form::Blocks { axes, bytes } => {
+            let blocks = corners(&mut cursor, axes, bytes)?;
+            Ok(Some(blocks.into_iter().map(|block| block.into_iter().map(range).collect()).collect()))
+        }
+        Form::Regular { axes, bytes } => {
+            let Selection::Slabs(slabs) = Selection::regular(&mut cursor, axes, bytes)? else { return Ok(None) };
+            let count = slabs.iter().try_fold(1u64, |all, slab| all.checked_mul(slab.count?));
+            if count.is_none_or(|count| count > MOST_BOXES) {
+                return unsupported("a reference to a region with so many parts");
+            }
+            let mut boxes = vec![vec![]];
+            for slab in &slabs {
+                let starts = (0..slab.count.unwrap_or(0)).map(|i| slab.start + i * slab.stride);
+                let sides: Vec<_> = starts.map(|start| range((start, slab.block.unwrap_or(u64::MAX)))).collect();
+                let add = |(made, side): (&Vec<Range<u64>>, &Range<u64>)| made.iter().chain([side]).cloned().collect();
+                boxes = boxes.iter().flat_map(|made| sides.iter().map(move |side| (made, side))).map(add).collect();
+            }
+            Ok(Some(boxes))
+        }
     }
 }
 
@@ -307,33 +419,12 @@ impl Selection {
     }
 
     fn parse(cursor: &mut Cursor<'_>) -> Result<Selection> {
-        let (kind, version) = (cursor.u32()?, cursor.u32()?);
-        match kind {
-            0 | 3 => {
-                cursor.skip(8)?;
-                Ok(if kind == 0 { Selection::Nothing } else { Selection::All })
-            }
-            2 => {
-                let (is_regular, bytes) = match version {
-                    1 => {
-                        cursor.skip(8)?;
-                        (false, 4)
-                    }
-                    2 => {
-                        let flags = cursor.u8()?;
-                        cursor.skip(4)?;
-                        (flags & 1 != 0, 8)
-                    }
-                    3 => (cursor.u8()? & 1 != 0, usize::from(cursor.u8()?)),
-                    _ => return unsupported(format!("version {version} of selections is not known yet")),
-                };
-                let axes = cursor.u32()? as usize;
-                if ![2, 4, 8].contains(&bytes) || axes > 32 {
-                    return damaged("a selection has impossible sizes");
-                }
-                if is_regular { Self::regular(cursor, axes, bytes) } else { Self::blocks(cursor, axes, bytes) }
-            }
-            _ => unsupported("a virtual dataset with single points cannot be read yet"),
+        match Form::parse(cursor)? {
+            Form::Nothing => Ok(Selection::Nothing),
+            Form::All => Ok(Selection::All),
+            Form::Regular { axes, bytes } => Self::regular(cursor, axes, bytes),
+            Form::Blocks { axes, bytes } => Self::blocks(&corners(cursor, axes, bytes)?),
+            Form::Points { .. } => unsupported("a virtual dataset with single points cannot be read yet"),
         }
     }
 
@@ -344,7 +435,10 @@ impl Selection {
             let (start, stride, count, block) = (next()?, next()?, next()?, next()?);
             let end = u64::MAX >> (64 - 8 * bytes);
             let finite = |number: u64| (number != end).then_some(number);
-            let slab = Slab { start, stride: stride.max(1), count: finite(count), block: finite(block) };
+            let (count, block) = (finite(count), finite(block));
+            // The distance to the next block means nothing if there is only one.
+            let least = if count == Some(1) { block.unwrap_or(1) } else { 1 };
+            let slab = Slab { start, stride: stride.max(least), count, block };
             slab.check()?;
             slabs.push(slab);
         }
@@ -352,22 +446,11 @@ impl Selection {
     }
 
     /// A list of blocks, which older versions of the format have in place of what repeats.
-    fn blocks(cursor: &mut Cursor<'_>, axes: usize, bytes: usize) -> Result<Selection> {
-        let count = cursor.uint(bytes)?;
-        if count.saturating_mul(2 * (axes * bytes) as u64) > cursor.left() as u64 || axes == 0 || count == 0 {
-            return damaged("a selection has impossible sizes");
-        }
-        let mut sides: Vec<Vec<(u64, u64)>> = vec![vec![]; axes];
-        for _ in 0..count {
-            let starts = (0..axes).map(|_| cursor.uint(bytes)).collect::<Result<Vec<_>>>()?;
-            for (side, start) in sides.iter_mut().zip(starts) {
-                let end = cursor.uint(bytes)?;
-                if end < start {
-                    return damaged("a selection has impossible sizes");
-                }
-                side.push((start, end - start + 1));
-            }
-        }
+    fn blocks(blocks: &[Vec<(u64, u64)>]) -> Result<Selection> {
+        let axes = blocks[0].len();
+        let mut sides: Vec<Vec<(u64, u64)>> =
+            (0..axes).map(|axis| blocks.iter().map(|one| one[axis]).collect()).collect();
+        let count = blocks.len() as u64;
         for side in &mut sides {
             side.sort_unstable();
             side.dedup();
@@ -413,7 +496,11 @@ mod tests {
         let elements: Vec<u64> = (0..8).map(|i| slab.at(i)).collect();
         assert_eq!(elements, [3, 4, 8, 9, 13, 14, 18, 19]);
         for length in 0..30 {
-            assert_eq!(slab.len(length), elements.iter().filter(|&&element| element < length).count() as u64, "{length}");
+            assert_eq!(
+                slab.len(length),
+                elements.iter().filter(|&&element| element < length).count() as u64,
+                "{length}"
+            );
             assert_eq!(slab.find(length), elements.iter().position(|&element| element == length).map(|i| i as u64));
         }
         let endless = Slab { count: None, ..slab };
@@ -434,7 +521,10 @@ mod tests {
                     }
                     Axis::List(list) => list,
                 };
-                assert_eq!(spread(overlap(&range, &here, &source, length)), spread(overlap(&list, &here, &source, length)));
+                assert_eq!(
+                    spread(overlap(&range, &here, &source, length)),
+                    spread(overlap(&list, &here, &source, length))
+                );
             }
         }
     }

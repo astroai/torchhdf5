@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use bolide_base::{DType, Source, pool};
+use bolide_base::{DType, Error, Source, pool};
 
 use crate::canvas::Canvas;
 use crate::columns::{Column, Item, Want, pairs};
@@ -35,6 +35,8 @@ pub struct About {
 
 /// Data that is not where the layout says.
 enum Outside {
+    /// Files that are not there, or that may not be opened.
+    Unreachable(Error),
     Nothing,
     /// In the header itself.
     Memory(Vec<u8>),
@@ -99,7 +101,10 @@ impl About {
                 grow(file, &mut space, &mut mappings)?;
                 Outside::Mappings(mappings)
             }
-            (Layout::Contiguous(_), Some(message)) => Outside::Files(Segments::open(file, &message)?),
+            (Layout::Contiguous(_), Some(message)) => match Segments::open(file, &message) {
+                Err(error @ (Error::Missing(_) | Error::Forbidden(_))) => Outside::Unreachable(error),
+                files => Outside::Files(files?),
+            },
             _ => Outside::Nothing,
         };
         Ok(Self { address, space, datatype, columns, pipeline, layout, fill, outside })
@@ -135,17 +140,24 @@ fn grow(file: &Arc<File>, space: &mut Space, mappings: &mut Vec<Mapping>) -> Res
         let is_endless = mapping.end(&[u64::MAX; 32]).is_some();
         if is_endless {
             // The end of the data in the other dataset is the end here.
-            if let Some(source) = open(file, &mapping, true)?
-                && let Some((axis, end)) = mapping.end(source.about.shape())
+            let source = open(file, &mapping)?;
+            let shape = source.as_ref().map_or(&[0; 32][..], |source| source.about.shape());
+            if let Some((axis, end)) = mapping.end(shape)
                 && let Some(known) = ends.get_mut(axis)
             {
                 *known = (*known).max(Some(end));
             }
             all.push(mapping);
         } else if mapping.is_numbered() && mapping.here.has_no_end() {
+            if let Some((axis, _)) = mapping.block_end(0)
+                && let Some(known) = ends.get_mut(axis)
+            {
+                *known = (*known).max(Some(0));
+            }
+            // They end before the first one that is not there.
             for i in 0.. {
                 let block = mapping.numbered(i);
-                if open(file, &block, true)?.is_none() {
+                if find(file, &block)?.is_none() {
                     break;
                 }
                 if let Some((axis, end)) = mapping.block_end(i)
@@ -159,31 +171,35 @@ fn grow(file: &Arc<File>, space: &mut Space, mappings: &mut Vec<Mapping>) -> Res
             all.push(mapping);
         }
     }
-    for (length, end) in space.shape.iter_mut().zip(ends) {
-        *length = end.map_or(*length, |end| end.max(*length));
+    for (axis, (length, end)) in space.shape.iter_mut().zip(ends).enumerate() {
+        if let Some(end) = end {
+            *length = all.iter().map(|mapping| mapping.planned_end(axis)).fold(end, u64::max);
+        }
     }
     *mappings = all;
     Ok(())
 }
 
 /// The other dataset of a mapping. None means that it is not there, and that this is fine.
-fn open(file: &Arc<File>, mapping: &Mapping, may_be_missing: bool) -> Result<Option<Dataset>> {
-    let missing = || {
-        if may_be_missing || file.options().fill_missing {
-            return Ok(None);
-        }
+fn open(file: &Arc<File>, mapping: &Mapping) -> Result<Option<Dataset>> {
+    let found = find(file, mapping)?;
+    if found.is_none() && !file.options().fill_missing {
         let Mapping { file, path, .. } = mapping;
-        Err(crate::error::Error::Missing(format!(
+        return Err(Error::Missing(format!(
             "this dataset has data of the dataset {path} in the file {file}, which is not there"
-        )))
-    };
+        )));
+    }
+    Ok(found)
+}
+
+fn find(file: &Arc<File>, mapping: &Mapping) -> Result<Option<Dataset>> {
     let other = match file.other(&mapping.file) {
-        Err(crate::error::Error::Missing(_)) => return missing(),
+        Err(Error::Missing(_)) => return Ok(None),
         other => other?,
     };
     match other.map(|other| other.root().get(&mapping.path)).transpose()?.flatten() {
         Some(Object::Dataset(dataset)) => Ok(Some(dataset)),
-        _ => missing(),
+        _ => Ok(None),
     }
 }
 
@@ -233,7 +249,7 @@ impl Segments {
             let name = crate::cursor::text(names.text(cursor.length(sizes)?)?);
             let (offset, mut len) = (cursor.length(sizes)?, cursor.length(sizes)?);
             let Some(path) = file.locate(&name)? else {
-                return Err(crate::error::Error::Missing(format!("the file {name} with the data is not there")));
+                return Err(Error::Missing(format!("the file {name} with the data is not there")));
             };
             let raw = bolide_base::File::open(path)?;
             if len == u64::MAX >> (64 - 8 * sizes.length) {
@@ -340,6 +356,7 @@ impl Dataset {
         let storage = match (&about.outside, &about.layout) {
             (Outside::Memory(bytes), _) => Storage::Flat(memory.insert(Memory(bytes)), 0),
             (Outside::Files(files), _) => Storage::Flat(files, 0),
+            (Outside::Unreachable(error), _) => return Err(error.clone()),
             (Outside::Mappings(_), _) => return unsupported("pairs of whole numbers in a virtual dataset"),
             (_, Layout::Contiguous(Some(address))) => {
                 let bytes = about.space.count() * about.datatype.size as u64;
@@ -381,7 +398,7 @@ impl Dataset {
             if !requests.iter().any(|request| mapping.touches(request)) {
                 continue;
             }
-            let Some(source) = open(&self.file, mapping, false)? else { continue };
+            let Some(source) = open(&self.file, mapping)? else { continue };
             let mut needed = vec![];
             for request in requests {
                 needed.extend(mapping.requests(request, self.about.shape(), source.about.shape())?);
@@ -402,7 +419,9 @@ impl Dataset {
         }
         let threads = threads.unwrap_or_else(pool::available);
         if jobs.len() < threads || !are_apart {
-            return jobs.iter().try_for_each(|(source, needed, asks)| source.read(needed, asks, canvases, Some(threads)));
+            return jobs
+                .iter()
+                .try_for_each(|(source, needed, asks)| source.read(needed, asks, canvases, Some(threads)));
         }
         pool::try_run(jobs.len(), threads, |i| {
             let (source, needed, asks) = &jobs[i];

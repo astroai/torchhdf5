@@ -64,7 +64,7 @@ impl Layout {
                         if lengths == space.shape.len() {
                             shape.push(cursor.uint(4)?);
                         }
-                        Chunks::new(shape, space, element, false, address.map_or(Index::Nothing, Index::OldTree))
+                        Chunks::layout(shape, space, element, false, address.map_or(Index::Nothing, Index::OldTree))
                     }
                     _ => damaged(format!("a dataset has the unknown layout {class}")),
                 }
@@ -79,7 +79,7 @@ impl Layout {
                     let lengths = cursor.u8()?;
                     let address = cursor.address(sizes)?;
                     let shape = (0..lengths).map(|_| cursor.uint(4)).collect::<Result<Vec<_>>>()?;
-                    Chunks::new(shape, space, element, false, address.map_or(Index::Nothing, Index::OldTree))
+                    Chunks::layout(shape, space, element, false, address.map_or(Index::Nothing, Index::OldTree))
                 }
                 2 => {
                     let (flags, lengths, bytes) = (cursor.u8()?, cursor.u8()?, usize::from(cursor.u8()?));
@@ -105,7 +105,7 @@ impl Layout {
                         (Some(address), 4) => Index::ExtensibleArray(address),
                         (Some(address), _) => Index::NewTree(address),
                     };
-                    Chunks::new(shape, space, element, flags & 1 != 0, index)
+                    Chunks::layout(shape, space, element, flags & 1 != 0, index)
                 }
                 3 => {
                     let address = cursor.address(sizes)?;
@@ -121,7 +121,7 @@ impl Layout {
 
 impl Chunks {
     /// `shape` ends with the size of an element.
-    fn new(mut shape: Vec<u64>, space: &Space, element: u64, is_edge_plain: bool, index: Index) -> Result<Layout> {
+    fn layout(mut shape: Vec<u64>, space: &Space, element: u64, is_edge_plain: bool, index: Index) -> Result<Layout> {
         let size = shape.pop();
         if shape.len() != space.shape.len() || shape.is_empty() || shape.contains(&0) || size != Some(element) {
             return damaged("the shape of the chunks does not fit the dataset");

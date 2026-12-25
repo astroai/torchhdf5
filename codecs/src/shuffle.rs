@@ -136,7 +136,8 @@ impl Work for Turn<'_> {
     fn run(self) {
         for square in self.0.as_chunks_mut::<8>().0 {
             let mut x = u64::from_le_bytes(*square);
-            for (shift, mask) in [(7, 0x00aa_00aa_00aa_00aa), (14, 0x0000_cccc_0000_cccc), (28, 0x0000_0000_f0f0_f0f0)] {
+            for (shift, mask) in [(7, 0x00aa_00aa_00aa_00aa), (14, 0x0000_cccc_0000_cccc), (28, 0x0000_0000_f0f0_f0f0)]
+            {
                 let swap = (x ^ x >> shift) & mask;
                 x ^= swap ^ swap << shift;
             }

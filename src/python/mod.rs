@@ -10,11 +10,13 @@ use bolide_base::DType;
 use bolide_base::python::{Library, View};
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyIterator, PyList, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyIterator, PyList, PySlice, PyString, PyTuple};
 
 use crate::columns::Item;
 use crate::error::Error;
 use crate::store::{Place, Remote};
+use crate::values::Pointer;
+use crate::virtuals::boxes;
 use crate::{Ask, Attributes, File, Group, Object, Options, Others, Request, Target};
 use give::{give, plain};
 use select::{Selection, crops, select};
@@ -78,7 +80,7 @@ impl bolide_base::Source for PyRemote {
     }
 
     fn read_at(&self, out: &mut [u8], at: u64) -> crate::Result<()> {
-        let bytes = self.read_many(&[at..at + out.len() as u64])?;
+        let bytes = self.read_many(std::slice::from_ref(&(at..at + out.len() as u64)))?;
         match bytes.first() {
             Some(bytes) if bytes.len() == out.len() => {
                 out.copy_from_slice(bytes);
@@ -440,7 +442,7 @@ impl PyAttributes {
         let Attributes { file, .. } = &self.attributes;
         let Some(attribute) = py.detach(|| self.attributes.get(name))? else { return Ok(None) };
         let parts = py.detach(|| attribute.load(&file.store))?;
-        Ok(Some(plain(py, parts, &|address| Reference::new(&self.home, file, address))?.unbind()))
+        Ok(Some(plain(py, parts, &|pointer| Reference::new(&self.home, file, pointer))?.unbind()))
     }
 }
 
@@ -449,12 +451,12 @@ impl PyAttributes {
 struct Reference {
     home: Arc<Home>,
     file: Arc<File>,
-    address: u64,
+    pointer: Pointer,
 }
 
 impl Reference {
-    fn new(home: &Arc<Home>, file: &Arc<File>, address: u64) -> Self {
-        Self { home: home.clone(), file: file.clone(), address }
+    fn new(home: &Arc<Home>, file: &Arc<File>, pointer: Pointer) -> Self {
+        Self { home: home.clone(), file: file.clone(), pointer }
     }
 }
 
@@ -462,29 +464,40 @@ impl Reference {
 impl Reference {
     /// The object to which it leads.
     fn open(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let object = py.detach(|| self.file.at(self.address))?;
-        wrap(py, self.home.clone(), object, Way::Address(self.address))
+        let object = py.detach(|| self.file.at(self.address()))?;
+        wrap(py, self.home.clone(), object, Way::Address(self.address()))
     }
 
     /// Where the object is in the file.
     #[getter]
     fn address(&self) -> u64 {
-        self.address
+        self.pointer.address
+    }
+
+    /// The part of the dataset that is meant, as a list of boxes. Each of them is an index for the dataset. None stands
+    /// for all of it.
+    #[getter]
+    fn region<'py>(&self, py: Python<'py>) -> PyResult<Option<Vec<Bound<'py, PyTuple>>>> {
+        let Some(region) = &self.pointer.region else { return Ok(None) };
+        let Some(boxes) = boxes(region)? else { return Ok(None) };
+        let slice = |side: std::ops::Range<u64>| PySlice::new(py, side.start as isize, side.end as isize, 1);
+        boxes.into_iter().map(|sides| PyTuple::new(py, sides.into_iter().map(slice))).collect::<PyResult<_>>().map(Some)
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
         other.cast::<Reference>().is_ok_and(|other| {
             let other = other.get();
-            other.address == self.address && Arc::ptr_eq(&other.file, &self.file)
+            other.pointer == self.pointer && Arc::ptr_eq(&other.file, &self.file)
         })
     }
 
     fn __hash__(&self) -> u64 {
-        self.address
+        self.address()
     }
 
     fn __repr__(&self) -> String {
-        format!("<Reference {:#x}>", self.address)
+        let part = if self.pointer.region.is_some() { "a part of " } else { "" };
+        format!("<Reference to {part}{:#x}>", self.address())
     }
 }
 
@@ -704,13 +717,19 @@ impl PyDataset {
             let path: Vec<&str> = field.split('/').collect();
             let before = asks.len();
             asks.extend(
-                (0..columns.len()).filter(|&i| {
-                    let names = &columns[i].names;
-                    names.first() == Some(field) || names.len() >= path.len() && names.iter().zip(&path).all(|(a, b)| a == b)
-                }).map(all),
+                (0..columns.len())
+                    .filter(|&i| {
+                        let names = &columns[i].names;
+                        names.first() == Some(field)
+                            || names.len() >= path.len() && names.iter().zip(&path).all(|(a, b)| a == b)
+                    })
+                    .map(all),
             );
             if asks.len() == before {
-                return Err(PyKeyError::new_err(format!("the elements have no part {field:?}, but {:?}", self.fields())));
+                return Err(PyKeyError::new_err(format!(
+                    "the elements have no part {field:?}, but {:?}",
+                    self.fields()
+                )));
             }
         }
         let depth = match fields {
@@ -737,7 +756,9 @@ impl PyDataset {
         let bytes = shape.iter().fold(about.datatype.size, |all, &length| all.saturating_mul(length));
         let threads = threads.or_else(|| give::is_worker(py, bytes).then_some(1));
         // Pairs of whole numbers can become complex numbers, if somebody wants that.
-        let complex = dtype.filter(|dtype| matches!(dtype, DType::Complex64 | DType::Complex128) && about.is_pair());
+        let into = out.map(|out| PyResult::Ok(View::of(out)?.dtype())).transpose()?;
+        let complex = dtype.or(into).filter(|dtype| matches!(dtype, DType::Complex64 | DType::Complex128));
+        let complex = complex.filter(|_| fields.is_empty() && about.is_pair());
         let (asks, depth) = match (complex, dtype) {
             (Some(_), _) => (vec![], 0),
             (None, dtype) => self.asks(&fields, dtype)?,
@@ -751,7 +772,7 @@ impl PyDataset {
         }
         let mut parts = py.detach(|| self.dataset.load(&requests, &shape, &asks, threads))?;
         parts.iter_mut().for_each(|part| drop(part.names.drain(..depth)));
-        let refer = |address| Reference::new(&self.home, &self.dataset.file, address);
+        let refer = |pointer| Reference::new(&self.home, &self.dataset.file, pointer);
         Ok(give(py, parts, self.home.library, shape.is_empty(), &refer)?.unbind())
     }
 
@@ -771,7 +792,9 @@ impl PyDataset {
         if let [ask] = asks {
             whole.extend(self.dataset.about.columns[ask.column].shape());
         } else if complex.is_none() {
-            return Err(PyValueError::new_err("the elements have several parts. Name one of them to read into a tensor"));
+            return Err(PyValueError::new_err(
+                "the elements have several parts. Name one of them to read into a tensor",
+            ));
         }
         if view.shape() != whole {
             let text = format!("out has the shape {:?}, and what is read has {whole:?}", view.shape());

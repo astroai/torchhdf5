@@ -145,11 +145,9 @@ impl Store {
             }
             2 | 3 => {
                 store.sizes = sizes_of(cursor.u8()?, cursor.u8()?)?;
-                // One flag says that somebody has the file open to write, and another one that this may go on while we read.
-                store.is_open_elsewhere = version == 3 && cursor.u8()? & 0b101 == 1;
-                if version == 2 {
-                    cursor.skip(1)?;
-                }
+                // One flag says that somebody has the file open to write, and another one that others may read meanwhile.
+                let flags = cursor.u8()?;
+                store.is_open_elsewhere = version == 3 && flags & 0b101 != 0;
                 let base = cursor.place(store.sizes)?;
                 store.extension = cursor.address(store.sizes)?;
                 let end = cursor.place(store.sizes)?;

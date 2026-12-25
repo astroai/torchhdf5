@@ -66,13 +66,15 @@ pub fn select<'py>(key: &Bound<'py, PyAny>, lengths: &[u64]) -> PyResult<Selecti
             if range.step < 1 {
                 return Err(PyValueError::new_err("the step of a slice has to be positive"));
             }
-            axes.push(Axis::Range { start: range.start as u64, step: range.step as u64, count: range.slicelength as usize });
-            shape.push(range.slicelength as usize);
+            axes.push(Axis::Range { start: range.start as u64, step: range.step as u64, count: range.slicelength });
+            shape.push(range.slicelength);
         } else if let Some(number) = whole(pick)? {
             axes.push(Axis::Range { start: inside(number, length, axis)?, step: 1, count: 1 });
         } else {
             if std::mem::replace(&mut has_list, true) {
-                return Err(PyIndexError::new_err("an index can have one list. Read with one, and use the other after that"));
+                return Err(PyIndexError::new_err(
+                    "an index can have one list. Read with one, and use the other after that",
+                ));
             }
             let list = list(pick, length, axis)?;
             shape.push(list.count());

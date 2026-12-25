@@ -44,7 +44,7 @@ pub fn bitshuffle(filter: &Filter, packed: &[u8], out: &mut [u8], decoder: &mut 
     } else if block == 0 {
         block = (8192 / size / 8 * 8).max(128) * size;
     }
-    if all > out.len() || block == 0 || block % (8 * size) != 0 {
+    if all > out.len() || block == 0 || !block.is_multiple_of(8 * size) {
         return damaged("bitshuffle has impossible blocks");
     }
     // The last blocks: one that is shorter, and then up to 7 numbers that nothing has touched.

@@ -292,7 +292,11 @@ impl ExtensibleArray {
         let (least, pointers, page) = (u64::from(cursor.u8()?), u64::from(cursor.u8()?), cursor.u8()?);
         cursor.skip(6 * sizes.length)?;
         let is_possible = least.is_power_of_two() && pointers.is_power_of_two() && bits < 64 && page < 40;
-        if entry == 0 || !is_possible || u32::from(bits) < least.ilog2() || 1 + u32::from(bits) - least.ilog2() < 2 * pointers.ilog2() {
+        if entry == 0
+            || !is_possible
+            || u32::from(bits) < least.ilog2()
+            || 1 + u32::from(bits) - least.ilog2() < 2 * pointers.ilog2()
+        {
             return damaged("the index of the chunks has impossible sizes");
         }
         let mut array = Self {

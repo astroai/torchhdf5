@@ -1,5 +1,7 @@
 //! Everything that a dataset or an attribute can have, in memory: tensors of numbers, texts, lists and references.
 
+use std::sync::Arc;
+
 use bolide_base::{Array, DType};
 
 use crate::attribute::Attribute;
@@ -18,9 +20,12 @@ pub enum Values {
     /// Mostly UTF-8, but nobody checks what a program writes.
     Texts(Vec<Vec<u8>>),
     /// Lists of different lengths, one after the other. List `i` goes from offset `i` to offset `i + 1`.
-    Lists { offsets: Vec<i64>, values: Vec<Part> },
+    Lists {
+        offsets: Vec<i64>,
+        values: Vec<Part>,
+    },
     /// Addresses of objects, for [`crate::File::at`]. None leads nowhere.
-    References(Vec<Option<u64>>),
+    References(Vec<Option<Pointer>>),
 }
 
 /// The values of one column.
@@ -166,12 +171,15 @@ fn resolve(store: &Store, item: &Item, size: usize, data: &[u8]) -> Result<Value
                 let mut cursor = Cursor::new(slot);
                 let address = cursor.address(store.sizes)?.filter(|&address| address != 0);
                 match (kind, address) {
-                    (0, address) => Ok(address),
+                    (0, address) => Ok(address.map(|address| Pointer { address, region: None })),
                     (1, None) => Ok(None),
                     // The heap has the address of the dataset, and which part of it is meant.
                     (1, Some(heap)) => {
                         let heap = heaps.get(store, heap)?;
-                        Cursor::new(heap.get(cursor.u32()?)?).address(store.sizes)
+                        let mut region = Cursor::new(heap.get(cursor.u32()?)?);
+                        let address = region.address(store.sizes)?;
+                        let region = Some(region.rest().into());
+                        Ok(address.map(|address| Pointer { address, region }))
                     }
                     _ => unsupported(format!("references of the kind {kind} are not known yet")),
                 }
@@ -179,6 +187,15 @@ fn resolve(store: &Store, item: &Item, size: usize, data: &[u8]) -> Result<Value
             Ok(Values::References(references.collect::<Result<_>>()?))
         }
     }
+}
+
+/// Where a reference leads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pointer {
+    /// The address of an object, see [`File::at`](crate::File::at).
+    pub address: u64,
+    /// Which part of a dataset is meant, as the file says it, if it does.
+    pub region: Option<Arc<[u8]>>,
 }
 
 /// Adds the elements to which a slot leads: their number, and their place in the heap of the file.
@@ -201,10 +218,14 @@ fn follow(store: &Store, heaps: &mut GlobalHeaps, slot: &[u8], size: usize, out:
 }
 
 fn trim(text: &[u8], padding: Padding) -> &[u8] {
-    let end = |fill: u8| text.iter().rposition(|&byte| byte != fill).map_or(0, |last| last + 1);
+    let cut = |text: &[u8], fill: u8| text.iter().rposition(|&byte| byte != fill).map_or(0, |last| last + 1);
     match padding {
         Padding::Zero => &text[..text.iter().position(|&byte| byte == 0).unwrap_or(text.len())],
-        Padding::Zeros => &text[..end(0)],
-        Padding::Spaces => &text[..end(b' ')],
+        Padding::Zeros => &text[..cut(text, 0)],
+        Padding::Spaces => {
+            let text = &text[..cut(text, b' ')];
+            // Nobody has written this one, although spaces should be there.
+            &text[..cut(text, 0)]
+        }
     }
 }

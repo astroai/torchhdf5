@@ -1,4 +1,4 @@
-//! Reads HDF5 files straight into the memory of tensors, without the HDF5 library.
+#![doc = include_str!("../README.md")]
 
 mod attribute;
 mod btree2;
@@ -36,4 +36,5 @@ pub use link::{Link, Target};
 pub use read::{Axis, Request};
 pub use space::Space;
 pub use store::{Place, Remote};
-pub use values::{Part, Values};
+pub use values::{Part, Pointer, Values};
+pub use virtuals::boxes;

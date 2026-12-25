@@ -44,10 +44,17 @@ pub enum Padding {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Class {
-    Integer { order: Order, bits: Bits, is_signed: bool },
+    Integer {
+        order: Order,
+        bits: Bits,
+        is_signed: bool,
+    },
     Float(Float),
     /// A number that stands for its bits.
-    Bits { order: Order, bits: Bits },
+    Bits {
+        order: Order,
+        bits: Bits,
+    },
     Text(Padding),
     /// Bytes that only the program that wrote them understands.
     Opaque(String),
@@ -55,12 +62,18 @@ pub enum Class {
     /// The place of another object, or of a part of a dataset.
     Reference(u8),
     /// Numbers with names.
-    Enum { base: Box<Datatype>, names: Vec<(String, Vec<u8>)> },
+    Enum {
+        base: Box<Datatype>,
+        names: Vec<(String, Vec<u8>)>,
+    },
     /// A list of any length, which is somewhere else.
     List(Box<Datatype>),
     /// Text of any length.
     LongText,
-    Array { base: Box<Datatype>, shape: Vec<usize> },
+    Array {
+        base: Box<Datatype>,
+        shape: Vec<usize>,
+    },
     Complex(Box<Datatype>),
     Time,
 }

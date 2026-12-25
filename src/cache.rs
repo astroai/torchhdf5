@@ -61,7 +61,8 @@ impl Cache {
                 gone.push(chunk);
             }
         }
-        let mut room = gone.into_iter().filter_map(Arc::into_inner).find(|room| room.capacity() >= bytes).unwrap_or_default();
+        let mut room =
+            gone.into_iter().filter_map(Arc::into_inner).find(|room| room.capacity() >= bytes).unwrap_or_default();
         room.truncate(bytes);
         if room.len() < bytes {
             // Pages of zeros from the system are cheaper than zeros written by us.

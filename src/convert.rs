@@ -17,7 +17,11 @@ const BLOCK: usize = 4096;
 /// How the file writes a number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    Integer { order: Order, bits: Bits, is_signed: bool },
+    Integer {
+        order: Order,
+        bits: Bits,
+        is_signed: bool,
+    },
     Float(Float),
     /// Anything but 0 is true.
     Bool,
@@ -59,15 +63,16 @@ impl Number {
             }
             Kind::Float(float) => {
                 let about = (float.exponent, float.mantissa, float.bias);
-                let is_common = float.is_implied && float.order != Order::Vax && float.sign as usize == 8 * self.size - 1;
+                let is_common =
+                    float.is_implied && float.order != Order::Vax && float.sign as usize == 8 * self.size - 1;
                 match self.size {
                     2 if is_common && about == HALF => (DType::Float16, true),
                     2 if is_common && about == BRAIN => (DType::BFloat16, true),
                     4 if is_common && about == SINGLE => (DType::Float32, true),
                     8 if is_common && about == DOUBLE => (DType::Float64, true),
-                    // The smallest numbers of such a type are normal numbers of the wider one.
-                    _ if float.exponent.count < 8 && float.mantissa.count <= 23 => (DType::Float32, false),
-                    _ if float.exponent.count < 11 && float.mantissa.count <= 52 => (DType::Float64, false),
+                    _ if float.fits(10, -24, 15) => (DType::Float16, false),
+                    _ if float.fits(23, -149, 127) => (DType::Float32, false),
+                    _ if float.fits(52, -1074, 1023) => (DType::Float64, false),
                     _ => {
                         return unsupported(format!(
                             "floats of {} bytes are more precise than those of any tensor. Ask for float64 to round them",
@@ -135,7 +140,9 @@ impl Converter {
     pub fn new(number: Number, dtype: Option<DType>) -> Result<Self> {
         let (natural, is_plain) = match (number.natural(), dtype) {
             // Rounding was asked for.
-            (Err(_), Some(DType::Float64 | DType::Float32)) if matches!(number.kind, Kind::Float(_)) && !number.is_complex => {
+            (Err(_), Some(DType::Float64 | DType::Float32))
+                if matches!(number.kind, Kind::Float(_)) && !number.is_complex =>
+            {
                 (DType::Float64, false)
             }
             (natural, _) => natural?,
@@ -230,6 +237,18 @@ impl Converter {
     }
 }
 
+impl Float {
+    /// Whether another type has all of its numbers: one with so many bits in the mantissa, and with these powers of 2 as
+    /// the smallest and the largest one.
+    fn fits(&self, bits: u32, least: i64, most: i64) -> bool {
+        let first = 1 - i64::from(self.bias) - i64::from(self.mantissa.count);
+        let last = (1i64 << self.exponent.count.min(40)) - 1 - i64::from(self.bias);
+        // Mostly the last exponent stands for infinity.
+        let last = if self.order == Order::Vax { last } else { last - 1 };
+        self.mantissa.count <= bits && first >= least && last <= most
+    }
+}
+
 impl Kind {
     /// Writes one number of any form, as a float or a whole number of the size of `to`.
     fn write(&self, from: &[u8], to: &mut [u8]) {
@@ -241,7 +260,7 @@ impl Kind {
             Kind::Integer { order: Order::Big, .. } | Kind::Float(Float { order: Order::Big, .. }) => used.reverse(),
             Kind::Float(Float { order: Order::Vax, .. }) => {
                 used.reverse();
-                used.chunks_exact_mut(2).for_each(|pair| pair.swap(0, 1));
+                used.as_chunks_mut::<2>().0.iter_mut().for_each(|pair| pair.reverse());
             }
             _ => {}
         }
@@ -260,6 +279,7 @@ impl Kind {
                 let number = wide_float(&float, part(float.exponent) as u64, part(float.mantissa));
                 let number = if all >> float.sign & 1 == 1 { -number } else { number };
                 match to.len() {
+                    2 => to.copy_from_slice(&narrow::<5, 10>(number).to_le_bytes()),
                     4 => to.copy_from_slice(&(number as f32).to_le_bytes()),
                     _ => to.copy_from_slice(&number.to_le_bytes()),
                 }
@@ -572,6 +592,7 @@ fn cast_between(from: DType, to: DType) -> Result<Function> {
 }
 
 /// Floats of 16 bits as wide ones.
+#[cfg(feature = "python")]
 pub fn widen_all(array: &bolide_base::Array) -> Result<Vec<f64>> {
     let mut wide = bolide_base::Array::new(DType::Float64, array.shape())?;
     cast_between(array.dtype(), DType::Float64)?(array.bytes(), wide.bytes_mut());
@@ -579,6 +600,7 @@ pub fn widen_all(array: &bolide_base::Array) -> Result<Vec<f64>> {
 }
 
 /// Whole numbers of any type, or None if these are none.
+#[cfg(feature = "python")]
 pub fn whole_numbers(bytes: &[u8], dtype: DType) -> Option<Result<Vec<i64>>> {
     let wide = |bytes: &[u8]| bytes.as_chunks().0.iter().map(|number| i64::from_le_bytes(*number)).collect();
     if dtype == DType::Int64 {
@@ -598,7 +620,8 @@ pub fn whole_numbers(bytes: &[u8], dtype: DType) -> Option<Result<Vec<i64>>> {
 /// Copies numbers of `size` bytes that lie `step` bytes apart, one after the other.
 pub fn gather(from: &[u8], step: usize, size: usize, to: &mut [u8]) -> Result<()> {
     let count = to.len() / size;
-    if count > 0 && (count - 1).checked_mul(step).and_then(|last| last.checked_add(size)).is_none_or(|end| end > from.len())
+    if count > 0
+        && (count - 1).checked_mul(step).and_then(|last| last.checked_add(size)).is_none_or(|end| end > from.len())
     {
         return damaged("a chunk ends too early");
     }

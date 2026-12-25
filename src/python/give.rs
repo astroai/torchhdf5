@@ -5,10 +5,10 @@ use bolide_base::{Array, DType, Element};
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyDict, PyList, PyString};
+use pyo3::types::{PyBytes, PyDict, PyList, PySlice, PyString};
 
 use super::Reference;
-use crate::values::{Part, Values};
+use crate::values::{Part, Pointer, Values};
 
 /// Below this, asking costs more than a second thread is worth.
 const LARGE: usize = 256 << 10;
@@ -92,14 +92,14 @@ pub fn give<'py>(
     parts: Vec<Part>,
     library: Library,
     is_one: bool,
-    refer: &dyn Fn(u64) -> Reference,
+    refer: &dyn Fn(Pointer) -> Reference,
 ) -> PyResult<Bound<'py, PyAny>> {
     let one = |part: Part| {
         let thing = match part.values {
             Values::Numbers(array) => array.into_python(py, library)?,
             Values::Texts(texts) => shaped(py, texts.iter().map(|bytes| text(py, bytes)), &part.shape)?,
             Values::References(references) => {
-                shaped(py, references.into_iter().map(|address| reference(py, address, refer)), &part.shape)?
+                shaped(py, references.into_iter().map(|pointer| reference(py, pointer, refer)), &part.shape)?
             }
             Values::Lists { offsets, values } => {
                 let values = give(py, values, library, false, refer)?;
@@ -126,7 +126,7 @@ pub fn give<'py>(
 pub fn plain<'py>(
     py: Python<'py>,
     parts: Vec<Part>,
-    refer: &dyn Fn(u64) -> Reference,
+    refer: &dyn Fn(Pointer) -> Reference,
 ) -> PyResult<Bound<'py, PyAny>> {
     if parts.is_empty() {
         return Ok(py.None().into_bound(py));
@@ -136,14 +136,11 @@ pub fn plain<'py>(
             Values::Numbers(array) => numbers(py, &array)?,
             Values::Texts(texts) => shaped(py, texts.iter().map(|bytes| text(py, bytes)), &part.shape)?,
             Values::References(references) => {
-                shaped(py, references.into_iter().map(|address| reference(py, address, refer)), &part.shape)?
+                shaped(py, references.into_iter().map(|pointer| reference(py, pointer, refer)), &part.shape)?
             }
             Values::Lists { offsets, values } => {
                 let values = plain(py, values, refer)?;
-                let lists = offsets.windows(2).map(|ends| {
-                    let slice = pyo3::types::PySlice::new(py, ends[0] as isize, ends[1] as isize, 1);
-                    values.get_item(slice)
-                });
+                let lists = offsets.windows(2).map(|ends| cut(&values, ends[0] as isize, ends[1] as isize));
                 shaped(py, lists, &part.shape)?
             }
         };
@@ -152,13 +149,24 @@ pub fn plain<'py>(
     nest(py, parts.into_iter().map(one))
 }
 
+/// Some elements of a list, or of the lists for the parts of the elements.
+fn cut<'py>(values: &Bound<'py, PyAny>, start: isize, end: isize) -> PyResult<Bound<'py, PyAny>> {
+    let py = values.py();
+    let Ok(parts) = values.cast::<PyDict>() else { return values.get_item(PySlice::new(py, start, end, 1)) };
+    let new = PyDict::new(py);
+    for (name, values) in parts {
+        new.set_item(name, cut(&values, start, end)?)?;
+    }
+    Ok(new.into_any())
+}
+
 fn reference<'py>(
     py: Python<'py>,
-    address: Option<u64>,
-    refer: &dyn Fn(u64) -> Reference,
+    pointer: Option<Pointer>,
+    refer: &dyn Fn(Pointer) -> Reference,
 ) -> PyResult<Bound<'py, PyAny>> {
-    match address {
-        Some(address) => Ok(Bound::new(py, refer(address))?.into_any()),
+    match pointer {
+        Some(pointer) => Ok(Bound::new(py, refer(pointer))?.into_any()),
         None => Ok(py.None().into_bound(py)),
     }
 }
@@ -205,9 +213,7 @@ fn numbers<'py>(py: Python<'py>, array: &Array) -> PyResult<Bound<'py, PyAny>> {
     }
     use pyo3::IntoPyObjectExt;
     match array.dtype() {
-        DType::Bool => {
-            shaped(py, array.bytes().iter().map(|&byte| (byte != 0).into_bound_py_any(py)), array.shape())
-        }
+        DType::Bool => shaped(py, array.bytes().iter().map(|&byte| (byte != 0).into_bound_py_any(py)), array.shape()),
         DType::UInt8 => list(py, array, |number: u8| number),
         DType::Int8 => list(py, array, |number: i8| number),
         DType::UInt16 => list(py, array, |number: u16| number),

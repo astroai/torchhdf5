@@ -129,7 +129,7 @@ pub fn lookup3(data: &[u8]) -> u32 {
     };
     // The last block, which may be full, is mixed in another way.
     let whole = data.len().saturating_sub(1) / 12 * 12;
-    for block in data[..whole].chunks_exact(12) {
+    for block in data[..whole].as_chunks::<12>().0 {
         a = a.wrapping_add(word(&block[..4]));
         b = b.wrapping_add(word(&block[4..8]));
         c = c.wrapping_add(word(&block[8..]));

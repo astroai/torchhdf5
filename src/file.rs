@@ -84,6 +84,14 @@ impl File {
                     .into(),
             ));
         }
+        if let Some(extension) = store.extension
+            && Header::read(&store, extension)?.find(kind::CACHE_IMAGE).is_some()
+        {
+            return unsupported(
+                "the structures of this file are in an image of a cache, which cannot be read yet. The image goes away \
+                 when the HDF5 library opens the file to write and closes it",
+            );
+        }
         Ok(Arc::new(File {
             store,
             cache: Cache::new(options.cache),
@@ -240,7 +248,9 @@ impl Group {
                     Some(file) => file.root().find(&path, links + 1)?,
                     None => None,
                 },
-                Some(Target::Unknown(kind)) => return unsupported(format!("{name} is a link of the unknown kind {kind}")),
+                Some(Target::Unknown(kind)) => {
+                    return unsupported(format!("{name} is a link of the unknown kind {kind}"));
+                }
             };
             let Some((file, address)) = target else { return Ok(None) };
             here = Group { file, address };

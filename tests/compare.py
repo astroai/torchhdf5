@@ -26,7 +26,7 @@ def expect(value, dtype):
         dtype = dtype.base
     if dtype.names:
         return {name: expect(value[name], dtype[name]) for name in dtype.names}
-    if h5py.check_ref_dtype(dtype) is h5py.Reference:
+    if h5py.check_ref_dtype(dtype) is not None:
         return nested(value, lambda reference: reference if reference else None)
     if h5py.check_string_dtype(dtype) is not None:
         return nested(value, text)
@@ -62,12 +62,12 @@ def differ(ours, theirs, file, where=""):
             return f"{where}: the parts are {list(ours) if isinstance(ours, dict) else type(ours)}, not {list(theirs)}"
         return first(differ(ours[name], theirs[name], file, f"{where}.{name}") for name in theirs)
     if isinstance(theirs, Lists):
-        if isinstance(ours, h5.Ragged):
+        if theirs.shape == ():
+            ours = [ours]
+        elif isinstance(ours, h5.Ragged):
             if ours.shape != theirs.shape:
                 return f"{where}: the lists have the shape {ours.shape}, not {theirs.shape}"
             ours = list(ours)
-        elif theirs.shape == ():
-            ours = [ours]
         else:
             ours = flat(ours, len(theirs.shape))
         if len(ours) != len(theirs.lists):
@@ -76,9 +76,26 @@ def differ(ours, theirs, file, where=""):
     if isinstance(theirs, h5py.Reference):
         if not isinstance(ours, h5.Reference):
             return f"{where}: {ours!r} is no reference"
-        name = file[theirs].name
-        theirs, ours = h5py.h5o.get_info(file[theirs].id).addr, ours.address
-        return None if theirs == ours else f"{where}: refers to {ours}, not to {theirs} ({name})"
+        there = file[theirs]
+        if h5py.h5o.get_info(there.id).addr != ours.address:
+            return f"{where}: refers to {ours.address}, not to {there}"
+        return None
+    if isinstance(theirs, h5py.RegionReference):
+        there = file[theirs]
+        if not isinstance(ours, h5.Reference) or h5py.h5o.get_info(there.id).addr != ours.address:
+            return f"{where}: refers to {ours}, not to {there}"
+        chosen = h5py.h5r.get_region(theirs, there.id)
+        wanted, got = np.zeros(there.shape, bool), np.zeros(there.shape, bool)
+        if chosen.get_select_type() == h5py.h5s.SEL_POINTS:
+            wanted[tuple(chosen.get_select_elem_pointlist().T)] = True
+        elif chosen.get_select_type() == h5py.h5s.SEL_HYPERSLABS:
+            for start, end in chosen.get_select_hyper_blocklist():
+                wanted[tuple(map(slice, start, end + 1))] = True
+        else:
+            wanted[...] = True
+        for box in ours.region if ours.region is not None else [...]:
+            got[box] = True
+        return None if (wanted == got).all() else f"{where}: another part of {there.name}"
     if isinstance(theirs, list):
         if not isinstance(ours, list) or len(ours) != len(theirs):
             return f"{where}: {short(ours)}, not {short(theirs)}"
@@ -92,10 +109,13 @@ def numbers(ours, theirs, where):
     is_array = isinstance(ours, np.ndarray)
     if not is_array:
         try:
-            ours = np.asarray(ours, dtype=theirs.dtype)
+            ours = np.asarray(ours, dtype=theirs.dtype.newbyteorder("="))
         except (TypeError, ValueError, OverflowError) as error:
             return f"{where}: {short(ours)} is not {short(theirs)}: {error}"
     native = theirs.dtype.newbyteorder("=")
+    if not is_array and theirs.size == 0:
+        # Lists do not say how long the axes are behind one without elements.
+        ours = ours.reshape(theirs.shape) if ours.size == 0 else ours
     if ours.shape != theirs.shape:
         return f"{where}: the shape is {ours.shape}, not {theirs.shape}"
     if ours.dtype != native:
@@ -158,7 +178,24 @@ def theirs_at(dataset, key):
     return np.take(value, [places.index(place) for place in key[axis]], axis=out)
 
 
+def is_gap(error):
+    """Whether h5py cannot read something that is right, which it has never learned."""
+    return any(text in str(error) for text in GAPS)
+
+
+GAPS = [
+    "no appropriate function for conversion path",
+    "Unknown reference type",
+    "Insufficient precision",
+    "cannot reshape array",
+]
+
+
 def compare_dataset(ours, theirs, file, dice, count=6):
+    try:
+        size = theirs.nbytes
+    except Exception as error:
+        return [] if is_gap(error) else [f"h5py says {error}, and we open it"]
     if theirs.shape is None:
         return [] if ours[()] is None else ["has something, and should have nothing"]
     found = []
@@ -168,13 +205,15 @@ def compare_dataset(ours, theirs, file, dice, count=6):
         found.append(f"maxshape is {ours.maxshape}, not {theirs.maxshape}")
     if ours.chunks != theirs.chunks and not theirs.is_virtual:
         found.append(f"chunks is {ours.chunks}, not {theirs.chunks}")
-    keys = [()] if theirs.nbytes <= LARGE else []
+    keys = [()] if size <= LARGE else []
     if theirs.shape:
         keys += picks(theirs.shape, count, dice)
     for key in keys:
         try:
             wanted = expect(theirs_at(theirs, key), theirs.dtype)
         except Exception as error:
+            if is_gap(error):
+                return found
             wanted = error
         try:
             got = ours[key]
@@ -206,6 +245,8 @@ def compare_attributes(ours, theirs, file):
             attribute = theirs.get_id(name)
             wanted = None if isinstance(wanted, h5py.Empty) else expect(wanted, attribute.dtype)
         except Exception as error:
+            if is_gap(error):
+                continue
             wanted = error
         try:
             got = ours[name]
@@ -236,7 +277,11 @@ def compare(path, seed=0, **options):
             ours = h5.File(path, "numpy", **options)
         except Exception as error:
             return [f"{type(error).__name__}: {error}, and h5py opens it"]
-        return list(below(ours, theirs, theirs, dice, {h5py.h5o.get_info(theirs.id).addr}))
+        try:
+            root = h5py.h5o.get_info(theirs.id)
+        except Exception as error:
+            return [f"h5py says {error}, and we open it"]
+        return list(below(ours, theirs, theirs, dice, {(root.fileno, root.addr)}))
 
 
 def below(ours, theirs, file, dice, seen):

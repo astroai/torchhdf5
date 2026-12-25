@@ -33,7 +33,11 @@ const FAR_BATCH: u64 = 64 << 20;
 /// Which elements somebody wants along an axis.
 #[derive(Clone, Debug)]
 pub enum Axis {
-    Range { start: u64, step: u64, count: usize },
+    Range {
+        start: u64,
+        step: u64,
+        count: usize,
+    },
     /// Elements in order, each with its place in the output.
     List(Vec<(u64, usize)>),
 }
@@ -43,7 +47,9 @@ impl Axis {
     pub fn of(elements: &[u64]) -> Axis {
         if let [start, rest @ ..] = elements {
             let step = rest.first().map_or(1, |next| next.saturating_sub(*start));
-            if step > 0 && elements.iter().enumerate().all(|(i, &element)| Some(element) == start.checked_add(i as u64 * step)) {
+            if step > 0
+                && elements.iter().enumerate().all(|(i, &element)| Some(element) == start.checked_add(i as u64 * step))
+            {
                 return Axis::Range { start: *start, step, count: elements.len() };
             }
         }
@@ -126,7 +132,12 @@ impl Request {
 pub enum Storage<'a> {
     /// One after the other in some source, from this byte on.
     Flat(&'a dyn Source, u64),
-    Chunked { store: &'a Store, chunks: &'a Chunks, pipeline: &'a Pipeline, cache: &'a Cache },
+    Chunked {
+        store: &'a Store,
+        chunks: &'a Chunks,
+        pipeline: &'a Pipeline,
+        cache: &'a Cache,
+    },
     /// Nowhere, because nobody has written any.
     Nowhere,
 }
@@ -174,8 +185,17 @@ fn with_desk<T>(work: impl FnOnce(&mut Desk) -> T) -> T {
 #[derive(Clone, Copy, Debug)]
 enum Leg<'a> {
     /// Elements at the same distance from each other, in the chunk and in the output.
-    Even { count: usize, from: usize, to: usize },
-    List { list: &'a [(u64, usize)], start: u64, from: usize, to: usize },
+    Even {
+        count: usize,
+        from: usize,
+        to: usize,
+    },
+    List {
+        list: &'a [(u64, usize)],
+        start: u64,
+        from: usize,
+        to: usize,
+    },
 }
 
 /// Elements of a chunk that are next to each other in the output.
@@ -348,15 +368,13 @@ impl Job<'_> {
     }
 
     /// The bytes of a row in the output of a column.
+    #[allow(unsafe_code, clippy::mut_from_ref)]
     fn out(&self, column: usize, row: &Row) -> &mut [u8] {
         let size = self.wants[column].size;
         // SAFETY: every element of the output belongs to one element of one box, because the places on each axis are
         // different, and boxes have nothing in common. Every element of a box is in one chunk, and every chunk of a box
         // belongs to one task, which one thread does row by row.
-        #[allow(unsafe_code)]
-        unsafe {
-            self.canvases[column].part(row.to * size, row.count * size)
-        }
+        unsafe { self.canvases[column].part(row.to * size, row.count * size) }
     }
 
     /// Copies the wanted rows out of the bytes of elements, of which the first one has this number.
@@ -539,7 +557,9 @@ impl Job<'_> {
         let mut tasks: Vec<Task> = vec![];
         for (i, (place, ..)) in found.iter().enumerate() {
             match tasks.last_mut() {
-                Some(last) if place.is_some() && last.place.map(|last| last.address) == place.map(|place| place.address) => {
+                Some(last)
+                    if place.is_some() && last.place.map(|last| last.address) == place.map(|place| place.address) =>
+                {
                     last.boxes.end = i + 1;
                 }
                 _ => tasks.push(Task { place: *place, boxes: i..i + 1 }),
@@ -573,9 +593,10 @@ impl Job<'_> {
             });
             let (batch, rest) = tasks.split_at(count.count());
             tasks = rest;
-            let ranges = batch.iter().filter_map(|task| task.place).map(|place| {
-                store.position(place.address, place.len).map(|start| start..start + place.len)
-            });
+            let ranges = batch
+                .iter()
+                .filter_map(|task| task.place)
+                .map(|place| store.position(place.address, place.len).map(|start| start..start + place.len));
             let near = Fetched::new(&**remote, ranges.collect::<Result<Vec<_>>>()?)?;
             pool::try_run(batch.len(), self.threads, |i| {
                 with_desk(|desk| decoder.task(store, &near, u64::MAX, &batch[i], desk))

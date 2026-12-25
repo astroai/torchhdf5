@@ -14,7 +14,13 @@ pub fn undo(filter: &Filter, packed: &[u8], out: &mut [u8]) -> Result<usize> {
     let Some((len, data)) = packed.split_first_chunk::<4>() else { return damaged("a chunk is too short") };
     let len = u32::from_le_bytes(*len) as usize;
     let is_possible = (1..=32).contains(&bits) || bits == 64;
-    if !is_possible || block == 0 || block > 256 || block % 2 == 1 || line == 0 || line > 4096 * block || len > out.len()
+    if !is_possible
+        || block == 0
+        || block > 256
+        || block % 2 == 1
+        || line == 0
+        || line > 4096 * block
+        || len > out.len()
     {
         return damaged("szip has impossible parameters");
     }
@@ -22,7 +28,13 @@ pub fn undo(filter: &Filter, packed: &[u8], out: &mut [u8]) -> Result<usize> {
     let planes = if bits == 32 || bits == 64 { bits / 8 } else { 1 };
     let bits = if planes > 1 { 8 } else { bits as u32 };
     let code = Code { bits, block, line, has_differences: options & DIFFERENCES != 0 };
-    let size = if bits > 16 { 4 } else if bits > 8 { 2 } else { 1 };
+    let size = if bits > 16 {
+        4
+    } else if bits > 8 {
+        2
+    } else {
+        1
+    };
     if planes > 1 {
         let mut sorted = vec![0; len];
         code.undo::<1>(data, &mut sorted, false)?;
@@ -57,7 +69,7 @@ impl Code {
             if self.has_differences {
                 self.add_up(&mut segment);
             }
-            for (out, number) in out.chunks_exact_mut(SIZE).zip(&segment) {
+            for (out, number) in out.as_chunks_mut::<SIZE>().0.iter_mut().zip(&segment) {
                 if is_big {
                     out.copy_from_slice(&number.to_be_bytes()[4 - SIZE..]);
                 } else {
@@ -71,7 +83,13 @@ impl Code {
 
     /// Reads the first `needed` blocks of a segment, and leaves zeros in the others.
     fn segment(&self, input: &mut Bits<'_>, out: &mut [u32], blocks: usize, needed: usize) -> Result<()> {
-        let choice = if self.bits > 16 { 5 } else if self.bits > 8 { 4 } else { 3 };
+        let choice = if self.bits > 16 {
+            5
+        } else if self.bits > 8 {
+            4
+        } else {
+            3
+        };
         let last = (1 << choice) - 1;
         let mut at = 0;
         while at < needed {

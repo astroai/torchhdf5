@@ -44,7 +44,11 @@ pub struct Tree<'a> {
 impl<'a> Tree<'a> {
     pub fn open(store: &'a Store, address: u64) -> Result<Self> {
         let sizes = store.sizes;
-        let head = store.checked(address, (4 + 2 + 4 + 2 + 2 + 2 + sizes.offset + 2 + sizes.length + 4) as u64, Some(b"BTHD"))?;
+        let head = store.checked(
+            address,
+            (4 + 2 + 4 + 2 + 2 + 2 + sizes.offset + 2 + sizes.length + 4) as u64,
+            Some(b"BTHD"),
+        )?;
         let mut cursor = Cursor::new(&head);
         let (version, kind) = (cursor.u8()?, cursor.u8()?);
         if version != 0 {
