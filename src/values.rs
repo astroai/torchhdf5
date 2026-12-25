@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use bolide_base::{Array, DType};
+use bolide_base::{Array, DType, pool};
 
 use crate::attribute::Attribute;
 use crate::canvas::Canvas;
@@ -11,8 +11,9 @@ use crate::cursor::Cursor;
 use crate::dataset::{Ask, Dataset, whole};
 use crate::datatype::{Datatype, Padding};
 use crate::error::{Error, Result, argument, damaged, unsupported};
-use crate::heap::GlobalHeaps;
+use crate::heap::{GlobalHeap, GlobalHeaps};
 use crate::request::{Request, in_a_row};
+use crate::slow::{WINDOW, wait_for_all};
 use crate::store::Store;
 
 pub enum Values {
@@ -84,10 +85,14 @@ impl Dataset {
 
     /// Reads all of it.
     pub fn load_all(&self) -> Result<Vec<Part>> {
+        self.load_whole(None)
+    }
+
+    fn load_whole(&self, threads: Option<usize>) -> Result<Vec<Part>> {
         let shape = lengths(self.about.shape());
         let count = if self.about.space.is_null { 0 } else { self.about.columns.len() };
         let asks: Vec<Ask> = (0..count).map(|column| Ask { column, dtype: None }).collect();
-        self.load(&[whole(self.about.shape())], &shape, &asks, None)
+        self.load(&[whole(self.about.shape())], &shape, &asks, threads)
     }
 
     /// Reads some boxes, one after the other, right into the memory of the caller, which has to have the right length.
@@ -120,6 +125,47 @@ impl Dataset {
         let requests = &in_a_row(requests, elements(out, dtype.size())?)?;
         self.read_pairs(requests, dtype, Canvas::new(out), threads)
     }
+}
+
+/// Datasets with fewer bytes than this are read at the same time, and larger ones one after the other, each with all
+/// threads.
+const SMALL: u64 = 1 << 20;
+/// So many of them are asked for at once if their files take a while to answer.
+const MOST_AT_ONCE: usize = 256;
+
+/// Reads all of many datasets.
+pub fn load_many(datasets: &[Dataset], threads: Option<usize>) -> Result<Vec<Vec<Part>>> {
+    let threads = threads.unwrap_or_else(pool::available).max(1);
+    let mut found: Vec<Vec<Part>> = datasets.iter().map(|_| vec![]).collect();
+    let (mut small, mut large) = (vec![], vec![]);
+    for (place, dataset) in found.iter_mut().zip(datasets) {
+        if dataset.about.bytes() < SMALL { &mut small } else { &mut large }.push((place, dataset));
+    }
+    for some in small.chunks_mut(MOST_AT_ONCE) {
+        if some.iter().any(|(_, dataset)| dataset.file.store.is_waiting()) {
+            some.iter().for_each(|(_, dataset)| dataset.prepare());
+            let parts = wait_for_all(some.len(), |i| some[i].1.load_whole(Some(1)))?;
+            some.iter_mut().zip(parts).for_each(|((place, _), parts)| **place = parts);
+        } else {
+            pool::run_each(some.iter_mut().collect(), threads, |(place, dataset)| {
+                **place = dataset.load_whole(Some(1))?;
+                Ok(())
+            })?;
+        }
+    }
+    // The first one that nobody has asked for, and how many bytes were, and were read.
+    let (mut next, mut asked, mut done) = (0, 0, 0);
+    let sizes: Vec<u64> = large.iter().map(|(_, dataset)| dataset.about.bytes()).collect();
+    for i in 0..large.len() {
+        while next < sizes.len() && (next <= i || asked - done < WINDOW) {
+            large[next].1.prepare();
+            asked += sizes[next];
+            next += 1;
+        }
+        *large[i].0 = large[i].1.load_whole(Some(threads))?;
+        done += sizes[i];
+    }
+    Ok(found)
 }
 
 /// How many elements of this size fill the memory of a caller.
@@ -186,10 +232,28 @@ fn load(
     Ok(parts)
 }
 
+/// The heaps of so many slots are read ahead of time.
+const SLOTS_AHEAD: usize = 1 << 12;
+
 /// Follows what a file has in place of texts and lists.
 fn resolve(store: &Store, item: &Item, size: usize, data: &[u8]) -> Result<Values> {
     let mut heaps = GlobalHeaps::default();
-    let slots = data.chunks_exact(size);
+    // Where each slot leads: behind a number of elements, or at once.
+    let before = match item {
+        Item::LongText | Item::List(_) => Some(4),
+        Item::Reference(1) => Some(0),
+        _ => None,
+    };
+    let slots = data.chunks(size * SLOTS_AHEAD).flat_map(|slots| {
+        if let Some(before) = before {
+            let mut last = 0;
+            store.expect(slots.chunks_exact(size).filter_map(|slot| {
+                let heap = Cursor::new(slot.get(before..)?).address(store.sizes).ok()??;
+                (std::mem::replace(&mut last, heap) != heap).then_some((heap, GlobalHeap::USUAL))
+            }));
+        }
+        slots.chunks_exact(size)
+    });
     match item {
         Item::Number(_) => Err(Error::Internal("numbers are where they are".into())),
         Item::Text(padding) => {

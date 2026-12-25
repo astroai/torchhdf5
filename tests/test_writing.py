@@ -135,6 +135,47 @@ def test_plain_values(tmp_path):
     same(path)
 
 
+def test_load(tmp_path):
+    """What was saved comes back, and it is the same as one dataset after the other."""
+    path = tmp_path / "file.h5"
+    data = {
+        "deep": {"er": {"x": torch.arange(5), "nothing": None}, "empty": {}},
+        "name": "text",
+        "names": ["a", "b"],
+        "many": {f"{i}": torch.full((i,), float(i)) for i in range(300)},
+        "large": torch.arange(1_000_000),
+        "more": {"large": torch.rand(500, 700), "one": torch.tensor(2)},
+    }
+    h5.save(path, data)
+
+    def check(found, expected):
+        if isinstance(expected, dict):
+            assert list(found) == list(expected)
+            for name in expected:
+                check(found[name], expected[name])
+        elif isinstance(expected, torch.Tensor):
+            assert torch.equal(found, expected) and found.dtype == expected.dtype
+        else:
+            assert found == expected
+
+    check(h5.load(path), data)
+    check(h5.load(path, threads=1), data)
+    file = h5.File(path)
+    check(file["deep"].load(), data["deep"])
+    found = h5.File(path, "jax")["many"].load()
+    assert isinstance(found["7"], jax.Array) and found["7"].shape == (7,)
+    order = [name for name, _ in file.walk()]
+    assert order[:6] == list(data) and order.index("deep/er/x") > order.index("many/299")
+    with h5py.File(path, "r+") as theirs:
+        theirs["again"] = theirs["deep"]
+        theirs["deep/er/up"] = theirs["/"]
+        theirs["link"] = h5py.SoftLink("/large")
+    found = h5.load(path)
+    assert "link" not in found and "up" not in found["deep"]["er"]
+    with pytest.raises(FileNotFoundError):
+        h5.load(tmp_path / "nowhere.h5")
+
+
 def test_lists_of_different_lengths(tmp_path):
     path, again = tmp_path / "file.h5", tmp_path / "again.h5"
     lists = [np.arange(n, dtype="f4") for n in (3, 0, 40_000, 1)]

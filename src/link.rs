@@ -151,11 +151,15 @@ fn hash_of(record: &[u8]) -> u32 {
 
 impl<F: FnMut(&[u8]) -> Result<()>> Search for ByHash<F> {
     fn is_between(&mut self, low: Option<&[u8]>, high: Option<&[u8]>) -> bool {
-        low.is_none_or(|low| hash_of(low) <= self.hash) && high.is_none_or(|high| self.hash <= hash_of(high))
+        self.is_near(low, high)
     }
 
     fn visit(&mut self, record: &[u8]) -> Result<()> {
         if hash_of(record) == self.hash { (self.visit)(record) } else { Ok(()) }
+    }
+
+    fn is_near(&self, low: Option<&[u8]>, high: Option<&[u8]>) -> bool {
+        low.is_none_or(|low| hash_of(low) <= self.hash) && high.is_none_or(|high| self.hash <= hash_of(high))
     }
 }
 
@@ -217,6 +221,8 @@ struct Table<'a> {
 
 /// Bytes of a list of links in front of the links.
 const LIST_HEAD: usize = 8;
+/// About so many bytes of a list are read ahead of time, or of a node above the lists.
+const LIST: u64 = 1 << 10;
 
 impl<'a> Table<'a> {
     fn open(store: &'a Store, message: &[u8]) -> Result<Self> {
@@ -261,8 +267,10 @@ impl<'a> Table<'a> {
                 low..(low + 1).min(count)
             }
         };
+        let child = |i: usize| Cursor::new(&node[i * step + sizes.length..]).place(sizes);
+        self.store.expect(children.clone().filter_map(|i| Some((child(i).ok()?, LIST))));
         for i in children {
-            let child = Cursor::new(&node[i * step + sizes.length..]).place(sizes)?;
+            let child = child(i)?;
             if here > 0 {
                 self.node(child, Some(here - 1), name, work)?;
             } else {

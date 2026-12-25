@@ -17,7 +17,9 @@ use crate::layout::Layout;
 use crate::object::{Header, kind};
 use crate::read::{Elements, Storage, read};
 use crate::request::{Axis, Request};
+use crate::slow::{Timed, WINDOW};
 use crate::space::Space;
+use crate::store::Place;
 use crate::virtuals::{Mapping, Selection, are_apart};
 
 /// What the header of a dataset says.
@@ -128,6 +130,11 @@ impl About {
         pairs(&self.datatype).is_some()
     }
 
+    /// How many bytes the elements take in the memory of whoever reads all of them.
+    pub fn bytes(&self) -> u64 {
+        self.space.count().saturating_mul(self.datatype.size as u64)
+    }
+
     pub fn is_virtual(&self) -> bool {
         matches!(self.layout, Layout::Virtual(_))
     }
@@ -232,7 +239,7 @@ fn old_fill_value(message: &[u8]) -> Result<Option<Vec<u8>>> {
 }
 
 /// Parts of files without any format, one after the other.
-struct Segments(Vec<(Range<u64>, bolide_base::File, u64)>);
+struct Segments(Vec<(Range<u64>, Timed<bolide_base::File>, u64)>);
 
 impl Segments {
     fn open(file: &Arc<File>, message: &[u8]) -> Result<Self> {
@@ -252,7 +259,7 @@ impl Segments {
             let Some(path) = file.locate(&name)? else {
                 return Err(Error::Missing(format!("the file {name} with the data is not there")));
             };
-            let raw = bolide_base::File::open(path)?;
+            let raw = Timed(bolide_base::File::open(path)?);
             if len == u64::MAX >> (64 - 8 * sizes.length) {
                 len = raw.size().saturating_sub(offset);
             }
@@ -281,6 +288,14 @@ impl Source for Segments {
             (out, at) = (later, at + here);
         }
         Ok(())
+    }
+
+    fn prepare(&self, range: Range<u64>) {
+        let first = self.0.partition_point(|part| part.0.end <= range.start);
+        for (part, file, offset) in self.0[first..].iter().take_while(|part| part.0.start < range.end) {
+            let (start, end) = (range.start.max(part.start), range.end.min(part.end));
+            file.prepare(offset.saturating_add(start - part.start)..offset.saturating_add(end - part.start));
+        }
     }
 }
 
@@ -348,6 +363,17 @@ impl Dataset {
         self.read_wants(requests, &[Want::new(&column, Some(part))?], &[canvas], threads)
     }
 
+    /// Says that it is needed soon, or the first part of it, if that is one place in a file.
+    pub(crate) fn prepare(&self) {
+        let (about, store) = (&*self.about, &self.file.store);
+        if let (Outside::Nothing, Layout::Contiguous(Some(address))) = (&about.outside, &about.layout)
+            && store.is_waiting()
+            && let Ok(start) = store.position(*address, about.bytes())
+        {
+            store.source().prepare(start..start + about.bytes().min(WINDOW));
+        }
+    }
+
     fn read_wants(
         &self,
         requests: &[Request],
@@ -359,13 +385,14 @@ impl Dataset {
         let store = &self.file.store;
         let mut memory = None;
         let storage = match (&about.outside, &about.layout) {
-            (Outside::Memory(bytes), _) => Storage::Flat(memory.insert(Memory(bytes)), 0),
-            (Outside::Files(files), _) => Storage::Flat(files, 0),
+            (Outside::Memory(bytes), _) => Storage::Flat(memory.insert(Memory(bytes)), 0, None),
+            (Outside::Files(files), _) => Storage::Flat(files, 0, None),
             (Outside::Unreachable(error), _) => return Err(error.clone()),
             (Outside::Mappings(_), _) => return unsupported("pairs of whole numbers in a virtual dataset"),
             (_, Layout::Contiguous(Some(address))) => {
                 let bytes = about.space.count() * about.datatype.size as u64;
-                Storage::Flat(store.source(), store.position(*address, bytes)?)
+                let remote = if let Place::Far(remote) = &store.place { Some(&**remote) } else { None };
+                Storage::Flat(store.source(), store.position(*address, bytes)?, remote)
             }
             (_, Layout::Chunked(chunks)) => Storage::Chunked {
                 store,
@@ -476,7 +503,7 @@ pub(crate) fn read_bytes(
     canvases: &[Canvas<'_>],
 ) -> Result<()> {
     let wants = columns.iter().map(|column| Want::new(column, None)).collect::<Result<Vec<_>>>()?;
-    let elements = Elements { storage: Storage::Flat(&Memory(data), 0), shape, size: datatype.size, fill: &[] };
+    let elements = Elements { storage: Storage::Flat(&Memory(data), 0, None), shape, size: datatype.size, fill: &[] };
     read(&elements, &[whole(shape)], &wants, canvases, None)
 }
 

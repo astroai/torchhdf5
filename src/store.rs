@@ -10,6 +10,7 @@ use bolide_base::lock::Lock;
 
 use crate::cursor::{Cursor, Sizes, is_right};
 use crate::error::{Result, damaged, unsupported};
+use crate::slow::{Timed, is_slow};
 
 /// Structures are small and lie close together, so they are read in blocks of this size, which stay in memory.
 const BLOCK: u64 = 16 << 10;
@@ -17,6 +18,8 @@ const BLOCK: u64 = 16 << 10;
 const REMOTE_BLOCK: u64 = 256 << 10;
 /// So many bytes of blocks, and as many of structures, stay in memory.
 const KEPT: u64 = 64 << 20;
+/// No more bytes than this are asked for before somebody needs them.
+const EXPECTED: u64 = 16 << 20;
 
 /// A source where every read costs a wait, such as a server. Many reads at the same time cost one wait.
 pub trait Remote: Source {
@@ -112,6 +115,10 @@ pub struct Store {
 
 impl Store {
     pub fn open(place: Place) -> Result<Self> {
+        let place = match place {
+            Place::Near(source) => Place::Near(Arc::new(Timed(source))),
+            far => far,
+        };
         let len = place.source().size();
         let mut store = Store {
             place,
@@ -182,6 +189,11 @@ impl Store {
         self.place.source()
     }
 
+    /// Whether every read costs a wait at the moment, so that many threads should wait at the same time.
+    pub fn is_waiting(&self) -> bool {
+        matches!(self.place, Place::Far(_)) || is_slow()
+    }
+
     /// How many bytes there are from address 0 on.
     pub fn len(&self) -> u64 {
         self.size.saturating_sub(self.base)
@@ -225,6 +237,13 @@ impl Store {
         }
         let start = number * size;
         let mut block = vec![0; size.min(self.size.saturating_sub(start)) as usize];
+        if let Place::Near(source) = &self.place
+            && is_slow()
+        {
+            // What is needed next is often close, and takes no more time.
+            let start = start - start % REMOTE_BLOCK;
+            source.prepare(start..self.size.min(start + REMOTE_BLOCK));
+        }
         self.source().read_at(&mut block, start)?;
         let block: Arc<[u8]> = block.into();
         let gone = self.blocks.lock().keep(number, block.clone(), size);
@@ -232,7 +251,58 @@ impl Store {
         Ok(block)
     }
 
-    /// The same for long structures without a checksum, which are needed again and again.
+    /// Says that structures are needed soon, by address and length. Where every read costs a wait, they come at once.
+    /// The lengths may be guesses.
+    pub fn expect(&self, structures: impl IntoIterator<Item = (u64, u64)>) {
+        let size = match self.place {
+            Place::Near(_) if !is_slow() => return,
+            Place::Near(_) => BLOCK,
+            Place::Far(_) => REMOTE_BLOCK,
+        };
+        let most = (EXPECTED / size) as usize;
+        let mut numbers = vec![];
+        for (address, len) in structures {
+            let start = self.base.saturating_add(address);
+            let end = start.saturating_add(len).min(self.size);
+            if start < end {
+                numbers.extend((start / size..end.div_ceil(size)).take(most));
+            }
+            if numbers.len() >= 4 * most {
+                break;
+            }
+        }
+        numbers.sort_unstable();
+        numbers.dedup();
+        let blocks = self.blocks.lock();
+        numbers.retain(|number| !blocks.map.contains_key(number));
+        drop(blocks);
+        numbers.truncate(most);
+        // One block comes as fast when somebody reads it.
+        if numbers.len() < 2 {
+            return;
+        }
+        let range = |blocks: &[u64]| blocks[0] * size..self.size.min((blocks[blocks.len() - 1] + 1) * size);
+        let runs: Vec<&[u64]> = numbers.chunk_by(|one, next| one + 1 == *next).collect();
+        let ranges: Vec<Range<u64>> = runs.iter().map(|run| range(run)).collect();
+        match &self.place {
+            Place::Near(source) => ranges.into_iter().for_each(|range| source.prepare(range)),
+            Place::Far(source) => {
+                // Who needs a structure that did not come reads it again, and gets the error.
+                let Ok(parts) = source.read_many(&ranges) else { return };
+                for ((run, range), bytes) in runs.iter().zip(&ranges).zip(parts) {
+                    if bytes.len() as u64 != range.end - range.start {
+                        continue;
+                    }
+                    for (number, block) in run.iter().zip(bytes.chunks(size as usize)) {
+                        let gone = self.blocks.lock().keep(*number, block.into(), size);
+                        drop(gone);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same as `bytes` for long structures without a checksum, which are needed again and again.
     pub fn kept(&self, address: u64, len: u64) -> Result<Bytes> {
         if len <= BLOCK {
             return self.bytes(address, len);

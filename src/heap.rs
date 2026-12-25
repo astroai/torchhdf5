@@ -43,6 +43,9 @@ pub struct GlobalHeap {
 }
 
 impl GlobalHeap {
+    /// Most pieces have so many bytes. Only those with a long object have more.
+    pub const USUAL: u64 = 4096;
+
     pub fn open(store: &Store, address: u64) -> Result<Self> {
         let sizes = store.sizes;
         let head = store.bytes(address, 8 + sizes.length as u64)?;

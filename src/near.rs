@@ -5,10 +5,12 @@ use std::ops::Range;
 use bolide_base::Source;
 
 use crate::error::{Error, Result};
+use crate::read::AT_ONCE;
 use crate::store::Remote;
 
-/// What lies so close together in a source that is far away comes at once.
-const GAP: u64 = 128 << 10;
+/// What lies so close together in a source that is far away comes as one. It has to be [`AT_ONCE`] at least, so that
+/// all is there that is read together.
+const GAP: u64 = AT_ONCE;
 
 /// A source of which some bytes are in memory.
 pub struct Ahead<'a> {
@@ -41,14 +43,15 @@ impl Source for Ahead<'_> {
     }
 }
 
-/// Parts of a source that is far away, in memory.
-pub struct Fetched {
+/// A source that is far away, with parts of it in memory.
+pub struct Fetched<'a> {
+    remote: &'a dyn Remote,
     /// Where each begins, in order.
     pub parts: Vec<(u64, Vec<u8>)>,
 }
 
-impl Fetched {
-    pub fn new(remote: &dyn Remote, mut ranges: Vec<Range<u64>>) -> Result<Self> {
+impl<'a> Fetched<'a> {
+    pub fn new(remote: &'a dyn Remote, mut ranges: Vec<Range<u64>>) -> Result<Self> {
         ranges.sort_by_key(|range| range.start);
         let mut merged: Vec<Range<u64>> = vec![];
         for range in ranges {
@@ -63,13 +66,13 @@ impl Fetched {
         {
             return Err(Error::File("the source has sent fewer bytes than it should".into()));
         }
-        Ok(Self { parts: merged.into_iter().map(|range| range.start).zip(bytes).collect() })
+        Ok(Self { remote, parts: merged.into_iter().map(|range| range.start).zip(bytes).collect() })
     }
 }
 
-impl Source for Fetched {
+impl Source for Fetched<'_> {
     fn size(&self) -> u64 {
-        self.parts.last().map_or(0, |(start, bytes)| start + bytes.len() as u64)
+        self.remote.size()
     }
 
     fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
@@ -78,7 +81,8 @@ impl Source for Fetched {
                 out.copy_from_slice(bytes);
                 Ok(())
             }
-            None => Err(Error::Internal("bytes from far away were not asked for".into())),
+            // For example a chunk that was in the cache, and went away meanwhile.
+            None => self.remote.read_at(out, at),
         }
     }
 

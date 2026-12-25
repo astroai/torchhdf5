@@ -14,6 +14,11 @@ pub trait Search {
     /// Whether a wanted record can lie between these two. None is the end of the tree.
     fn is_between(&mut self, low: Option<&[u8]>, high: Option<&[u8]>) -> bool;
 
+    /// Whether that is worth reading the node between them ahead of time. It may be wrong.
+    fn is_near(&self, _low: Option<&[u8]>, _high: Option<&[u8]>) -> bool {
+        true
+    }
+
     /// Takes a record, in the order of the tree. It may be one that nobody wants.
     fn visit(&mut self, record: &[u8]) -> Result<()>;
 }
@@ -109,13 +114,22 @@ impl<'a> Tree<'a> {
         }
         let (records, pointers) = node[2..].split_at(records);
         let record = |i: usize| &records[i * self.record..][..self.record];
+        let ends =
+            |i: usize| (if i > 0 { Some(record(i - 1)) } else { low }, if i < count { Some(record(i)) } else { high });
+        if level > 0 {
+            let step = sizes.offset + own + below;
+            let near = (0..=count).filter(|&i| search.is_near(ends(i).0, ends(i).1));
+            self.store.expect(near.filter_map(|i| {
+                let mut cursor = Cursor::new(&pointers[i * step..]);
+                Some((cursor.place(sizes).ok()?, 10 + cursor.uint(own).ok()? * self.record as u64))
+            }));
+        }
         let mut cursor = Cursor::new(pointers);
         for i in 0..=count {
             if level > 0 {
                 let child = (cursor.place(sizes)?, cursor.uint(own)? as usize);
                 cursor.skip(below)?;
-                let low = if i > 0 { Some(record(i - 1)) } else { low };
-                let high = if i < count { Some(record(i)) } else { high };
+                let (low, high) = ends(i);
                 if search.is_between(low, high) {
                     self.node(child, level - 1, low, high, search, seen)?;
                 }

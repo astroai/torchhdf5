@@ -15,6 +15,10 @@ STUBS = {
 }
 
 
+def test_all_classes_have_one():
+    assert set(STUBS) == {name for name, thing in vars(native).items() if isinstance(thing, type)}
+
+
 @pytest.mark.parametrize("name", STUBS)
 def test_everything_is_there(name):
     written = {node.name for node in STUBS[name].body if isinstance(node, ast.FunctionDef)}

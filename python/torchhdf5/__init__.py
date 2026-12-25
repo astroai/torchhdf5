@@ -13,7 +13,19 @@
 from ._native import Array, Attributes, Dataset, File, Group, Reference, Writer
 from .ragged import Ragged
 from .samples import Samples
-from .writing import save
+from .whole import load, save
 
-__all__ = ["Array", "Attributes", "Dataset", "File", "Group", "Ragged", "Reference", "Samples", "Writer", "save"]
+__all__ = [
+    "Array",
+    "Attributes",
+    "Dataset",
+    "File",
+    "Group",
+    "Ragged",
+    "Reference",
+    "Samples",
+    "Writer",
+    "load",
+    "save",
+]
 __version__ = "0.1.0"

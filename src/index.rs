@@ -2,6 +2,7 @@
 //! because a large dataset has millions of chunks and a training step needs few of them.
 
 use std::cmp::Ordering;
+use std::ops::RangeInclusive;
 
 use crate::btree2::{Search, Tree};
 use crate::cursor::Cursor;
@@ -66,6 +67,14 @@ impl Cells<'_> {
             }
         }
         true
+    }
+
+    /// Whether some of them are here on the first axis. This is quick, and right enough to read ahead.
+    fn are_in(&self, range: RangeInclusive<u64>) -> bool {
+        self.axes.first().is_none_or(|wanted| {
+            let next = wanted.partition_point(|cell| cell < range.start());
+            wanted.get(next).is_some_and(|cell| cell <= range.end())
+        })
     }
 
     /// The number of a wanted chunk among all wanted chunks.
@@ -220,7 +229,12 @@ struct FixedArray {
     /// Where the pages are.
     start: u64,
     last: Option<(u64, Bytes)>,
+    /// The first page after those that were read ahead of time.
+    expected: u64,
 }
+
+/// So many blocks or pages of an array are read ahead of time.
+const BLOCKS_AHEAD: u64 = 64;
 
 impl FixedArray {
     fn open(store: &Store, address: u64) -> Result<Self> {
@@ -233,7 +247,7 @@ impl FixedArray {
         if entry == 0 || bits >= 40 || count > 1 << 50 {
             return damaged("the index of the chunks has impossible sizes");
         }
-        let mut array = Self { entry, count, page: 1 << bits, head: None, start: 0, last: None };
+        let mut array = Self { entry, count, page: 1 << bits, head: None, start: 0, last: None, expected: 0 };
         if let Some(address) = cursor.address(sizes)? {
             let fixed = (6 + sizes.offset + 4) as u64;
             let inside = if count > array.page { count.div_ceil(array.page).div_ceil(8) } else { count * entry as u64 };
@@ -259,6 +273,11 @@ impl FixedArray {
             }
             let size = |count: u64| count * self.entry as u64 + 4;
             let count = self.page.min(self.count - page * self.page);
+            if page >= self.expected {
+                let ahead = BLOCKS_AHEAD.min(self.count.div_ceil(self.page) - page);
+                store.expect([(self.start + page * size(self.page), ahead * size(self.page))]);
+                self.expected = page + ahead;
+            }
             let bytes = store.checked(self.start + page * size(self.page), size(count), None)?;
             self.last = Some((page, bytes));
         }
@@ -280,6 +299,8 @@ struct ExtensibleArray {
     page: u64,
     head: Option<Bytes>,
     last: Option<(u64, u64, Bytes)>,
+    /// The first entry behind the blocks that were read ahead of time.
+    expected: u64,
 }
 
 impl ExtensibleArray {
@@ -308,6 +329,7 @@ impl ExtensibleArray {
             page: 1 << page,
             head: None,
             last: None,
+            expected: 0,
         };
         if let Some(address) = cursor.address(sizes)? {
             let entries = usize::from(first) * array.entry;
@@ -321,19 +343,20 @@ impl ExtensibleArray {
     }
 
     fn get(&mut self, store: &Store, i: u64) -> Result<Option<&[u8]>> {
-        let Some(head) = &self.head else { return Ok(None) };
+        let Some(head) = self.head.clone() else { return Ok(None) };
         if i < self.first {
-            return Ok(Some(&head[i as usize * self.entry..][..self.entry]));
+            let entries = self.head.as_ref().map(|head| &head[i as usize * self.entry..][..self.entry]);
+            return Ok(entries);
         }
         let is_last = |(start, count, _): &(u64, u64, Bytes)| (*start..start + count).contains(&i);
         if !self.last.as_ref().is_some_and(is_last) {
-            self.last = self.block(store, head, i)?;
+            self.last = self.block(store, &head, i)?;
         }
         Ok(self.last.as_ref().map(|(start, _, bytes)| &bytes[(i - start) as usize * self.entry..][..self.entry]))
     }
 
     /// The block or the page with this entry: the number of its first entry, how many it has, and those.
-    fn block(&self, store: &Store, head: &Bytes, i: u64) -> Result<Option<(u64, u64, Bytes)>> {
+    fn block(&mut self, store: &Store, head: &Bytes, i: u64) -> Result<Option<(u64, u64, Bytes)>> {
         let sizes = store.sizes;
         // Group 0 has one block of the smallest size. Then the next group has twice the size, and the one after it
         // twice the number, and so on. So before group g there are 2^g - 1 times the smallest size.
@@ -355,10 +378,14 @@ impl ExtensibleArray {
         let all = size.saturating_mul(self.entry as u64);
         if group < self.groups {
             let before = 2 * (blocks - 1) + if group % 2 == 1 { blocks } else { 0 };
-            let Some(address) = address_at(head, entries + (before + number) as usize * sizes.offset)? else {
-                return Ok(None);
-            };
-            let mut block = store.checked(address, all.saturating_add(owner as u64 + 4), Some(b"EADB"))?;
+            let len = all.saturating_add(owner as u64 + 4);
+            let at = |number: u64| address_at(head, entries + (before + number) as usize * sizes.offset);
+            if i >= self.expected {
+                store.expect((number..blocks).filter_map(|number| Some((at(number).ok()??, len))));
+                self.expected = first + (blocks - number) * size;
+            }
+            let Some(address) = at(number)? else { return Ok(None) };
+            let mut block = store.checked(address, len, Some(b"EADB"))?;
             block.skip(owner - 4);
             return Ok(Some((first, size, block)));
         }
@@ -370,7 +397,14 @@ impl ExtensibleArray {
         let len = bits.saturating_add(blocks.saturating_mul(sizes.offset as u64)).saturating_add(owner as u64 + 4);
         let table = store.checked(address, len, Some(b"EASB"))?;
         let table = &table[owner - 4..];
-        let Some(address) = address_at(table, (bits + number * sizes.offset as u64) as usize)? else { return Ok(None) };
+        let at = |number: u64| address_at(table, (bits + number * sizes.offset as u64) as usize);
+        if i >= self.expected {
+            let ahead = BLOCKS_AHEAD.min(blocks - number);
+            let len = all.saturating_add(owner as u64 + 4 + 4 * pages);
+            store.expect((number..number + ahead).filter_map(|number| Some((at(number).ok()??, len))));
+            self.expected = first + ahead * size;
+        }
+        let Some(address) = at(number)? else { return Ok(None) };
         if pages == 0 {
             let mut block = store.checked(address, all.saturating_add(owner as u64 + 4), Some(b"EADB"))?;
             block.skip(owner - 4);
@@ -408,6 +442,9 @@ struct OldTree<'a> {
     found: &'a mut dyn FnMut(usize, Place),
 }
 
+/// Children of a node, unless a program asks for another number.
+const MOST_CHILDREN: usize = 64;
+
 impl OldTree<'_> {
     /// Looks for wanted chunks up to `end`, a key of the node above.
     fn node(&mut self, address: u64, level: Option<u8>, end: Option<&[u8]>) -> Result<()> {
@@ -437,6 +474,14 @@ impl OldTree<'_> {
             Ok(())
         })?;
         let key = |i: usize| &node[i * step..][..key_len];
+        if here > 0 {
+            let first = |i: usize| number(&key(i)[8..], 0) / self.chunk.first().copied().unwrap_or(1);
+            let near = (0..count).filter(|&i| self.cells.are_in(first(i)..=first(i + 1)));
+            // Nodes have the same size, but maybe not all of them are full.
+            let len = (head_len + count.max(MOST_CHILDREN) * step + key_len) as u64;
+            self.store
+                .expect(near.filter_map(|i| Some((Cursor::new(&node[i * step + key_len..]).place(sizes).ok()?, len))));
+        }
         let mut i = 0;
         while !self.is_done && i < count {
             if self.compare(key(i)) == Ordering::Less {
@@ -520,6 +565,11 @@ impl NewTree<'_> {
 }
 
 impl Search for NewTree<'_> {
+    fn is_near(&self, low: Option<&[u8]>, high: Option<&[u8]>) -> bool {
+        let first = |record: &[u8]| number(&record[self.entries.size..], 0);
+        self.cells.are_in(low.map_or(0, first)..=high.map_or(u64::MAX, first))
+    }
+
     fn is_between(&mut self, _: Option<&[u8]>, high: Option<&[u8]>) -> bool {
         // All before the lower one were looked at already.
         !self.is_done && high.is_none_or(|high| self.compare(high) == Ordering::Less)

@@ -4,6 +4,7 @@ mod give;
 mod select;
 mod writer;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -18,7 +19,7 @@ use crate::error::Error;
 use crate::store::{Place, Remote};
 use crate::values::{Part, Pointer};
 use crate::virtuals::boxes;
-use crate::{Ask, Attributes, File, Group, Object, Options, Others, Request, Target};
+use crate::{Ask, Attributes, Dataset, File, Group, Object, Options, Others, Request, Target, load_many};
 use give::{give, plain};
 use select::{Selection, crops, select};
 
@@ -334,31 +335,10 @@ impl PyGroup {
         Ok(links)
     }
 
-    /// The paths of all groups and datasets below this one, each with its object. Links to other places are not
-    /// followed, and an object with several names comes once.
+    /// The paths of all groups and datasets below this one, each with its object, and those closer to it first. Links to
+    /// other places are not followed, and an object with several names comes once.
     fn walk(&self, py: Python<'_>) -> PyResult<Vec<(String, Py<PyAny>)>> {
-        let found = py.detach(|| -> crate::Result<_> {
-            let (mut found, mut seen) = (vec![], std::collections::HashSet::from([self.group.address]));
-            let mut waiting = vec![(String::new(), self.group.clone())];
-            while let Some((path, group)) = waiting.pop() {
-                let mut below = vec![];
-                for link in group.links()? {
-                    let Target::Object(address) = link.target else { continue };
-                    if !seen.insert(address) {
-                        continue;
-                    }
-                    let name = crate::cursor::text(&link.name);
-                    let path = if path.is_empty() { name } else { format!("{path}/{name}") };
-                    let object = group.file.at(address)?;
-                    if let Object::Group(group) = &object {
-                        below.push((path.clone(), group.clone()));
-                    }
-                    found.push((path, object));
-                }
-                waiting.extend(below.into_iter().rev());
-            }
-            Ok(found)
-        })?;
+        let found = py.detach(|| self.group.walk())?;
         let objects = found.into_iter().filter(|(_, object)| !matches!(object, Object::Datatype));
         objects
             .map(|(path, object)| {
@@ -366,6 +346,48 @@ impl PyGroup {
                 Ok((path, wrap(py, self.home.clone(), object, way)?))
             })
             .collect()
+    }
+
+    /// Everything that `walk` finds, in memory: a dict for each group, with what `dataset[...]` is for each dataset.
+    /// Many small datasets are read at the same time.
+    #[pyo3(signature = (*, threads=None))]
+    fn load<'py>(&self, py: Python<'py>, threads: Option<usize>) -> PyResult<Bound<'py, PyDict>> {
+        let found = py.detach(|| self.group.walk())?;
+        let datasets: Vec<Dataset> = found
+            .iter()
+            .filter_map(|(_, object)| if let Object::Dataset(dataset) = object { Some(dataset.clone()) } else { None })
+            .collect();
+        let bytes = datasets.iter().map(|dataset| dataset.about.bytes()).fold(0, u64::saturating_add);
+        let threads = threads.or_else(|| give::is_worker(py, bytes as usize).then_some(1));
+        let mut parts = py.detach(|| load_many(&datasets, threads))?.into_iter();
+        let whole = PyDict::new(py);
+        let mut groups = HashMap::from([(String::new(), whole.clone())]);
+        for (path, object) in found {
+            // Only a damaged file has a slash in a name.
+            let (group, name) = match path.rsplit_once('/') {
+                Some((group, name)) if groups.contains_key(group) => (groups[group].clone(), name.to_string()),
+                _ => (whole.clone(), path.clone()),
+            };
+            match object {
+                Object::Datatype => {}
+                Object::Group(_) => {
+                    let dict = PyDict::new(py);
+                    group.set_item(name, &dict)?;
+                    groups.insert(path, dict);
+                }
+                Object::Dataset(dataset) => {
+                    let parts = parts.next().unwrap_or_default();
+                    if dataset.about.space.is_null {
+                        group.set_item(name, py.None())?;
+                        continue;
+                    }
+                    let refer = |pointer| Reference::new(&self.home, &dataset.file, pointer);
+                    let is_one = dataset.about.shape().is_empty();
+                    group.set_item(name, give(py, parts, self.home.library, is_one, &refer)?)?;
+                }
+            }
+        }
+        Ok(whole)
     }
 
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Again<'py>> {

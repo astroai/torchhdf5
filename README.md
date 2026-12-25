@@ -1,7 +1,7 @@
 # torchhdf5
 
-Reads HDF5 files straight into tensors of PyTorch and JAX. It is written in Rust from the specification of the format, and
-needs neither the HDF5 library nor NumPy.
+Reads HDF5 files straight into tensors of PyTorch and JAX, and writes them. It is written in Rust from the specification
+of the format, and needs neither the HDF5 library nor NumPy.
 
 ```python
 import torchhdf5 as h5
@@ -17,6 +17,13 @@ images[[7, 3, 3, 9]]  # rows in any order, also twice
 images.read([7, 3, 9], dtype="float32")
 images.read(slice(0, 64), out=batch)  # into a tensor that is there already
 images.crops([[0, 5, 5], [8, 2, 0]], (20, 20))  # one box of 20 x 20 for each row of starts
+```
+
+Whole files take one call:
+
+```python
+h5.save("model.h5", {"weights": {"first": tensor}, "names": ["one", "two"]}, attrs={"step": 100})
+h5.load("model.h5")  # the same dict, with tensors
 ```
 
 Several datasets with the same first axis are a dataset for the `DataLoader`, also with several workers:
@@ -52,6 +59,7 @@ should become whole numbers.
 | --- | --- |
 | `torch.from_numpy(data[...])` | `data[...]` |
 | `file.visititems(f)` | `for name, thing in file.walk()` |
+| the same, to read all | `file.load()`, or `file["group"].load()` |
 | `data[np.unique(rows)]`, then put in order again | `data[rows]` |
 | `torch.stack([... for start in starts])` | `data.crops(starts, shape)` |
 | `data.astype("f4")[...]` | `data.read(dtype="float32")` |
@@ -61,6 +69,10 @@ should become whole numbers.
 | `h5py.File(path, rdcc_nbytes=n)`, for each dataset | `h5.File(path, cache=n)`, for the whole file |
 | `h5py.File(path, swmr=True)` | `h5.File(path, while_written=True)` |
 | `import hdf5plugin` | not needed |
+| `file.create_dataset(name, data=x, compression="gzip")` | `file.write(name, x, compression="gzip")` with `h5.Writer` |
+| `maxshape=(None, ...)`, `resize`, and `data[n:] = rows` | `file.append(name, rows)` |
+
+In existing files, h5py changes what `h5.Writer` has written, and nothing here changes them.
 
 A step can be more than 1 but not negative, and two lists of rows and columns at once are not allowed, as in h5py.
 
@@ -79,12 +91,43 @@ A step can be more than 1 but not negative, and two lists of rows and columns at
 An object is safe to use from several threads and after a fork, and can be pickled. A read takes all processors, or one
 in a worker of a `DataLoader`. `threads=` changes that.
 
-It reads all versions of the format up to HDF5 2, old and new groups, all kinds of chunk indexes, soft, hard and external
-links, virtual datasets, and data in other files. The filters are gzip, shuffle, fletcher32, szip, nbit, scaleoffset, lzf,
-lz4, zstd, bzip2, bitshuffle, blosc and blosc2.
+It reads all versions of the format up to HDF5 2, old and new groups, all kinds of chunk indexes, soft, hard and
+external links, virtual datasets, and data in other files. The filters are gzip, shuffle, fletcher32, szip, nbit,
+scaleoffset, lzf, lz4, zstd, bzip2, bitshuffle, blosc and blosc2.
 
-It does not write files, and it does not read: zfp and other lossy filters, floats of more than 64 bits unless you ask for
+It does not read zfp and other lossy filters, floats of more than 64 bits unless you ask for
 `dtype="float64"`, selections of single points in virtual datasets, and files with an image of the metadata cache.
+
+### Slow storage
+
+On the shared storage of a cluster, a read can take 50 milliseconds, however short it is. When the reader notices that,
+it asks for all pieces of a request at once and works on those that are there. The same goes for indexes, for
+`file.walk()`, and for the many small datasets that `file.load()` reads. For a server, `source` can be an open file of
+fsspec.
+
+## New files
+
+```python
+with h5.Writer("data.h5") as file:
+    file["labels"] = labels
+    file.write("images", images, compression="gzip", chunks=(64, 28, 28), attrs={"units": "counts"})
+    for batch in batches:
+        file.append("features", batch, compression="zstd")
+    file.set_attrs("/", {"made by": "me"})
+```
+
+- The file gets its name when it is closed without an error. Until then nobody sees a part of it, and a file that has
+  this name stays as it is. `h5.Writer(path, replace=True)` replaces it, and without `replace` that is an error.
+- Data can be tensors of PyTorch and JAX, arrays of NumPy, `Ragged`, texts, numbers, lists of them, and dicts, which
+  become groups.
+- `compression` is `"gzip"`, `"zstd"` or `"lz4"`, with a `level`. Every program with the HDF5 library reads gzip. The
+  others need a plugin there. Chunks are packed on all processors.
+- `chunks` is a shape, a number of rows, or True. Without it, compressed data has chunks of about 256 KB. Chunks of one
+  batch are best for training, and those of the shape of a crop for crops.
+- `bfloat16` has no type of its own in other libraries, so h5py reads it as `float32`.
+
+The same data gives the same bytes, whatever the time and the number of threads. Every library since HDF5 1.8 can read
+these files, change them and add to them.
 
 ## Rust
 
@@ -117,7 +160,22 @@ images.load_into(&mut out, &[Request::new(axes)], Ask { column: 0, dtype: Some(D
 # }
 ```
 
-`codecs/` is a crate of its own with the decoders, for other formats that use the same ones, such as Zarr.
+A `Writer` makes new files:
+
+```rust,no_run
+use torchhdf5::{Codec, DType, Data, Packing, Writer};
+
+# fn main() -> torchhdf5::Result<()> {
+let mut file = Writer::create("new.h5", false, None)?;
+let packing = Packing { codec: Some(Codec::Gzip(4)), ..Packing::default() };
+file.write("group/numbers", Data::Numbers(DType::UInt8, &[1, 2, 3, 4, 5, 6]), &[2, 3], &packing)?;
+file.attribute("group", "unit", Data::Texts(&["m"]), &[])?;
+file.finish()?;
+# Ok(())
+# }
+```
+
+`codecs/` is a crate of its own with the encoders and decoders, for other formats that use the same ones, such as Zarr.
 
 ## Work on it
 

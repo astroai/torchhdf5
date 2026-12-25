@@ -1,0 +1,361 @@
+//! Disks and networks that take a while to answer, such as the shared storage of a cluster. Who asks there for one
+//! piece after the other waits for each of them, maybe 50 milliseconds. Asked for all at once, they arrive together.
+//! A file on a disk nearby needs none of this, so all reads are timed, and it begins when one was slow.
+
+use std::ops::Range;
+use std::panic::resume_unwind;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use bolide_base::array::Shared;
+use bolide_base::lock::Lock;
+use bolide_base::{Source, Version};
+
+use crate::error::Result;
+
+/// So many bytes are asked for before somebody reads them, and in so many pieces at most.
+pub const WINDOW: u64 = 128 << 20;
+const MOST_PIECES: usize = 4096;
+/// One thread asks for about so many bytes, and at most so many pieces, before another one may ask for the next ones.
+const TURN: u64 = 8 << 20;
+const MOST_IN_TURN: u64 = 64;
+/// What lies closer together than this comes as one.
+const GAP: u64 = 256 << 10;
+/// Linux reads no more than this for one question about most disks, and drops the rest of the question.
+const QUESTION: u64 = 128 << 10;
+/// So many threads wait at the same time, however few processors there are.
+const MOST_WAITING: usize = 24;
+/// How long others count as slow after a slow read, in milliseconds.
+const WHILE: u64 = 2000;
+
+/// Until when, in milliseconds of `now`. All files share it, because asking for bytes that are there costs nearly
+/// nothing.
+static SLOW_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+fn now() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Whether somebody had to wait for a file lately.
+pub fn is_slow() -> bool {
+    let until = SLOW_UNTIL.load(Ordering::Relaxed);
+    until > 0 && now() < until
+}
+
+/// A source that notes when a read takes longer than to copy the bytes from the memory of the system.
+pub struct Timed<S>(pub S);
+
+impl<S: Source> Source for Timed<S> {
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+
+    fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
+        let start = Instant::now();
+        self.0.read_at(out, at)?;
+        if start.elapsed() > Duration::from_nanos(50_000 + out.len() as u64 / 2) {
+            SLOW_UNTIL.store(now() + WHILE, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn view(&self, range: Range<u64>) -> Option<&[u8]> {
+        self.0.view(range)
+    }
+
+    fn prepare(&self, range: Range<u64>) {
+        for start in range.clone().step_by(QUESTION as usize) {
+            self.0.prepare(start..range.end.min(start + QUESTION));
+        }
+    }
+
+    fn version(&self) -> Option<Version> {
+        self.0.version()
+    }
+
+    fn whole(&self) -> Option<Shared> {
+        self.0.whole()
+    }
+}
+
+/// Calls `work` with every number below `n`, on many threads, because all that they do is to wait for the source. The
+/// answers are in order, and an error is the one of the first call that failed.
+pub fn wait_for_all<T: Send>(n: usize, work: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
+    let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let some = || {
+        let mut answers = vec![];
+        while !failed.load(Ordering::Relaxed) {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= n {
+                break;
+            }
+            let answer = work(i);
+            failed.fetch_or(answer.is_err(), Ordering::Relaxed);
+            answers.push((i, answer));
+        }
+        answers
+    };
+    let mut answers = thread::scope(|scope| {
+        // Without more threads, there are fewer answers at the same time.
+        let threads: Vec<_> =
+            (1..n.min(MOST_WAITING)).map_while(|_| thread::Builder::new().spawn_scoped(scope, some).ok()).collect();
+        let mut answers = some();
+        for thread in threads {
+            answers.extend(thread.join().unwrap_or_else(|panic| resume_unwind(panic)));
+        }
+        answers
+    });
+    answers.sort_unstable_by_key(|answer| answer.0);
+    answers.into_iter().map(|answer| answer.1).collect()
+}
+
+/// Calls `work` for ranges, which come in order. Those that are close together become one.
+pub struct Together<F: FnMut(Range<u64>)> {
+    range: Range<u64>,
+    work: F,
+}
+
+impl<F: FnMut(Range<u64>)> Together<F> {
+    pub fn new(work: F) -> Self {
+        Self { range: 0..0, work }
+    }
+
+    pub fn add(&mut self, range: Range<u64>) {
+        if range.start >= self.range.start && range.start <= self.range.end.saturating_add(GAP) {
+            if self.range.is_empty() {
+                self.range.start = range.start;
+            }
+            self.range.end = self.range.end.max(range.end);
+        } else {
+            self.finish();
+            self.range = range;
+        }
+    }
+
+    pub fn finish(&mut self) {
+        let range = std::mem::take(&mut self.range);
+        if !range.is_empty() {
+            (self.work)(range);
+        }
+    }
+}
+
+/// Calls its last argument with the ranges of a piece.
+pub type Ranges<'a> = dyn Fn(usize, &mut dyn FnMut(Range<u64>)) + Sync + 'a;
+
+/// The pieces of a source that threads read one after the other. While it is slow, they also ask for the next ones.
+pub struct Soon<'a> {
+    source: &'a dyn Source,
+    ranges: &'a Ranges<'a>,
+    count: usize,
+    /// How many are asked for ahead of time, and by one thread at once.
+    ahead: usize,
+    turn: usize,
+    /// The first piece that nobody has asked for.
+    next: Lock<usize>,
+}
+
+impl<'a> Soon<'a> {
+    /// All `count` pieces together have about so many bytes.
+    pub fn new(source: &'a dyn Source, count: usize, bytes: u64, ranges: &'a Ranges<'a>) -> Self {
+        let mean = (bytes / count.max(1) as u64).max(1);
+        let (ahead, turn) = ((WINDOW / mean) as usize, (TURN / mean).clamp(1, MOST_IN_TURN) as usize);
+        Self { source, ranges, count, ahead: ahead.clamp(1, MOST_PIECES), turn, next: Lock::default() }
+    }
+
+    /// Who is about to read this piece asks for it, because even one read of a long piece can become many short ones, and
+    /// for others that come after it.
+    pub fn ask(&self, piece: usize) {
+        while is_slow() {
+            let mine = {
+                let mut next = self.next.lock();
+                let start = (*next).max(piece);
+                let end = self.count.min(piece + 1 + self.ahead);
+                // Not one by one, whenever the window moves on by one piece.
+                if start >= end || start > piece && end < self.count && end - start < self.turn {
+                    return;
+                }
+                *next = end.min(start + self.turn);
+                start..*next
+            };
+            let mut together = Together::new(|range| self.source.prepare(range));
+            for piece in mine {
+                (self.ranges)(piece, &mut |range| together.add(range));
+            }
+            together.finish();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::{Data, File, Options, Packing, Place, Remote, Split, Writer, load_many, whole};
+    use bolide_base::DType;
+
+    /// A file on a disk that takes 5 milliseconds to answer, in pages, as the memory of the system has them.
+    struct Distant {
+        bytes: Vec<u8>,
+        /// When each page is here, or was asked for.
+        pages: Mutex<Vec<Option<Instant>>>,
+        /// How often somebody had to wait.
+        waits: AtomicUsize,
+    }
+
+    const PAGE: usize = 4096;
+
+    impl Distant {
+        fn new(path: &PathBuf) -> Arc<Self> {
+            let bytes = std::fs::read(path).unwrap();
+            let pages = Mutex::new(vec![None; bytes.len().div_ceil(PAGE)]);
+            Arc::new(Self { bytes, pages, waits: AtomicUsize::new(0) })
+        }
+
+        fn ask(&self, range: Range<u64>) -> Option<Instant> {
+            let soon = Instant::now() + Duration::from_millis(5);
+            let pages = range.start as usize / PAGE..(range.end as usize).div_ceil(PAGE);
+            self.pages.lock().unwrap()[pages].iter_mut().map(|page| *page.get_or_insert(soon)).max()
+        }
+
+        fn wait(&self, until: Option<Instant>) {
+            let left = until.map_or(Duration::ZERO, |until| until.saturating_duration_since(Instant::now()));
+            if !left.is_zero() {
+                self.waits.fetch_add(1, Ordering::Relaxed);
+                thread::sleep(left);
+            }
+        }
+    }
+
+    impl Source for Distant {
+        fn size(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
+            self.wait(self.ask(at..at + out.len() as u64));
+            out.copy_from_slice(&self.bytes[at as usize..][..out.len()]);
+            Ok(())
+        }
+
+        fn prepare(&self, range: Range<u64>) {
+            assert!(range.end <= self.size() && range.end - range.start <= QUESTION, "{range:?} of {}", self.size());
+            self.ask(range);
+        }
+    }
+
+    impl Remote for Distant {
+        fn read_many(&self, ranges: &[Range<u64>]) -> Result<Vec<Vec<u8>>> {
+            self.wait(ranges.iter().filter_map(|range| self.ask(range.clone())).max());
+            Ok(ranges.iter().map(|range| self.bytes[range.start as usize..range.end as usize].to_vec()).collect())
+        }
+    }
+
+    /// A file with many of everything, and what is in it.
+    fn file(name: &str) -> (PathBuf, Vec<u8>) {
+        let path = std::env::temp_dir().join(format!("torchhdf5-slow-{}-{name}.h5", std::process::id()));
+        let mut dice = 1u64;
+        let numbers: Vec<u8> = std::iter::repeat_with(|| {
+            dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (dice >> 56) as u8
+        })
+        .take(16 << 20)
+        .collect();
+        let mut file = Writer::create(&path, true, None).unwrap();
+        let data = Data::Numbers(DType::UInt8, &numbers);
+        let chunks = Packing { split: Split::Into(vec![1, 4096]), ..Packing::default() };
+        file.write("chunks", data, &[4096, 4096], &chunks).unwrap();
+        file.write("flat", data, &[4096, 4096], &Packing::default()).unwrap();
+        let texts: Vec<String> = (0..20_000).map(|i| "x".repeat(i % 700)).collect();
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        file.write("texts", Data::Texts(&texts), &[20_000], &Packing::default()).unwrap();
+        for i in 0..300 {
+            let some = Data::Numbers(DType::UInt8, &numbers[i * 20_000..][..20_000]);
+            file.write(&format!("many/{}/{i}", i % 20), some, &[20_000], &Packing::default()).unwrap();
+        }
+        file.finish().unwrap();
+        (path, numbers)
+    }
+
+    #[test]
+    fn many_questions_are_one_wait() {
+        let (path, numbers) = file("waits");
+        for is_far in [false, true] {
+            // How long one after the other would take depends on nothing but the number of waits.
+            let check = |most: usize, work: &dyn Fn(&Arc<File>)| {
+                let source = Distant::new(&path);
+                let place = if is_far { Place::Far(source.clone()) } else { Place::Near(source.clone()) };
+                let file = File::new(place, None, Options::default()).unwrap();
+                work(&file);
+                let waits = source.waits.load(Ordering::Relaxed);
+                assert!(waits <= most, "{waits} waits, and {most} are enough. Far away: {is_far}");
+            };
+            let open = |file: &Arc<File>, name: &str| match file.root().get(name).unwrap() {
+                Some(crate::Object::Dataset(dataset)) => dataset,
+                _ => panic!("there is no {name}"),
+            };
+            let read = |file: &Arc<File>, name: &str, request: crate::Request| {
+                let mut out = vec![0; request.count()];
+                let ask = crate::Ask { column: 0, dtype: None };
+                open(file, name).load_into(&mut out, &[request], ask, Some(4)).unwrap();
+                out
+            };
+            for name in ["chunks", "flat"] {
+                check(24, &|file| assert!(read(file, name, whole(&[4096, 4096])) == numbers));
+                check(24, &|file| {
+                    let rows: Vec<u64> = (0..200).map(|i| i * 1009 % 4096).collect();
+                    let request = crate::Request::new(vec![
+                        crate::Axis::of(&rows),
+                        crate::Axis::Range { start: 0, count: 4096, step: 1 },
+                    ]);
+                    let expected: Vec<u8> =
+                        rows.iter().flat_map(|&row| &numbers[row as usize * 4096..][..4096]).copied().collect();
+                    assert!(read(file, name, request) == expected);
+                });
+            }
+            check(24, &|file| {
+                let parts = open(file, "texts").load_all().unwrap();
+                let crate::Values::Texts(texts) = &parts[0].values else { panic!() };
+                assert!(texts.iter().enumerate().all(|(i, text)| text.len() == i % 700));
+            });
+            check(120, &|file| {
+                let datasets: Vec<_> = file
+                    .root()
+                    .walk()
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|(path, object)| match object {
+                        crate::Object::Dataset(dataset) if path.starts_with("many") => Some(dataset),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(load_many(&datasets, Some(4)).unwrap().len(), 300);
+            });
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn answers_are_in_order_and_the_first_error_counts() {
+        assert_eq!(wait_for_all(1000, Ok).unwrap(), (0..1000).collect::<Vec<_>>());
+        assert!(wait_for_all(0, Ok).unwrap().is_empty());
+        let failed = wait_for_all(1000, |i| if i % 100 == 7 { crate::error::damaged(format!("{i}")) } else { Ok(i) });
+        assert!(failed.unwrap_err().to_string().contains('7'));
+    }
+
+    #[test]
+    fn close_ranges_become_one() {
+        let mut found = vec![];
+        let mut together = Together::new(|range| found.push(range));
+        for range in [0..0, 5..10, 10..20, 7..9, 1000..1001, 1 << 30..(1 << 30) + 1, 3..4, 1 << 30..1 << 31] {
+            together.add(range);
+        }
+        together.finish();
+        assert_eq!(found, [5..1001, 1 << 30..(1 << 30) + 1, 3..4, 1 << 30..1 << 31]);
+    }
+}

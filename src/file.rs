@@ -1,6 +1,6 @@
 //! Files, and the objects in them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,6 +13,7 @@ use crate::dataset::{About, Dataset};
 use crate::error::{Result, damaged, unsupported};
 use crate::link::{self, Link, Target};
 use crate::object::{Header, kind};
+use crate::slow::wait_for_all;
 use crate::store::{Place, Store};
 use crate::values::Part;
 
@@ -48,6 +49,9 @@ const MOST_LINKS: usize = 64;
 const MOST_OTHERS: usize = 32;
 /// So many objects stay known.
 const MOST_KNOWN: usize = 1 << 16;
+
+/// Most objects say all about themselves in so many bytes.
+const HEADER: u64 = 1 << 10;
 
 pub struct File {
     pub(crate) store: Store,
@@ -142,6 +146,11 @@ impl File {
         damaged(format!("the object at {address} is neither a group nor a dataset"))
     }
 
+    /// Calls `work` with every number below `n`, and at the same time if it has to wait for the file.
+    fn each<T: Send>(&self, n: usize, work: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
+        if self.store.is_waiting() { wait_for_all(n, work) } else { (0..n).map(work).collect() }
+    }
+
     /// Another file that this one names. None means that it is not there, and that this is fine.
     pub(crate) fn other(self: &Arc<Self>, name: &str) -> Result<Option<Arc<File>>> {
         if name == "." {
@@ -210,7 +219,51 @@ impl Group {
     }
 
     pub fn names(&self) -> Result<Vec<String>> {
-        Ok(self.links()?.into_iter().map(|link| crate::cursor::text(&link.name)).collect())
+        let links = self.links()?;
+        // Who asks for the names mostly opens what is behind them. A server would really send all of it.
+        if let Place::Near(_) = self.file.store.place {
+            self.expect(links.iter());
+        }
+        Ok(links.into_iter().map(|link| crate::cursor::text(&link.name)).collect())
+    }
+
+    /// Says that the objects behind these links are needed soon.
+    fn expect<'a>(&self, links: impl Iterator<Item = &'a Link>) {
+        self.file.store.expect(links.filter_map(|link| match link.target {
+            Target::Object(address) => Some((address, HEADER)),
+            _ => None,
+        }));
+    }
+
+    /// All objects below this group with their paths, and those closer to it first. Links to other places are not
+    /// followed, and an object with several names comes once.
+    pub fn walk(&self) -> Result<Vec<(String, Object)>> {
+        let (mut found, mut seen) = (vec![], HashSet::from([self.address]));
+        let mut level = vec![(String::new(), self.clone())];
+        while !level.is_empty() {
+            let links = self.file.each(level.len(), |i| level[i].1.links())?;
+            self.expect(links.iter().flatten());
+            let mut paths = vec![];
+            for ((group, _), links) in level.iter().zip(links) {
+                for link in links {
+                    if let Target::Object(address) = link.target
+                        && seen.insert(address)
+                    {
+                        let name = crate::cursor::text(&link.name);
+                        paths.push((if group.is_empty() { name } else { format!("{group}/{name}") }, address));
+                    }
+                }
+            }
+            let objects = self.file.each(paths.len(), |i| self.file.at(paths[i].1))?;
+            level.clear();
+            for ((path, _), object) in paths.into_iter().zip(objects) {
+                if let Object::Group(group) = &object {
+                    level.push((path.clone(), group.clone()));
+                }
+                found.push((path, object));
+            }
+        }
+        Ok(found)
     }
 
     /// The object to which a path leads, or None if there is none. A path that begins with a slash begins at the root.

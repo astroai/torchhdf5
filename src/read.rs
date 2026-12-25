@@ -18,14 +18,15 @@ use crate::layout::Chunks;
 use crate::near::{Ahead, Fetched};
 use crate::patch::{Grid, Patch, Pieces, Row};
 use crate::request::Request;
-use crate::store::{Place as From, Store};
+use crate::slow::{Ranges, Soon, Together};
+use crate::store::{Place as From, Remote, Store};
 
 /// Data without filters is split into pieces of about so many bytes, which threads read at the same time.
 const PIECE: u64 = 2 << 20;
 /// Rows with so many bytes between them are read at once, because one read more takes as long as that.
 const GAP: u64 = 8 << 10;
 /// Rows are read at once up to so many bytes, which still fit into a cache.
-const AT_ONCE: u64 = 512 << 10;
+pub const AT_ONCE: u64 = 512 << 10;
 /// Rows with fewer elements than this are converted together.
 const FEW: usize = 64;
 /// Rows of so many bytes go right into the tensor.
@@ -41,8 +42,8 @@ const AHEAD: u64 = 128 << 10;
 
 /// Where the bytes of the elements are.
 pub enum Storage<'a> {
-    /// One after the other in some source, from this byte on.
-    Flat(&'a dyn Source, u64),
+    /// One after the other in some source, from this byte on. The last one is the same source if it is far away.
+    Flat(&'a dyn Source, u64, Option<&'a dyn Remote>),
     Chunked {
         store: &'a Store,
         /// The address of the dataset.
@@ -133,7 +134,7 @@ pub fn read(
             }
             Ok(())
         }
-        Storage::Flat(source, base) => job.flat(*source, *base, &requests),
+        Storage::Flat(source, base, remote) => job.flat(*source, *base, *remote, &requests),
         Storage::Chunked { store, owner, chunks, pipeline, cache } => {
             job.chunked(store, *owner, chunks, pipeline, cache, &requests)
         }
@@ -232,8 +233,24 @@ impl Job<'_> {
         })
     }
 
+    /// Calls `work` with the places of a box in data without filters that begins at `base`, for [`Soon`].
+    fn places(&self, base: u64, patch: &Patch<'_>, work: &mut dyn FnMut(Range<u64>)) {
+        let size = self.size() as u64;
+        let all = patch.rows(&mut |row| {
+            let start = base + row.from as u64 * size;
+            let step = row.step as u64 * size;
+            if step > AT_ONCE {
+                (0..row.count as u64).for_each(|i| work(start + i * step..start + i * step + size));
+            } else {
+                work(start..start + (row.count as u64 - 1) * step + size);
+            }
+            Ok(())
+        });
+        debug_assert!(all.is_ok());
+    }
+
     /// Data in one piece, which is split here so that several threads can read it.
-    fn flat(&self, source: &dyn Source, base: u64, requests: &[&Request]) -> Result<()> {
+    fn flat(&self, source: &dyn Source, base: u64, remote: Option<&dyn Remote>, requests: &[&Request]) -> Result<()> {
         let shape = self.elements.shape;
         let mut chunk = vec![1; shape.len()];
         let mut inner = self.size() as u64;
@@ -260,14 +277,32 @@ impl Job<'_> {
         // Many small pieces can be a wait for the disk each.
         let threads = self.threads.min((bytes / FOR_A_THREAD).max(count / 16) + 1);
         let at_once = count.div_ceil(threads * 8).clamp(1, 256);
+        // A piece, and where its first element is.
+        let piece = |number: usize| {
+            let i = ends.partition_point(|&end| end <= number);
+            let before = if i > 0 { ends[i - 1] } else { 0 };
+            let mut start = 0;
+            let patch = grids[i].patch(number - before, |axis, cell| start += cell * chunk[axis] * steps[axis]);
+            (patch, base + start * self.size() as u64)
+        };
+        let ranges = |number: usize, work: &mut dyn FnMut(Range<u64>)| {
+            let (patch, start) = piece(number);
+            self.places(start, &patch, work);
+        };
+        if let Some(remote) = remote {
+            let task = |near: &Fetched<'_>, number: usize, desk: &mut Desk| {
+                let (patch, start) = piece(number);
+                self.plain(near, start, &patch, desk)
+            };
+            return self.fetch(remote, count, &ranges, &task);
+        }
+        let soon = Soon::new(source, count, elements as u64 * self.size() as u64, &ranges);
         pool::try_run(count.div_ceil(at_once), threads, |batch| {
             with_desk(|desk| {
                 for number in batch * at_once..((batch + 1) * at_once).min(count) {
-                    let i = ends.partition_point(|&end| end <= number);
-                    let before = if i > 0 { ends[i - 1] } else { 0 };
-                    let mut start = 0;
-                    let patch = grids[i].patch(number - before, |axis, cell| start += cell * chunk[axis] * steps[axis]);
-                    self.plain(source, base + start * self.size() as u64, &patch, GAP, desk)?;
+                    soon.ask(number);
+                    let (patch, start) = piece(number);
+                    self.plain(source, start, &patch, desk)?;
                 }
                 Ok(())
             })
@@ -275,7 +310,7 @@ impl Job<'_> {
     }
 
     /// Reads the rows of a box from bytes without filters, which begin at `base`.
-    fn plain(&self, source: &dyn Source, base: u64, patch: &Patch<'_>, gap: u64, desk: &mut Desk) -> Result<()> {
+    fn plain(&self, source: &dyn Source, base: u64, patch: &Patch<'_>, desk: &mut Desk) -> Result<()> {
         let (size, wants) = (self.size() as u64, self.wants);
         let is_direct = |row: &Row| row.step == 1 && wants.len() == 1 && wants[0].is_in_place(self.size());
         let direct = |row: &Row| {
@@ -344,7 +379,7 @@ impl Job<'_> {
                 }
                 // Rows go back if somebody wants the same elements more than once.
                 if let Some(first) = rows.first().map(|first| first.from as u64 * size)
-                    && (from < first || from > end + gap || to.max(end) - first > AT_ONCE)
+                    && (from < first || from > end + GAP || to.max(end) - first > AT_ONCE)
                 {
                     flush(&mut rows, end)?;
                     end = 0;
@@ -355,6 +390,32 @@ impl Job<'_> {
             Ok(())
         })?;
         flush(&mut rows, end)
+    }
+
+    /// Does tasks with bytes from far away. First all bytes of some tasks come at once, and then threads work on them.
+    fn fetch(
+        &self,
+        remote: &dyn Remote,
+        count: usize,
+        ranges: &Ranges<'_>,
+        task: &(dyn Fn(&Fetched<'_>, usize, &mut Desk) -> Result<()> + Sync),
+    ) -> Result<()> {
+        let mut next = 0;
+        while next < count {
+            let (first, mut bytes, mut wanted) = (next, 0, vec![]);
+            while next < count && bytes < FAR_BATCH {
+                let mut together = Together::new(|range: Range<u64>| {
+                    bytes += range.end - range.start;
+                    wanted.push(range);
+                });
+                ranges(next, &mut |range| together.add(range));
+                together.finish();
+                next += 1;
+            }
+            let near = Fetched::new(remote, wanted)?;
+            pool::try_run(next - first, self.threads, |i| with_desk(|desk| task(&near, first + i, desk)))?;
+        }
+        Ok(())
     }
 
     fn chunked(
@@ -419,36 +480,20 @@ impl Job<'_> {
             tasks.len() * per_chunk as usize
         };
         let threads = self.threads.min(work.div_ceil(FOR_A_THREAD)).max(1);
-        let From::Far(remote) = &store.place else {
-            let at_once = tasks.len().div_ceil(threads * 16).clamp(1, 256);
-            return pool::try_run(tasks.len().div_ceil(at_once), threads, |batch| {
-                let tasks = &tasks[batch * at_once..((batch + 1) * at_once).min(tasks.len())];
-                with_desk(|desk| decoder.near(store, tasks, desk))
+        let ranges = |i: usize, work: &mut dyn FnMut(Range<u64>)| decoder.places(store, &tasks[i], work);
+        if let From::Far(remote) = &store.place {
+            return self.fetch(&**remote, tasks.len(), &ranges, &|near, i, desk| {
+                let known = decoder.known(&tasks[i]);
+                decoder.task(store, near, &tasks[i], known.as_deref(), desk)
             });
-        };
-        // From far away, first all bytes of a batch come at once, and then threads decode them.
-        let mut tasks = &tasks[..];
-        while !tasks.is_empty() {
-            let mut bytes = 0;
-            let count = tasks.iter().take_while(|task| {
-                let fits = bytes < FAR_BATCH;
-                bytes += task.place.map_or(0, |place| place.len);
-                fits
-            });
-            let (batch, rest) = tasks.split_at(count.count());
-            tasks = rest;
-            let known: Vec<_> = batch.iter().map(|task| decoder.known(task)).collect();
-            let ranges = batch
-                .iter()
-                .zip(&known)
-                .filter_map(|(task, known)| if known.is_none() { task.place } else { None })
-                .map(|place| store.position(place.address, place.len).map(|start| start..start + place.len));
-            let near = Fetched::new(&**remote, ranges.collect::<Result<Vec<_>>>()?)?;
-            pool::try_run(batch.len(), self.threads, |i| {
-                with_desk(|desk| decoder.task(store, &near, u64::MAX, &batch[i], known[i].as_deref(), desk))
-            })?;
         }
-        Ok(())
+        let at_once = tasks.len().div_ceil(threads * 16).clamp(1, 256);
+        let bytes = tasks.iter().filter_map(|task| task.place).map(|place| place.len).sum();
+        let soon = Soon::new(store.source(), tasks.len(), bytes, &ranges);
+        pool::try_run(tasks.len().div_ceil(at_once), threads, |batch| {
+            let numbers = batch * at_once..((batch + 1) * at_once).min(tasks.len());
+            with_desk(|desk| decoder.near(store, &tasks, numbers, &soon, desk))
+        })
     }
 }
 
@@ -470,22 +515,45 @@ impl Chunked<'_> {
         self.cache?.get((self.owner, task.place?.address))
     }
 
-    /// Does tasks with chunks of a file that is not far away, in the order of the file.
-    fn near(&self, store: &Store, tasks: &[Task], desk: &mut Desk) -> Result<()> {
+    /// Calls `work` with the places that a task reads, for [`Soon`].
+    fn places(&self, store: &Store, task: &Task, work: &mut dyn FnMut(Range<u64>)) {
+        let Some(place) = task.place.filter(|_| self.known(task).is_none()) else { return };
+        let Ok(start) = store.position(place.address, place.len) else { return };
+        if !self.pipeline.is_empty() {
+            return work(start..start + place.len);
+        }
+        for &(_, request, number) in &self.found[task.boxes.clone()] {
+            self.job.places(start, &self.grids[request as usize].patch(number, |_, _| ()), work);
+        }
+    }
+
+    /// Does some tasks with chunks of a file that is not far away, in the order of the file.
+    fn near(
+        &self,
+        store: &Store,
+        tasks: &[Task],
+        numbers: Range<usize>,
+        soon: &Soon<'_>,
+        desk: &mut Desk,
+    ) -> Result<()> {
         let source = store.source();
         let mut buffer = std::mem::take(&mut desk.ahead);
         let mut run = 0..0;
-        for (i, task) in tasks.iter().enumerate() {
+        for i in numbers.clone() {
+            let task = &tasks[i];
             let known = self.known(task);
+            if known.is_none() {
+                soon.ask(i);
+            }
             let is_ahead = |place: Place| store.position(place.address, 0).is_ok_and(|start| run.contains(&start));
             if known.is_none() && !task.place.is_some_and(is_ahead) {
-                run = self.run(store, &tasks[i..]);
+                run = self.run(store, &tasks[i..numbers.end]);
                 // Nothing is ahead if the source has all of it in memory anyway.
                 let len = if source.view(run.clone()).is_some() { 0 } else { run.end - run.start };
                 source.read_at(buffer.sized(len as usize)?, run.start)?;
             }
             let ahead = Ahead { source, start: run.start, bytes: buffer.bytes() };
-            self.task(store, &ahead, GAP, task, known.as_deref(), desk)?;
+            self.task(store, &ahead, task, known.as_deref(), desk)?;
         }
         desk.ahead = buffer;
         Ok(())
@@ -519,7 +587,6 @@ impl Chunked<'_> {
         &self,
         store: &Store,
         source: &dyn Source,
-        gap: u64,
         task: &Task,
         known: Option<&Buffer>,
         desk: &mut Desk,
@@ -536,7 +603,7 @@ impl Chunked<'_> {
         let Some(place) = task.place else { return patches().try_for_each(|patch| self.job.fill(patch)) };
         if self.pipeline.is_empty() || self.chunks.is_edge_plain && is_edge {
             let start = store.position(place.address, self.bytes)?;
-            return patches().try_for_each(|patch| self.job.plain(source, start, patch, gap, desk));
+            return patches().try_for_each(|patch| self.job.plain(source, start, patch, desk));
         }
         let start = store.position(place.address, place.len)?;
         if known.is_none() {
