@@ -101,6 +101,20 @@ answers are the same.
 | write NCEP again, gzip 4 | 380 | 106 | 857 |
 | write 31 MB without compression | 7.1 | | 7.8 |
 
+A machine of a cluster with a newer Xeon (Platinum 8568Y+) gave 16 processors:
+
+| question | 16 threads | h5py |
+| --- | --- | --- |
+| Galaxy10 | 175 | 4,830 |
+| GOES-16: a whole image | 72 | 1,500 |
+| LIGO | 75 | 1,230 |
+| NCEP: a year on the whole Earth | 17 | 349 |
+| PBMC | 41 | 882 |
+| Fashion-MNIST | 6.5 | 87 |
+
+Over all 55 questions of the test bench, most of them with one thread, torchhdf5 was 6.6 times as fast as h5py there, as
+the geometric mean. The smallest gains are those where the system copies plain numbers, 1.1 to 1.4 times.
+
 On storage that takes 20 milliseconds to answer, which a small program simulates here, with 4 threads:
 
 | question | torchhdf5 | h5py |
