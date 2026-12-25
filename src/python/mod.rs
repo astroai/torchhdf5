@@ -466,6 +466,12 @@ impl Reference {
         wrap(py, self.home.clone(), object, Way::Address(self.address))
     }
 
+    /// Where the object is in the file.
+    #[getter]
+    fn address(&self) -> u64 {
+        self.address
+    }
+
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
         other.cast::<Reference>().is_ok_and(|other| {
             let other = other.get();

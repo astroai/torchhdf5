@@ -391,8 +391,9 @@ fn version_0(cursor: &mut Cursor<'_>, what: &str) -> Result<()> {
     cursor.skip(1)
 }
 
-/// A search in a B-tree of version 1. Its nodes have a key, which is the first element of a chunk, before and after
-/// each child.
+/// A search in a B-tree of version 1. Its nodes have a key before and after each child, which is the first element of
+/// a chunk, and a byte of that element. The byte is 0 for every chunk. Only the last key of all may have another one,
+/// which says that this key is behind the last chunk.
 struct OldTree<'a> {
     store: &'a Store,
     chunk: &'a [u64],
@@ -420,7 +421,7 @@ impl OldTree<'_> {
         let node = self.store.bytes(address + head_len as u64, (count * step + key_len) as u64)?;
         let key = |i: usize| &node[i * step..][..key_len];
         let compare = |one: &[u8], other: &[u8]| {
-            (0..axes).map(|axis| number(&one[8..], axis)).cmp((0..axes).map(|axis| number(&other[8..], axis)))
+            (0..=axes).map(|axis| number(&one[8..], axis)).cmp((0..=axes).map(|axis| number(&other[8..], axis)))
         };
         if (0..count).any(|i| compare(key(i), key(i + 1)) != Ordering::Less) {
             return damaged("the index of the chunks is not in order");
@@ -472,15 +473,19 @@ impl OldTree<'_> {
     /// The next wanted chunk, compared to a key.
     fn compare(&self, key: &[u8]) -> Ordering {
         let wanted = self.at.iter().zip(self.cells.axes).zip(self.chunk).map(|((&at, cells), chunk)| cells[at] * chunk);
-        wanted.cmp((0..self.chunk.len()).map(|axis| number(&key[8..], axis)))
+        wanted.chain([0]).cmp((0..=self.chunk.len()).map(|axis| number(&key[8..], axis)))
     }
 
+    /// Goes to the next wanted chunk that is not before a key.
     fn seek(&mut self, key: &[u8]) -> Result<()> {
         // A key inside of a chunk would let the search stand still.
         if (0..self.chunk.len()).any(|axis| !number(&key[8..], axis).is_multiple_of(self.chunk[axis])) {
             return damaged("the index of the chunks has a chunk at an impossible place");
         }
         self.is_done = !self.cells.seek(&mut self.at, |axis| number(&key[8..], axis) / self.chunk[axis]);
+        if !self.is_done && self.compare(key) == Ordering::Less {
+            self.is_done = !self.cells.step(&mut self.at);
+        }
         Ok(())
     }
 }

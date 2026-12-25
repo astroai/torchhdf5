@@ -490,8 +490,9 @@ impl Job<'_> {
                     direct(&row)?;
                     continue;
                 }
-                if let Some(first) = rows.first()
-                    && (from > end + gap || to.max(end) - first.from as u64 * size > AT_ONCE)
+                // Rows go back if somebody wants the same elements more than once.
+                if let Some(first) = rows.first().map(|first| first.from as u64 * size)
+                    && (from < first || from > end + gap || to.max(end) - first > AT_ONCE)
                 {
                     flush(&mut rows, end)?;
                     end = 0;
