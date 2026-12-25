@@ -693,7 +693,9 @@ impl PyDataset {
     /// `starts` has a row for each box, with the first element on the first axes of the dataset. `shape` is how long the
     /// box is on the last of these axes. The others are gone in the result. Of axes behind them, all is read.
     ///
-    ///     dataset.crops([[12, 0, 100], [7, 50, 30]], (64, 64))   # of images 12 and 7
+    /// ```python
+    /// dataset.crops([[12, 0, 100], [7, 50, 30]], (64, 64))  # of images 12 and 7
+    /// ```
     #[pyo3(signature = (starts, shape, *, field=None, dtype=None, out=None, threads=None))]
     #[allow(clippy::too_many_arguments)]
     fn crops(

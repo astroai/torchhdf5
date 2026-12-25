@@ -16,11 +16,13 @@ use crate::{Codec, Data, Packing, Split, Writer};
 /// A new HDF5 file. It gets its name when it is closed without an error. Until then, nobody sees anything of it, and a
 /// file that has this name already stays as it is.
 ///
-///     with h5.Writer("data.h5") as file:
-///         file["labels"] = labels
-///         file.write("images", images, compression="gzip", attrs={"units": "counts"})
-///         for batch in batches:
-///             file.append("features", batch, compression="zstd")
+/// ```python
+/// with h5.Writer("data.h5") as file:
+///     file["labels"] = labels
+///     file.write("images", images, compression="gzip", attrs={"units": "counts"})
+///     for batch in batches:
+///         file.append("features", batch, compression="zstd")
+/// ```
 #[pyclass(name = "Writer", module = "torchhdf5", frozen)]
 pub struct PyWriter {
     path: PathBuf,
