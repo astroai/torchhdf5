@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use crate::btree2::{All, Tree, bytes_for};
-use crate::cursor::{Cursor, lookup3};
+use crate::cursor::{Cursor, is_right};
 use crate::error::{Result, damaged};
 use crate::filters::Pipeline;
 use crate::store::{Bytes, Store};
@@ -309,7 +309,7 @@ impl<'a> FractalHeap<'a> {
             let Some(sum) = bytes.get_mut(at..at + 4) else { return damaged("a block of a heap is too short") };
             let stored = u32::from_le_bytes([sum[0], sum[1], sum[2], sum[3]]);
             sum.fill(0);
-            if lookup3(&bytes) != stored {
+            if !is_right(&bytes, stored) {
                 return damaged("a checksum is wrong");
             }
         }

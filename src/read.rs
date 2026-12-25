@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 
 use bolide_base::{Source, pool};
+use torchhdf5_codecs::Buffer;
 
 use crate::cache::Cache;
 use crate::canvas::Canvas;
@@ -148,7 +149,7 @@ pub struct Elements<'a> {
     pub shape: &'a [u64],
     /// Bytes of an element.
     pub size: usize,
-    /// The bytes of elements that nobody has written.
+    /// The bytes of elements that nobody has written, or none for zeros.
     pub fill: &'a [u8],
 }
 
@@ -156,8 +157,8 @@ pub struct Elements<'a> {
 #[derive(Default)]
 struct Desk {
     room: Room,
-    packed: Vec<u8>,
-    chunk: Vec<u8>,
+    packed: Buffer,
+    chunk: Buffer,
     gather: Vec<u8>,
 }
 
@@ -172,9 +173,7 @@ fn with_desk<T>(work: impl FnOnce(&mut Desk) -> T) -> T {
     DESK.with_borrow_mut(|desk| {
         let answer = work(desk);
         for buffer in [&mut desk.packed, &mut desk.chunk] {
-            if buffer.capacity() > KEPT {
-                *buffer = vec![];
-            }
+            buffer.shrink(KEPT);
         }
         desk.room.shrink(KEPT);
         answer
@@ -477,11 +476,9 @@ impl Job<'_> {
                 Some(bytes) => bytes,
                 None => {
                     let len = (end - start) as usize;
-                    if packed.len() < len {
-                        packed.resize(len, 0);
-                    }
-                    source.read_at(&mut packed[..len], range.start)?;
-                    &packed[..len]
+                    let packed = packed.sized(len)?;
+                    source.read_at(packed, range.start)?;
+                    packed
                 }
             };
             let first = first.from;
@@ -635,6 +632,9 @@ impl Chunked<'_> {
         }
         let start = store.position(place.address, place.len)?;
         let known = self.cache.and_then(|cache| cache.get(place.address));
+        if known.is_none() {
+            self.pipeline.fits(place.len, place.mask, self.bytes)?;
+        }
         let Desk { room, packed, chunk, gather } = desk;
         let mut decode = |out: &mut [u8]| {
             let range = start..start + place.len;
@@ -642,11 +642,9 @@ impl Chunked<'_> {
                 Some(bytes) => bytes,
                 None => {
                     let len = place.len as usize;
-                    if packed.len() < len {
-                        packed.resize(len, 0);
-                    }
-                    source.read_at(&mut packed[..len], start)?;
-                    &packed[..len]
+                    let packed = packed.sized(len)?;
+                    source.read_at(packed, start)?;
+                    packed
                 }
             };
             self.pipeline.undo(bytes, place.mask, out, room)
@@ -654,7 +652,7 @@ impl Chunked<'_> {
         let (size, wants) = (self.job.size(), self.job.wants);
         let mut decoded = None;
         let bytes: &[u8] = if let Some(known) = &known {
-            known
+            known.bytes()
         } else if let (Some(row), []) = (first.only_row(), &rest[..])
             && row.count * size == self.bytes as usize
             && wants.len() == 1
@@ -665,16 +663,13 @@ impl Chunked<'_> {
             wants[0].finish(out);
             return Ok(());
         } else if let Some(cache) = self.cache {
-            let mut out = cache.room(self.bytes as usize);
-            decode(&mut out)?;
-            decoded.insert(out)
+            let mut out = cache.room(self.bytes as usize)?;
+            decode(out.sized(self.bytes as usize)?)?;
+            decoded.insert(out).bytes()
         } else {
-            let len = self.bytes as usize;
-            if chunk.len() < len {
-                *chunk = vec![0; len];
-            }
-            decode(&mut chunk[..len])?;
-            &chunk[..len]
+            let chunk = chunk.sized(self.bytes as usize)?;
+            decode(chunk)?;
+            chunk
         };
         for patch in patches() {
             patch.rows(&mut |row| self.job.copy(bytes, 0, &row, gather))?;

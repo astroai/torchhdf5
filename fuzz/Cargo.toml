@@ -1,0 +1,34 @@
+[package]
+name = "torchhdf5-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+bolide-base = { path = "../../base/crates/bolide-base" }
+libfuzzer-sys = "0.4"
+torchhdf5 = { path = ".." }
+torchhdf5-codecs = { path = "../codecs" }
+
+[[bin]]
+name = "file"
+path = "fuzz_targets/file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codecs"
+path = "fuzz_targets/codecs.rs"
+test = false
+doc = false
+bench = false
+
+# Not a member of the workspace above.
+[workspace]
+
+[profile.release]
+debug = "line-tables-only"

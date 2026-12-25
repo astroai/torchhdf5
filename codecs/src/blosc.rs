@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use bolide_base::pool;
 
-use crate::{Decoder, Result, damaged, lz, shuffle, unsupported};
+use crate::{Buffer, Decoder, Result, damaged, lz, shuffle, unsupported};
 
 const SHUFFLED: u8 = 1;
 const IS_COPY: u8 = 2;
@@ -166,7 +166,7 @@ impl Head {
         packed: &[u8],
         out: &mut [u8],
         first: Option<&[u8]>,
-        [sorted, room]: &mut [Vec<u8>; 2],
+        [sorted, room]: &mut [Buffer; 2],
         decoder: &mut Decoder,
     ) -> Result<()> {
         let is_last = out.len() < self.block;
@@ -179,7 +179,7 @@ impl Head {
         // Each filter that sorts takes the bytes from one place to the other, and the last one has to end in `out`.
         let mut is_out =
             filters.iter().filter(|filter| matches!(filter, Filter::Bytes(_) | Filter::Bits)).count() % 2 == 0;
-        sorted.resize(out.len(), 0);
+        let sorted = sorted.sized(out.len())?;
         let target = if is_out { &mut *out } else { &mut sorted[..] };
         let mut packed = packed;
         let part = target.len() / streams;
@@ -356,8 +356,9 @@ fn undo_file(packed: &[u8], out: &mut [u8], decoder: &mut Decoder, threads: usiz
     let Some(chunk) = start.and_then(|at| packed.get(at..)) else { return short() };
     match Blocks::find(&packed[..head.min(packed.len())]) {
         Some(blocks) => {
-            let mut sorted = vec![0; out.len()];
-            let n = undo(chunk, &mut sorted, decoder, threads, &|_| true)?;
+            let mut sorted = Buffer::default();
+            let sorted = sorted.sized(out.len())?;
+            let n = undo(chunk, sorted, decoder, threads, &|_| true)?;
             blocks.put(&sorted[..n], out)
         }
         None => undo(chunk, out, decoder, threads, &|_| true),

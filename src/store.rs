@@ -8,7 +8,7 @@ use std::sync::Arc;
 use bolide_base::Source;
 use bolide_base::lock::Lock;
 
-use crate::cursor::{Cursor, Sizes, lookup3};
+use crate::cursor::{Cursor, Sizes, is_right};
 use crate::error::{Result, damaged, unsupported};
 
 /// Structures are small and lie close together, so they are read in blocks of this size, which stay in memory.
@@ -152,8 +152,8 @@ impl Store {
                 store.extension = cursor.address(store.sizes)?;
                 let end = cursor.place(store.sizes)?;
                 store.root = cursor.place(store.sizes)?;
-                let checked = lookup3(&head[..cursor.at()]);
-                if cursor.u32()? != checked {
+                let checked = &head[..cursor.at()];
+                if !is_right(checked, cursor.u32()?) {
                     return damaged("the checksum of the superblock is wrong");
                 }
                 (base, end)
@@ -264,7 +264,7 @@ impl Store {
 /// Compares the last 4 bytes with the checksum of all others.
 pub fn check(bytes: &[u8]) -> Result<()> {
     match bytes.split_last_chunk::<4>() {
-        Some((body, sum)) if lookup3(body) == u32::from_le_bytes(*sum) => Ok(()),
+        Some((body, sum)) if is_right(body, u32::from_le_bytes(*sum)) => Ok(()),
         _ => damaged("a checksum is wrong"),
     }
 }

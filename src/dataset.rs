@@ -10,7 +10,7 @@ use crate::columns::{Column, Item, Want, pairs};
 use crate::cursor::Cursor;
 use crate::datatype::Datatype;
 use crate::error::{Result, argument, damaged, unsupported};
-use crate::file::{File, Object};
+use crate::file::{Attributes, File, Object};
 use crate::filters::Pipeline;
 use crate::heap::{GlobalHeap, LocalHeap};
 use crate::layout::Layout;
@@ -29,6 +29,7 @@ pub struct About {
     pub pipeline: Pipeline,
     layout: Layout,
     /// One element, as bytes.
+    /// The bytes of an element that nobody has written. If there are none, they are zeros.
     fill: Vec<u8>,
     outside: Outside,
 }
@@ -72,9 +73,7 @@ impl About {
         };
         let mut space = Space::parse(&space, store.sizes)?;
         let datatype = Datatype::parse(&datatype)?;
-        if (space.count() as u128) * (datatype.size as u128) > 1 << 62 {
-            return damaged("a dataset has an impossible number of elements");
-        }
+        space.check(datatype.size as u64)?;
         let columns = Column::of(&datatype)?;
         let layout = Layout::parse(&layout, store.sizes, &space, datatype.size as u64)?;
         let pipeline = body(kind::FILTERS)?.map(|message| Pipeline::parse(&message)).transpose()?.unwrap_or_default();
@@ -85,7 +84,7 @@ impl About {
         };
         let fill = match value {
             Some(value) if value.len() == datatype.size => value,
-            None => vec![0; datatype.size],
+            None => vec![],
             _ => return damaged("the fill value has another type than the dataset"),
         };
         let outside = match (&layout, body(kind::EXTERNAL_FILES)?) {
@@ -99,6 +98,7 @@ impl About {
                 let heap = GlobalHeap::open(store, *heap)?;
                 let mut mappings = Mapping::parse(heap.get(*index)?, store.sizes)?;
                 grow(file, &mut space, &mut mappings)?;
+                space.check(datatype.size as u64)?;
                 Outside::Mappings(mappings)
             }
             (Layout::Contiguous(_), Some(message)) => match Segments::open(file, &message) {
@@ -307,6 +307,10 @@ impl Source for Memory<'_> {
 }
 
 impl Dataset {
+    pub fn attributes(&self) -> Attributes {
+        Attributes { file: self.file.clone(), address: self.about.address }
+    }
+
     /// Fills one canvas for each column that somebody asks for.
     pub(crate) fn read(
         &self,
@@ -467,8 +471,7 @@ pub(crate) fn read_bytes(
     canvases: &[Canvas<'_>],
 ) -> Result<()> {
     let wants = columns.iter().map(|column| Want::new(column, None)).collect::<Result<Vec<_>>>()?;
-    let fill = vec![0; datatype.size];
-    let elements = Elements { storage: Storage::Flat(&Memory(data), 0), shape, size: datatype.size, fill: &fill };
+    let elements = Elements { storage: Storage::Flat(&Memory(data), 0), shape, size: datatype.size, fill: &[] };
     read(&elements, &[whole(shape)], &wants, canvases, None)
 }
 

@@ -5,6 +5,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use bolide_base::lock::Lock;
+use torchhdf5_codecs::Buffer;
+
+use crate::error::Result;
 
 /// How many bytes of chunks a file keeps, unless somebody asks for another number.
 pub const DEFAULT: usize = 64 << 20;
@@ -17,7 +20,7 @@ pub struct Cache {
 #[derive(Default)]
 struct Kept {
     /// By address, with the time of the last use.
-    chunks: HashMap<u64, (u64, Arc<Vec<u8>>)>,
+    chunks: HashMap<u64, (u64, Arc<Buffer>)>,
     /// The addresses, the one that was used last at the end.
     order: BTreeMap<u64, u64>,
     time: u64,
@@ -35,7 +38,7 @@ impl Cache {
         self.most > 0 && (chunks == 1 || chunks.saturating_mul(bytes) <= self.most / 2)
     }
 
-    pub fn get(&self, address: u64) -> Option<Arc<Vec<u8>>> {
+    pub fn get(&self, address: u64) -> Option<Arc<Buffer>> {
         if self.most == 0 {
             return None;
         }
@@ -49,7 +52,7 @@ impl Cache {
 
     /// Memory for a chunk, which can have any bytes in it. It comes from a chunk that has to go anyway, if there is
     /// one, because new memory from the system takes about as long as decoding.
-    pub fn room(&self, bytes: usize) -> Vec<u8> {
+    pub fn room(&self, bytes: usize) -> Result<Buffer> {
         let mut gone = vec![];
         {
             let kept = &mut *self.kept.lock();
@@ -57,24 +60,20 @@ impl Cache {
                 && let Some((_, address)) = kept.order.pop_first()
                 && let Some((_, chunk)) = kept.chunks.remove(&address)
             {
-                kept.bytes -= chunk.len();
+                kept.bytes -= chunk.bytes().len();
                 gone.push(chunk);
             }
         }
         let mut room =
             gone.into_iter().filter_map(Arc::into_inner).find(|room| room.capacity() >= bytes).unwrap_or_default();
-        room.truncate(bytes);
-        if room.len() < bytes {
-            // Pages of zeros from the system are cheaper than zeros written by us.
-            if room.capacity() < bytes { room = vec![0; bytes] } else { room.resize(bytes, 0) }
-        }
-        room
+        room.sized(bytes)?;
+        Ok(room)
     }
 
-    pub fn keep(&self, address: u64, chunk: Arc<Vec<u8>>) {
+    pub fn keep(&self, address: u64, chunk: Arc<Buffer>) {
         let kept = &mut *self.kept.lock();
         kept.time += 1;
-        let bytes = chunk.len();
+        let bytes = chunk.bytes().len();
         if let Entry::Vacant(entry) = kept.chunks.entry(address) {
             entry.insert((kept.time, chunk));
             kept.order.insert(kept.time, address);

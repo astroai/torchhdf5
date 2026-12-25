@@ -118,6 +118,12 @@ pub fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Compares bytes with their checksum. Nobody who makes up files to find faults of this library should have to compute
+/// it.
+pub fn is_right(data: &[u8], sum: u32) -> bool {
+    cfg!(fuzzing) || lookup3(data) == sum
+}
+
 /// Bob Jenkins' lookup3, which HDF5 uses as a checksum and to look up names.
 pub fn lookup3(data: &[u8]) -> u32 {
     let start = 0xdeadbeefu32.wrapping_add(data.len() as u32);

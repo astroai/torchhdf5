@@ -7,7 +7,7 @@ mod szip;
 
 use std::ops::Range;
 
-use torchhdf5_codecs::{Decoder, lzf, unshuffle};
+use torchhdf5_codecs::{Buffer, Decoder, lzf, unshuffle};
 
 use crate::cursor::{Cursor, text};
 use crate::error::{Result, damaged, unsupported};
@@ -146,11 +146,30 @@ impl Pipeline {
         }
     }
 
+    /// Whether so many bytes can become `len`. It is better to know that before there is room for them.
+    pub fn fits(&self, packed: u64, mask: u32, len: u64) -> Result<()> {
+        let mut most = packed;
+        for filter in self.used(mask) {
+            // As many bytes as one byte can stand for, if that has a limit.
+            most = match filter.id {
+                id::SHUFFLE | id::FLETCHER32 => most,
+                id::DEFLATE => most.saturating_mul(1032),
+                id::LZF => most.saturating_mul(88),
+                id::LZ4 => most.saturating_mul(255),
+                _ => return Ok(()),
+            }
+        }
+        if len > most.saturating_add(4096) { damaged("a chunk would be larger than its filters allow") } else { Ok(()) }
+    }
+
+    fn used(&self, mask: u32) -> impl Iterator<Item = &Filter> {
+        self.0.iter().enumerate().filter(move |(i, _)| *i >= 32 || mask & 1 << i == 0).map(|(_, filter)| filter)
+    }
+
     /// Undoes the filters, except those with a bit in `mask`, which this chunk was written without. All of `out` is
     /// filled, or it is an error.
     pub fn undo(&self, packed: &[u8], mask: u32, out: &mut [u8], room: &mut Room) -> Result<()> {
-        let is_used = |i: usize| i >= 32 || mask & 1 << i == 0;
-        let used: Vec<&Filter> = (0..self.0.len()).filter(|&i| is_used(i)).map(|i| &self.0[i]).collect();
+        let used: Vec<&Filter> = self.used(mask).collect();
         // How many bytes went into each filter, as far as that is certain.
         let mut sizes = vec![Some(out.len())];
         for filter in &used {
@@ -161,7 +180,7 @@ impl Pipeline {
         for (i, filter) in used.iter().enumerate().rev() {
             let input = match &at {
                 Place::Packed(range) => &packed[range.clone()],
-                Place::Front(range) => &front[range.clone()],
+                Place::Front(range) => &front.bytes()[range.clone()],
             };
             if filter.id == id::FLETCHER32 {
                 let len = check_fletcher32(input)?;
@@ -176,10 +195,7 @@ impl Pipeline {
             }
             // A filter may make its input a little longer, so where the size is not certain, there is some room.
             let most = sizes[i].unwrap_or(2 * out.len() + 4096);
-            if back.len() < most {
-                back.resize(most, 0);
-            }
-            let n = filter.undo(input, &mut back[..most], decoder)?;
+            let n = filter.undo(input, back.sized(most)?, decoder)?;
             if let Some(size) = sizes[i] {
                 full(n, size)?;
             }
@@ -188,7 +204,7 @@ impl Pipeline {
         }
         let last = match at {
             Place::Packed(range) => &packed[range],
-            Place::Front(range) => &front[range],
+            Place::Front(range) => &front.bytes()[range],
         };
         full(last.len(), out.len())?;
         out.copy_from_slice(&last[..out.len()]);
@@ -198,7 +214,7 @@ impl Pipeline {
     /// The same with memory of its own.
     pub fn undo_all(&self, packed: &[u8], mask: u32, len: u64) -> Result<Vec<u8>> {
         self.check()?;
-        // Deflate, which packs best, makes at most 1032 bytes of one.
+        // A structure is never as empty as a chunk can be, so what deflate can do is the limit for every filter.
         if len > (packed.len() as u64 + 64).saturating_mul(1100) {
             return damaged("a structure would be larger than its filters allow");
         }
@@ -225,8 +241,8 @@ fn full(n: usize, expected: usize) -> Result<()> {
 #[derive(Default)]
 pub struct Room {
     decoder: Decoder,
-    front: Vec<u8>,
-    back: Vec<u8>,
+    front: Buffer,
+    back: Buffer,
 }
 
 impl Room {
@@ -234,9 +250,7 @@ impl Room {
     pub fn shrink(&mut self, most: usize) {
         self.decoder.shrink(most);
         for buffer in [&mut self.front, &mut self.back] {
-            if buffer.capacity() > most {
-                *buffer = vec![];
-            }
+            buffer.shrink(most);
         }
     }
 }
@@ -248,7 +262,7 @@ fn check_fletcher32(bytes: &[u8]) -> Result<usize> {
     let sum = fletcher32(data);
     // Versions of HDF5 before 1.6.3 swapped the bytes of both halves on common processors.
     let old = (sum & 0x00ff_00ff) << 8 | (sum >> 8) & 0x00ff_00ff;
-    if stored != sum && stored != old {
+    if stored != sum && stored != old && !cfg!(fuzzing) {
         return damaged("the checksum of a chunk is wrong");
     }
     Ok(data.len())

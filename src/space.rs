@@ -5,6 +5,8 @@ use crate::error::{Result, damaged, unsupported};
 
 /// The format has no more axes than this.
 const MOST_AXES: usize = 32;
+/// No disk has room for so much.
+const MOST_BYTES: u64 = 1 << 62;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Space {
@@ -41,12 +43,20 @@ impl Space {
         if shape.iter().zip(&most).any(|(&length, most)| most.is_some_and(|most| length > most)) {
             return damaged("a dataset is longer than it may be");
         }
-        // Products of these lengths are taken in many places, so none of them may leave the range of numbers.
-        let count = shape.iter().filter(|&&length| length > 0).try_fold(1u64, |all, &length| all.checked_mul(length));
-        if count.is_none_or(|count| count > 1 << 62) {
-            return damaged("a dataset has an impossible number of elements");
+        let space = Self { shape, most, is_null };
+        space.check(1)?;
+        Ok(space)
+    }
+
+    /// Products of these lengths and the size of an element are taken in many places, so none of them may leave the
+    /// range of numbers.
+    pub fn check(&self, size: u64) -> Result<()> {
+        let lengths = self.shape.iter().filter(|&&length| length > 0);
+        let bytes = lengths.chain([&size]).try_fold(1u64, |all, &length| all.checked_mul(length));
+        match bytes {
+            Some(..=MOST_BYTES) => Ok(()),
+            _ => damaged("a dataset has an impossible number of elements"),
         }
-        Ok(Self { shape, most, is_null })
     }
 
     /// How many elements there are.

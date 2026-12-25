@@ -279,7 +279,7 @@ impl Slab {
     /// The element with this number.
     fn at(&self, i: u64) -> u64 {
         let block = self.block.unwrap_or(u64::MAX);
-        self.start + i / block * self.stride + i % block
+        (i / block).saturating_mul(self.stride).saturating_add(self.start).saturating_add(i % block)
     }
 
     /// The number of an element.
@@ -292,7 +292,7 @@ impl Slab {
 
     /// Where it ends if it has so many elements.
     fn end_of(&self, count: u64) -> u64 {
-        if count == 0 { 0 } else { self.at(count - 1) + 1 }
+        if count == 0 { 0 } else { self.at(count - 1).saturating_add(1) }
     }
 }
 

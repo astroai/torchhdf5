@@ -26,7 +26,6 @@ mod store;
 mod values;
 mod virtuals;
 
-pub use attribute::Attribute;
 pub use bolide_base::{Array, DType, Error, Result, Source};
 pub use columns::{Column, Item};
 pub use dataset::{About, Ask, Dataset, whole};

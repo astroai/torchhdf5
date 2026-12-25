@@ -11,7 +11,6 @@ use crate::store::Store;
 
 #[derive(Clone, Debug)]
 pub struct Attribute {
-    pub name: String,
     pub space: Space,
     pub datatype: Datatype,
     pub data: Vec<u8>,
@@ -27,6 +26,12 @@ struct Raw {
 /// The names of all attributes, in the order in which they were made if the object knows it, and otherwise by name.
 pub fn names(store: &Store, header: &Header) -> Result<Vec<String>> {
     Ok(all(store, header)?.into_iter().map(|raw| crate::cursor::text(&raw.name)).collect())
+}
+
+/// All names with their attributes. One that cannot be read says why.
+pub fn load(store: &Store, header: &Header) -> Result<Vec<(String, Result<Attribute>)>> {
+    let one = |raw: Raw| (crate::cursor::text(&raw.name), Attribute::parse(store, &raw.message));
+    Ok(all(store, header)?.into_iter().map(one).collect())
 }
 
 pub fn find(store: &Store, header: &Header, name: &[u8]) -> Result<Option<Attribute>> {
@@ -115,6 +120,6 @@ impl Attribute {
         };
         let bytes = space.count().checked_mul(datatype.size as u64).and_then(|bytes| usize::try_from(bytes).ok());
         let data = cursor.take(bytes.unwrap_or(usize::MAX))?.to_vec();
-        Ok(Self { name: crate::cursor::text(&name_of(message)?), space, datatype, data })
+        Ok(Self { space, datatype, data })
     }
 }

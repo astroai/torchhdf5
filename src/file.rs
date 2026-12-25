@@ -7,13 +7,14 @@ use std::sync::Arc;
 use bolide_base::Error;
 use bolide_base::lock::Lock;
 
-use crate::attribute::{self, Attribute};
+use crate::attribute;
 use crate::cache::{self, Cache};
 use crate::dataset::{About, Dataset};
 use crate::error::{Result, damaged, unsupported};
 use crate::link::{self, Link, Target};
 use crate::object::{Header, kind};
 use crate::store::{Place, Store};
+use crate::values::Part;
 
 /// Which other files a file can lead to, by a link or by a dataset whose data is elsewhere.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,7 +279,22 @@ impl Attributes {
         attribute::names(&self.file.store, &Header::read(&self.file.store, self.address)?)
     }
 
-    pub fn get(&self, name: &str) -> Result<Option<Attribute>> {
-        attribute::find(&self.file.store, &Header::read(&self.file.store, self.address)?, name.as_bytes())
+    /// All names and values, which takes less time than to get them one by one.
+    pub fn load(&self) -> Result<Vec<(String, Vec<Part>)>> {
+        let store = &self.file.store;
+        let all = attribute::load(store, &Header::read(store, self.address)?)?;
+        all.into_iter()
+            .map(|(name, attribute)| {
+                let parts = attribute.and_then(|attribute| attribute.load(store)).map_err(|error| error.at(&name))?;
+                Ok((name, parts))
+            })
+            .collect()
+    }
+
+    /// The value of an attribute: one part, or one for each column of a compound, or none if it has no value.
+    pub fn get(&self, name: &str) -> Result<Option<Vec<Part>>> {
+        let store = &self.file.store;
+        let found = attribute::find(store, &Header::read(store, self.address)?, name.as_bytes())?;
+        found.map(|attribute| attribute.load(store)).transpose()
     }
 }

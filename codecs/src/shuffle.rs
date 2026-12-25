@@ -1,7 +1,7 @@
 //! Filters that sort the bytes or the bits of numbers, so that similar ones are next to each other.
 
 use crate::wide::{Work, run};
-use crate::{Result, damaged};
+use crate::{Buffer, Result, damaged};
 
 /// So many numbers are put together at once. Their bytes fit into the registers and the nearest cache.
 const AT_ONCE: usize = 64;
@@ -102,10 +102,10 @@ unshuffle!(Eight, 8, |plane| join_32(
 /// Puts the bits of numbers together again. First comes the lowest bit of the first byte of all numbers. Numbers at the
 /// end that are fewer than 8 stay as they are.
 pub fn unshuffle_bits(size: usize, sorted: &[u8], out: &mut [u8]) -> Result<usize> {
-    bits(size, sorted, out, &mut vec![])
+    bits(size, sorted, out, &mut Buffer::default())
 }
 
-pub fn bits(size: usize, sorted: &[u8], out: &mut [u8], room: &mut Vec<u8>) -> Result<usize> {
+pub fn bits(size: usize, sorted: &[u8], out: &mut [u8], room: &mut Buffer) -> Result<usize> {
     let Some(out) = out.get_mut(..sorted.len()) else { return damaged("a chunk is longer than it should be") };
     let size = size.max(1);
     let whole = sorted.len() / (8 * size) * (8 * size);
@@ -116,10 +116,7 @@ pub fn bits(size: usize, sorted: &[u8], out: &mut [u8], room: &mut Vec<u8>) -> R
         return Ok(rest.len());
     }
     // Each plane of bytes has 8 rows with one bit of every number. Put next to each other, they are squares of 8 x 8.
-    if room.len() < whole {
-        room.resize(whole, 0);
-    }
-    let room = &mut room[..whole];
+    let room = room.sized(whole)?;
     for (bytes, rows) in room.chunks_exact_mut(whole / size).zip(sorted.chunks_exact(whole / size)) {
         run(Eight { sorted: rows, out: bytes });
         run(Turn(bytes));

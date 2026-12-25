@@ -15,7 +15,7 @@ use pyo3::types::{PyBytes, PyDict, PyIterator, PyList, PySlice, PyString, PyTupl
 use crate::columns::Item;
 use crate::error::Error;
 use crate::store::{Place, Remote};
-use crate::values::Pointer;
+use crate::values::{Part, Pointer};
 use crate::virtuals::boxes;
 use crate::{Ask, Attributes, File, Group, Object, Options, Others, Request, Target};
 use give::{give, plain};
@@ -402,11 +402,12 @@ impl PyAttributes {
     }
 
     fn values(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
-        self.keys(py)?.iter().map(|name| self.__getitem__(py, name)).collect()
+        Ok(self.items(py)?.into_iter().map(|(_, value)| value).collect())
     }
 
     fn items(&self, py: Python<'_>) -> PyResult<Vec<(String, Py<PyAny>)>> {
-        self.keys(py)?.into_iter().map(|name| Ok((name.clone(), self.__getitem__(py, &name)?))).collect()
+        let all = py.detach(|| self.attributes.load())?;
+        all.into_iter().map(|(name, parts)| Ok((name, self.value(py, parts)?))).collect()
     }
 
     fn __getitem__(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
@@ -439,10 +440,13 @@ impl PyAttributes {
 
 impl PyAttributes {
     fn find(&self, py: Python<'_>, name: &str) -> PyResult<Option<Py<PyAny>>> {
-        let Attributes { file, .. } = &self.attributes;
-        let Some(attribute) = py.detach(|| self.attributes.get(name))? else { return Ok(None) };
-        let parts = py.detach(|| attribute.load(&file.store))?;
-        Ok(Some(plain(py, parts, &|pointer| Reference::new(&self.home, file, pointer))?.unbind()))
+        let found = py.detach(|| self.attributes.get(name))?;
+        found.map(|parts| self.value(py, parts)).transpose()
+    }
+
+    fn value(&self, py: Python<'_>, parts: Vec<Part>) -> PyResult<Py<PyAny>> {
+        let refer = |pointer| Reference::new(&self.home, &self.attributes.file, pointer);
+        Ok(plain(py, parts, &refer)?.unbind())
     }
 }
 

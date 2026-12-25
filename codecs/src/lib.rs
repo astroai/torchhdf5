@@ -5,12 +5,14 @@
 //! after an error can be anything.
 
 mod blosc;
+mod buffer;
 mod lz;
 mod shuffle;
 #[allow(unsafe_code)]
 pub mod wide;
 
 pub use bolide_base::{Error, Result};
+pub use buffer::Buffer;
 pub use lz::{lz4, lzf};
 pub use shuffle::{unshuffle, unshuffle_bits};
 
@@ -28,8 +30,8 @@ pub(crate) fn unsupported<T>(text: impl Into<String>) -> Result<T> {
 pub struct Decoder {
     inflate: Option<libdeflater::Decompressor>,
     zstd: Option<zstd_safe::DCtx<'static>>,
-    sorted: Vec<u8>,
-    room: Vec<u8>,
+    sorted: Buffer,
+    room: Buffer,
 }
 
 impl Decoder {
@@ -64,9 +66,7 @@ impl Decoder {
     /// Gives memory back, if it has become more than this.
     pub fn shrink(&mut self, most: usize) {
         for buffer in [&mut self.sorted, &mut self.room] {
-            if buffer.capacity() > most {
-                *buffer = vec![];
-            }
+            buffer.shrink(most);
         }
     }
 }
