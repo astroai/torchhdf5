@@ -65,7 +65,9 @@ def whole_table_blosc(folder):
 def boxes(name, path, size, count=100):
     def ask(folder):
         a, b = h5.File(folder / name)[path], h5py.File(folder / name)[path]
-        starts = np.stack([rows(max(1, length - side), count, i) for i, (length, side) in enumerate(zip(b.shape, size))], 1)
+        starts = np.stack(
+            [rows(max(1, length - side), count, i) for i, (length, side) in enumerate(zip(b.shape, size))], 1
+        )
         keys = [tuple(slice(s, s + n) for s, n in zip(start, size)) for start in starts.tolist()]
 
         def fresh():

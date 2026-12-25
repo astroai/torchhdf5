@@ -39,6 +39,7 @@ loader = torch.utils.data.DataLoader(samples, batch_size=64, shuffle=True, num_w
 | enums | their numbers; `dataset.labels` has the names |
 | references | `Reference`, with `open()` and `region` |
 | opaque values | a tensor of `uint8` with one more axis |
+| nothing, not even one element | None, and the shape is None too |
 
 Attributes are plain values of Python: numbers, `str`, lists and dicts.
 

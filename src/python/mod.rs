@@ -530,15 +530,18 @@ impl PyDataset {
         PyAttributes { home: self.home.clone(), attributes: Attributes { file, address } }
     }
 
+    /// The length of each axis. It is None if the file says that the dataset has no elements at all, not even one.
     #[getter]
-    fn shape<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        PyTuple::new(py, self.dataset.about.shape())
+    fn shape<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
+        let space = &self.dataset.about.space;
+        if space.is_null { Ok(None) } else { PyTuple::new(py, &space.shape).map(Some) }
     }
 
     /// How long each axis can get, or None if there is no limit.
     #[getter]
-    fn maxshape<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        PyTuple::new(py, &self.dataset.about.space.most)
+    fn maxshape<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
+        let space = &self.dataset.about.space;
+        if space.is_null { Ok(None) } else { PyTuple::new(py, &space.most).map(Some) }
     }
 
     #[getter]
@@ -704,7 +707,8 @@ impl PyDataset {
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         let name = self.way.name().unwrap_or("without a name");
-        Ok(format!("<Dataset {name}: shape {}, {}>", self.shape(py)?.repr()?, self.dtype(py)?.str()?))
+        let shape = self.shape(py)?.map_or_else(|| Ok("None".into()), |shape| shape.repr()?.extract::<String>())?;
+        Ok(format!("<Dataset {name}: shape {shape}, {}>", self.dtype(py)?.str()?))
     }
 }
 

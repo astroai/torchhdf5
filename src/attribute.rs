@@ -1,7 +1,7 @@
 //! Attributes: small datasets with a name that belong to a group or a dataset.
 
 use crate::btree2::{All, Tree};
-use crate::cursor::Cursor;
+use crate::cursor::{Cursor, is_replaced, text};
 use crate::datatype::Datatype;
 use crate::error::{Result, damaged, unsupported};
 use crate::heap::FractalHeap;
@@ -25,17 +25,23 @@ struct Raw {
 
 /// The names of all attributes, in the order in which they were made if the object knows it, and otherwise by name.
 pub fn names(store: &Store, header: &Header) -> Result<Vec<String>> {
-    Ok(all(store, header)?.into_iter().map(|raw| crate::cursor::text(&raw.name)).collect())
+    Ok(all(store, header)?.into_iter().map(|raw| text(&raw.name)).collect())
 }
 
 /// All names with their attributes. One that cannot be read says why.
 pub fn load(store: &Store, header: &Header) -> Result<Vec<(String, Result<Attribute>)>> {
-    let one = |raw: Raw| (crate::cursor::text(&raw.name), Attribute::parse(store, &raw.message));
+    let one = |raw: Raw| (text(&raw.name), Attribute::parse(store, &raw.message));
     Ok(all(store, header)?.into_iter().map(one).collect())
 }
 
+/// The attribute with this name, as the object has it or as [`text`] shows it.
 pub fn find(store: &Store, header: &Header, name: &[u8]) -> Result<Option<Attribute>> {
-    let raw = all(store, header)?.into_iter().find(|raw| raw.name == name);
+    let mut all = all(store, header)?.into_iter();
+    let raw = if is_replaced(name) {
+        all.find(|raw| raw.name == name || text(&raw.name).as_bytes() == name)
+    } else {
+        all.find(|raw| raw.name == name)
+    };
     raw.map(|raw| Attribute::parse(store, &raw.message)).transpose()
 }
 

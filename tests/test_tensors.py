@@ -242,6 +242,22 @@ def test_lists_and_names(path):
     assert file.attrs["unit"] == "m" and dict(file.attrs.items()) == {"unit": "m"} and "x" not in file.attrs
 
 
+def test_names_that_are_not_utf8(tmp_path):
+    path = tmp_path / "names.h5"
+    for version in ("earliest", "latest"):
+        with h5py.File(path, "w", libver=version) as file:
+            group = file.create_group(b"gr\xfcn")
+            group[b"gro\xdf"] = 5
+            group.attrs.create(b"l\xe4nge", 3)
+            file["grün"] = 6
+        file = h5.File(path)
+        names = [name for name, _ in file.walk()]
+        assert sorted(names) == ["grün", "gr\ufffdn", "gr\ufffdn/gro\ufffd"]
+        assert file["gr\ufffdn/gro\ufffd"][...] == 5 and file["grün"][...] == 6
+        assert file["gr\ufffdn"].attrs["l\ufffdnge"] == 3
+        assert "gr\ufffd" not in file
+
+
 def test_every_row(path):
     file, truth = h5.File(path), h5py.File(path)
     for name in ("images", "flat", "names"):

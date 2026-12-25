@@ -200,7 +200,11 @@ fn resolve(store: &Store, item: &Item, size: usize, data: &[u8]) -> Result<Value
         Item::LongText => {
             let mut texts = Texts::default();
             for slot in slots {
+                let start = texts.bytes.len();
                 follow(store, &mut heaps, slot, 1, &mut texts.bytes)?;
+                // Some programs write the zero at the end of a text as well.
+                let len = trim(&texts.bytes[start..], Padding::Zero).len();
+                texts.bytes.truncate(start + len);
                 texts.ends.push(texts.bytes.len());
             }
             Ok(Values::Texts(texts))

@@ -427,13 +427,20 @@ impl OldTree<'_> {
             if (0..count).any(|i| place(i).cmp(place(i + 1)) != Ordering::Less) {
                 return damaged("the index of the chunks is not in order");
             }
+            if (0..count).any(|i| number(&node[i * step + 8..], axes) != 0) {
+                return damaged("the index of the chunks has a chunk that begins inside of an element");
+            }
+            // A key inside of a chunk would also let the search stand still.
+            if (0..=count).any(|i| place(i).zip(self.chunk).any(|(at, &length)| !at.is_multiple_of(length))) {
+                return damaged("the index of the chunks has a chunk at an impossible place");
+            }
             Ok(())
         })?;
         let key = |i: usize| &node[i * step..][..key_len];
         let mut i = 0;
         while !self.is_done && i < count {
             if self.compare(key(i)) == Ordering::Less {
-                self.seek(key(i))?;
+                self.seek(key(i));
                 continue;
             }
             if self.compare(key(i + 1)) != Ordering::Less {
@@ -453,7 +460,7 @@ impl OldTree<'_> {
             if here > 0 {
                 self.node(child, Some(here - 1), Some(key(i + 1)))?;
                 if !self.is_done && self.compare(key(i + 1)) == Ordering::Less {
-                    self.seek(key(i + 1))?;
+                    self.seek(key(i + 1));
                 }
             } else if self.compare(key(i)) == Ordering::Equal {
                 let mut cursor = Cursor::new(key(i));
@@ -461,7 +468,7 @@ impl OldTree<'_> {
                 (self.found)(self.cells.number(&self.at), Place { address: child, len, mask });
                 self.is_done = !self.cells.step(&mut self.at);
             } else {
-                self.seek(key(i + 1))?;
+                self.seek(key(i + 1));
             }
             i += 1;
         }
@@ -469,7 +476,7 @@ impl OldTree<'_> {
         if let (false, Some(end)) = (self.is_done, end)
             && self.compare(end) == Ordering::Less
         {
-            self.seek(end)?;
+            self.seek(end);
         }
         Ok(())
     }
@@ -481,16 +488,11 @@ impl OldTree<'_> {
     }
 
     /// Goes to the next wanted chunk that is not before a key.
-    fn seek(&mut self, key: &[u8]) -> Result<()> {
-        // A key inside of a chunk would let the search stand still.
-        if (0..self.chunk.len()).any(|axis| !number(&key[8..], axis).is_multiple_of(self.chunk[axis])) {
-            return damaged("the index of the chunks has a chunk at an impossible place");
-        }
+    fn seek(&mut self, key: &[u8]) {
         self.is_done = !self.cells.seek(&mut self.at, |axis| number(&key[8..], axis) / self.chunk[axis]);
         if !self.is_done && self.compare(key) == Ordering::Less {
             self.is_done = !self.cells.step(&mut self.at);
         }
-        Ok(())
     }
 }
 

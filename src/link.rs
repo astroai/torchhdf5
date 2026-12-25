@@ -1,7 +1,7 @@
 //! The links of groups, in the three ways in which files have them.
 
 use crate::btree2::{All, Search, Tree};
-use crate::cursor::{Cursor, lookup3, text};
+use crate::cursor::{Cursor, is_replaced, lookup3, text};
 use crate::error::{Result, damaged, unsupported};
 use crate::heap::{FractalHeap, LocalHeap};
 use crate::object::{Header, kind};
@@ -40,7 +40,14 @@ pub fn links(store: &Store, header: &Header) -> Result<Vec<Link>> {
             links.push(link);
             Ok(())
         })?;
+        // A search relies on this. If it is not so, names were damaged.
+        if !links.is_sorted_by(|one, other| one.name < other.name) {
+            return damaged("the names of a group are not in order");
+        }
         return Ok(links);
+    }
+    if !is_group(header)? {
+        return damaged("a dataset has no links");
     }
     let info = header.find(kind::LINK_INFO).map(|message| Info::parse(store, message.data())).transpose()?;
     match info {
@@ -65,8 +72,27 @@ pub fn links(store: &Store, header: &Header) -> Result<Vec<Link>> {
     Ok(links)
 }
 
-/// The link with this name.
+/// Whether an object can have links. If it is nothing at all, it was damaged.
+fn is_group(header: &Header) -> Result<bool> {
+    let has = |kinds: &[u16]| kinds.iter().any(|&kind| header.find(kind).is_some());
+    match has(&[kind::LINK_INFO, kind::LINK, kind::GROUP_INFO]) {
+        true => Ok(true),
+        false if has(&[kind::LAYOUT, kind::DATATYPE]) => Ok(false),
+        false => damaged("an object is neither a group nor a dataset"),
+    }
+}
+
+/// The link with this name, as the group has it or as [`text`] shows it.
 pub fn find(store: &Store, header: &Header, name: &[u8]) -> Result<Option<Target>> {
+    let found = find_exactly(store, header, name)?;
+    if found.is_none() && is_replaced(name) {
+        let same = links(store, header)?.into_iter().find(|link| text(&link.name).as_bytes() == name);
+        return Ok(same.map(|link| link.target));
+    }
+    Ok(found)
+}
+
+fn find_exactly(store: &Store, header: &Header, name: &[u8]) -> Result<Option<Target>> {
     let mut found = None;
     if let Some(table) = header.find(kind::SYMBOL_TABLE) {
         let table = Table::open(store, table.data())?;
@@ -77,6 +103,9 @@ pub fn find(store: &Store, header: &Header, name: &[u8]) -> Result<Option<Target
             Ok(())
         })?;
         return Ok(found);
+    }
+    if !is_group(header)? {
+        return Ok(None);
     }
     let info = header.find(kind::LINK_INFO).map(|message| Info::parse(store, message.data())).transpose()?;
     if let Some(Info { heap: Some(heap), names: Some(names), .. }) = info {
@@ -248,19 +277,25 @@ impl<'a> Table<'a> {
         let head = self.store.bytes(address, LIST_HEAD as u64)?;
         let mut cursor = Cursor::new(&head);
         cursor.signature(b"SNOD")?;
-        cursor.skip(2)?;
+        if cursor.u8()? != 1 {
+            return damaged("a list of links has an impossible version");
+        }
+        cursor.skip(1)?;
         let count = usize::from(cursor.u16()?);
         let entry = 2 * sizes.offset + 4 + 4 + 16;
         let list = self.store.bytes(address + LIST_HEAD as u64, (count * entry) as u64)?;
         for entry in list.chunks_exact(entry) {
             let mut cursor = Cursor::new(entry);
             let name = self.names.text(cursor.uint(sizes.offset)?)?.to_vec();
+            if name.is_empty() {
+                return damaged("a link has no name");
+            }
             let object = cursor.address(sizes)?;
             let kind = cursor.u32()?;
             cursor.skip(4)?;
             let target = match (kind, object) {
                 (2, _) => Target::Path(text(self.names.text(cursor.u32()?.into())?)),
-                (_, Some(object)) => Target::Object(object),
+                (0 | 1, Some(object)) => Target::Object(object),
                 _ => return damaged("a link leads nowhere"),
             };
             work(Link { name, target, order: 0 })?;

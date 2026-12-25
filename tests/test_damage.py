@@ -103,3 +103,101 @@ def test_files_of_the_hdf_group(memory):
         pytest.skip("TORCHHDF5_HDF_GROUP names no folder")
     files = list(Path(folder).rglob("*.h5"))
     assert sum(read_all(path) for path in files) > 1000
+
+
+def change(path, old, new, times=1):
+    data = path.read_bytes()
+    assert data.count(old) == times and len(old) == len(new)
+    path.write_bytes(data.replace(old, new))
+
+
+def test_numbers_that_cannot_be(tmp_path):
+    """What h5py refuses must not become other numbers."""
+    path = tmp_path / "file.h5"
+    with h5py.File(path, "w") as file:
+        file["x"] = np.arange(5.0)
+    assert h5.File(path)["x"][1] == 1
+    # Where the exponent begins, how long it is, and the same for the mantissa. Then the first two overlap.
+    change(path, bytes([52, 11, 0, 52]), bytes([50, 11, 0, 52]))
+    with pytest.raises(OSError, match="same bits"):
+        h5.File(path)["x"]
+
+
+def test_members_in_the_same_place(tmp_path):
+    path = tmp_path / "file.h5"
+    with h5py.File(path, "w") as file:
+        file["x"] = np.zeros(3, [("first", "f8"), ("second", "f8")])
+    change(path, b"second\0\0\x08\0\0\0", b"second\0\0\x04\0\0\0")
+    with pytest.raises(OSError, match="same bytes"):
+        h5.File(path)["x"]
+
+
+def test_numbers_of_many_bytes(tmp_path):
+    path = tmp_path / "file.h5"
+    with h5py.File(path, "w") as file:
+        file.create_dataset("x", (2,), "f8")
+    # The class, three bytes of flags, and the size.
+    change(path, b"\x11\x20\x3f\x00\x08\x00", b"\x11\x20\x3f\x00\x08\x80")
+    for dtype in (None, "float64"):
+        with pytest.raises(NotImplementedError, match="32776 bytes"):
+            h5.File(path)["x"].read(dtype=dtype)
+
+
+def test_places_of_chunks_that_cannot_be(tmp_path):
+    path = tmp_path / "file.h5"
+    with h5py.File(path, "w") as file:
+        file.create_dataset("x", data=np.arange(300, dtype="u2"), chunks=(77,))
+    assert h5.File(path)["x"][...].sum() == 300 * 299 // 2
+    change(path, (154).to_bytes(8, "little") + bytes(8), (155).to_bytes(8, "little") + bytes(8), 2)
+    with pytest.raises(OSError, match="impossible place"):
+        h5.File(path)["x"][...]
+
+
+def test_groups_that_are_none(tmp_path):
+    path = tmp_path / "file.h5"
+    with h5py.File(path, "w") as file:
+        file["one"], file["two"] = 1, 2
+    data = path.read_bytes()
+    for old, new, why in [
+        (b"one\0", b"zne\0", "order"),
+        (b"one\0", b"\0ne\0", "no name"),
+        (b"SNOD\1", b"SNOD\2", "version"),
+    ]:
+        path.write_bytes(data)
+        change(path, old, new)
+        with pytest.raises(OSError, match=why):
+            list(h5.File(path))
+    # The root has the message about its links at the end of its header.
+    path.write_bytes(data)
+    start = int.from_bytes(data[64:72], "little")
+    message = data.index(b"\x11\0\x10\0", start)
+    path.write_bytes(data[:message] + bytes(4) + data[message + 4 :])
+    with pytest.raises(OSError, match="neither"):
+        list(h5.File(path))
+
+
+def test_texts_with_a_zero(tmp_path):
+    """A text ends there, as it does for HDF5."""
+    path = tmp_path / "file.h5"
+    with h5py.File(path, "w") as file:
+        file["texts"] = ["lang", "kurz"]
+        file["texts"].attrs["unit"] = "meter"
+    change(path, b"lang", b"lan\0")
+    change(path, b"meter", b"m\0ter")
+    with h5py.File(path) as file:
+        expected = file["texts"].asstr()[...].tolist(), file["texts"].attrs["unit"]
+    texts = h5.File(path)["texts"]
+    assert (texts[...], texts.attrs["unit"]) == expected == (["lan", "kurz"], "m")
+
+
+def test_two_datasets_with_the_same_chunk(tmp_path):
+    path = tmp_path / "file.h5"
+    with h5py.File(path, "w") as file:
+        a = file.create_dataset("a", data=np.arange(100), chunks=(100,), compression="gzip")
+        b = file.create_dataset("b", data=np.arange(50), chunks=(50,), compression="gzip")
+        places = [data.id.get_chunk_info(0).byte_offset.to_bytes(8, "little") for data in (a, b)]
+    change(path, *places[::-1])
+    file = h5.File(path)
+    assert file["a"][99] == 99
+    with pytest.raises(OSError):
+        file["b"][...]

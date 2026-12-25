@@ -206,7 +206,7 @@ def compare_dataset(ours, theirs, file, dice, count=6):
         size = theirs.nbytes
     except Exception as error:
         return [] if is_gap(error) else [f"h5py says {error}, and we open it"]
-    if theirs.shape is None:
+    if theirs.shape is None and ours.shape is None:
         return [] if ours[()] is None else ["has something, and should have nothing"]
     found = []
     if ours.shape != theirs.shape:

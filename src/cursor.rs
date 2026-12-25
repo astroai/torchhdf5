@@ -118,6 +118,11 @@ pub fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Whether [`text`] may have made this out of another name.
+pub fn is_replaced(name: &[u8]) -> bool {
+    name.windows(3).any(|bytes| bytes == "\u{fffd}".as_bytes())
+}
+
 /// Compares bytes with their checksum. Nobody who makes up files to find faults of this library should have to compute
 /// it.
 pub fn is_right(data: &[u8], sum: u32) -> bool {

@@ -125,9 +125,16 @@ impl Datatype {
                 let tag = cursor.take((flags & 0xff) as usize)?;
                 Class::Opaque(crate::cursor::text(tag.split(|&byte| byte == 0).next().unwrap_or(&[])))
             }
-            6 => Class::Compound(
-                (0..flags & 0xffff).map(|_| member(cursor, size, version, level)).collect::<Result<_>>()?,
-            ),
+            6 => {
+                let members = (0..flags & 0xffff).map(|_| member(cursor, size, version, level));
+                let members = members.collect::<Result<Vec<_>>>()?;
+                let mut places: Vec<_> = members.iter().map(|member| (member.at, member.datatype.size)).collect();
+                places.sort_unstable();
+                if places.windows(2).any(|two| two[0].0 + two[0].1 > two[1].0) {
+                    return damaged("two members of a compound have the same bytes");
+                }
+                Class::Compound(members)
+            }
             7 => Class::Reference((flags & 15) as u8),
             8 => {
                 let base = Self::next(cursor, level + 1)?;
@@ -186,7 +193,12 @@ fn float(cursor: &mut Cursor<'_>, size: usize, flags: u32) -> Result<Float> {
     let (exponent, mantissa): (Bits, Bits) = (bits()?, bits()?);
     let bias = cursor.u32()?;
     let sign = flags >> 8 & 0xff;
-    [exponent, mantissa, Bits { at: sign, count: 1 }].iter().try_for_each(|&bits| check(bits, size))?;
+    let mut parts = [exponent, mantissa, Bits { at: sign, count: 1 }];
+    parts.iter().try_for_each(|&bits| check(bits, size))?;
+    parts.sort_by_key(|bits| bits.at);
+    if parts.windows(2).any(|two| two[0].at + two[0].count > two[1].at) {
+        return damaged("two parts of a number have the same bits");
+    }
     let order = match (flags & 1, flags >> 6 & 1) {
         (0, 0) => Order::Little,
         (1, 0) => Order::Big,
