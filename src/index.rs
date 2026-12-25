@@ -422,14 +422,14 @@ impl OldTree<'_> {
         }
         let key_len = 8 + 8 * (axes + 1);
         let step = key_len + sizes.offset;
-        let node = self.store.bytes(address + head_len as u64, (count * step + key_len) as u64)?;
+        let node = self.store.node(address + head_len as u64, (count * step + key_len) as u64, |node| {
+            let place = |i: usize| (0..=axes).map(move |axis| number(&node[i * step + 8..], axis));
+            if (0..count).any(|i| place(i).cmp(place(i + 1)) != Ordering::Less) {
+                return damaged("the index of the chunks is not in order");
+            }
+            Ok(())
+        })?;
         let key = |i: usize| &node[i * step..][..key_len];
-        let compare = |one: &[u8], other: &[u8]| {
-            (0..=axes).map(|axis| number(&one[8..], axis)).cmp((0..=axes).map(|axis| number(&other[8..], axis)))
-        };
-        if (0..count).any(|i| compare(key(i), key(i + 1)) != Ordering::Less) {
-            return damaged("the index of the chunks is not in order");
-        }
         let mut i = 0;
         while !self.is_done && i < count {
             if self.compare(key(i)) == Ordering::Less {

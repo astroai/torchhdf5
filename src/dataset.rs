@@ -366,9 +366,13 @@ impl Dataset {
                 let bytes = about.space.count() * about.datatype.size as u64;
                 Storage::Flat(store.source(), store.position(*address, bytes)?)
             }
-            (_, Layout::Chunked(chunks)) => {
-                Storage::Chunked { store, chunks, pipeline: &about.pipeline, cache: &self.file.cache }
-            }
+            (_, Layout::Chunked(chunks)) => Storage::Chunked {
+                store,
+                owner: about.address,
+                chunks,
+                pipeline: &about.pipeline,
+                cache: &self.file.cache,
+            },
             _ => Storage::Nowhere,
         };
         self.elements(storage, requests, wants, canvases, threads)

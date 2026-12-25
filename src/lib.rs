@@ -32,7 +32,7 @@ pub use dataset::{About, Ask, Dataset, whole};
 pub use datatype::{Class, Datatype};
 pub use file::{Attributes, File, Group, Object, Options, Others};
 pub use link::{Link, Target};
-pub use read::{Axis, Request};
+pub use read::{Axis, List, Request};
 pub use space::Space;
 pub use store::{Place, Remote};
 pub use values::{Part, Pointer, Values};

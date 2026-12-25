@@ -1,8 +1,10 @@
 //! Reads a part of a dataset into tensors. Threads decode different chunks at the same time, each of them right into
 //! the place where its numbers belong, if the numbers need nothing else.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ops::Range;
+use std::sync::Arc;
 
 use bolide_base::{Source, pool};
 use torchhdf5_codecs::Buffer;
@@ -10,7 +12,7 @@ use torchhdf5_codecs::Buffer;
 use crate::cache::Cache;
 use crate::canvas::Canvas;
 use crate::columns::Want;
-use crate::error::{Result, damaged};
+use crate::error::{Result, argument, damaged};
 use crate::filters::{Pipeline, Room};
 use crate::index::{Cells, Place, find};
 use crate::layout::Chunks;
@@ -39,8 +41,20 @@ pub enum Axis {
         step: u64,
         count: usize,
     },
-    /// Elements in order, each with its place in the output.
-    List(Vec<(u64, usize)>),
+    /// Any elements, see [`Axis::of`].
+    List(List),
+}
+
+/// Elements in order, each with its place in the output. No two have the same place.
+#[derive(Clone, Debug)]
+pub struct List(pub(crate) Vec<(u64, usize)>);
+
+impl std::ops::Deref for List {
+    type Target = [(u64, usize)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl Axis {
@@ -58,7 +72,7 @@ impl Axis {
         if !list.is_sorted() {
             list.sort_unstable();
         }
-        Axis::List(list)
+        Axis::List(List(list))
     }
 
     pub fn count(&self) -> usize {
@@ -71,6 +85,7 @@ impl Axis {
     fn is_inside(&self, length: u64) -> bool {
         match self {
             Axis::Range { count: 0, .. } => true,
+            Axis::Range { step: 0, .. } => false,
             Axis::Range { start, step, count } => {
                 let last = (*count as u64 - 1).checked_mul(*step).and_then(|last| last.checked_add(*start));
                 last.is_some_and(|last| last < length)
@@ -105,13 +120,15 @@ impl Axis {
     }
 }
 
-/// A box of a dataset, and where it goes: the output has its first element at `base`, and the next one along each axis
-/// `steps` elements further on. Boxes that are read at the same time have no place of the output in common.
+/// A box of a dataset.
+///
+/// The output has its first element at `base`, and the next one along each axis `steps` elements further on. Boxes that
+/// are read at the same time have no place of the output in common.
 #[derive(Clone, Debug)]
 pub struct Request {
-    pub axes: Vec<Axis>,
-    pub base: usize,
-    pub steps: Vec<usize>,
+    pub(crate) axes: Vec<Axis>,
+    pub(crate) base: usize,
+    pub(crate) steps: Vec<usize>,
 }
 
 impl Request {
@@ -129,12 +146,31 @@ impl Request {
     }
 }
 
+/// Puts boxes one after the other into the output, which has room for so many elements.
+pub fn in_a_row(requests: &[Request], room: usize) -> Result<Cow<'_, [Request]>> {
+    let mut all = 0usize;
+    let mut placed = Cow::Borrowed(requests);
+    for (i, request) in requests.iter().enumerate() {
+        if request.base != all {
+            placed.to_mut()[i].base = all;
+        }
+        let count = request.axes.iter().try_fold(1usize, |count, axis| count.checked_mul(axis.count()));
+        all = count.and_then(|count| all.checked_add(count)).unwrap_or(usize::MAX);
+    }
+    if all != room {
+        return argument(format!("there is room for {room} elements, and the selection has {all}"));
+    }
+    Ok(placed)
+}
+
 /// Where the bytes of the elements are.
 pub enum Storage<'a> {
     /// One after the other in some source, from this byte on.
     Flat(&'a dyn Source, u64),
     Chunked {
         store: &'a Store,
+        /// The address of the dataset.
+        owner: u64,
         chunks: &'a Chunks,
         pipeline: &'a Pipeline,
         cache: &'a Cache,
@@ -158,6 +194,7 @@ pub struct Elements<'a> {
 struct Desk {
     room: Room,
     packed: Buffer,
+    ahead: Buffer,
     chunk: Buffer,
     gather: Vec<u8>,
 }
@@ -166,13 +203,18 @@ thread_local! {
     static DESK: RefCell<Desk> = RefCell::default();
 }
 
+/// Smaller chunks that follow each other are read together,
+const SMALL: u64 = 16 << 10;
+/// up to so many bytes.
+const AHEAD: u64 = 128 << 10;
+
 /// Buffers above this size do not stay with a thread.
 const KEPT: usize = 16 << 20;
 
 fn with_desk<T>(work: impl FnOnce(&mut Desk) -> T) -> T {
     DESK.with_borrow_mut(|desk| {
         let answer = work(desk);
-        for buffer in [&mut desk.packed, &mut desk.chunk] {
+        for buffer in [&mut desk.packed, &mut desk.ahead, &mut desk.chunk] {
             buffer.shrink(KEPT);
         }
         desk.room.shrink(KEPT);
@@ -333,7 +375,7 @@ pub fn read(
 ) -> Result<()> {
     for request in requests {
         if !request.axes.iter().zip(elements.shape).all(|(axis, &length)| axis.is_inside(length)) {
-            return crate::error::argument("the selection leaves the dataset");
+            return argument("the selection leaves the dataset");
         }
     }
     let requests: Vec<&Request> = requests.iter().filter(|request| request.count() > 0).collect();
@@ -349,7 +391,9 @@ pub fn read(
             Ok(())
         }
         Storage::Flat(source, base) => job.flat(*source, *base, &requests),
-        Storage::Chunked { store, chunks, pipeline, cache } => job.chunked(store, chunks, pipeline, cache, &requests),
+        Storage::Chunked { store, owner, chunks, pipeline, cache } => {
+            job.chunked(store, *owner, chunks, pipeline, cache, &requests)
+        }
     }
 }
 
@@ -523,6 +567,7 @@ impl Job<'_> {
     fn chunked(
         &self,
         store: &Store,
+        owner: u64,
         chunks: &Chunks,
         pipeline: &Pipeline,
         cache: &Cache,
@@ -566,17 +611,18 @@ impl Job<'_> {
             job: self,
             chunks,
             pipeline,
-            cache: cache.has_room(tasks.len(), per_chunk as usize).then_some(cache),
+            cache: (is_filtered && cache.has_room(tasks.len(), per_chunk as usize)).then_some(cache),
+            owner,
             grids: &grids,
             found: &found,
             bytes: per_chunk,
         };
         let threads = self.threads.min((tasks.len() * per_chunk as usize).div_ceil(FOR_A_THREAD));
         let From::Far(remote) = &store.place else {
-            let at_once = tasks.len().div_ceil(threads * 16).clamp(1, 64);
+            let at_once = tasks.len().div_ceil(threads * 16).clamp(1, 256);
             return pool::try_run(tasks.len().div_ceil(at_once), threads, |batch| {
                 let tasks = &tasks[batch * at_once..((batch + 1) * at_once).min(tasks.len())];
-                with_desk(|desk| tasks.iter().try_for_each(|task| decoder.task(store, store.source(), GAP, task, desk)))
+                with_desk(|desk| decoder.near(store, tasks, desk))
             });
         };
         // From far away, first all bytes of a batch come at once, and then threads decode them.
@@ -590,13 +636,15 @@ impl Job<'_> {
             });
             let (batch, rest) = tasks.split_at(count.count());
             tasks = rest;
+            let known: Vec<_> = batch.iter().map(|task| decoder.known(task)).collect();
             let ranges = batch
                 .iter()
-                .filter_map(|task| task.place)
+                .zip(&known)
+                .filter_map(|(task, known)| if known.is_none() { task.place } else { None })
                 .map(|place| store.position(place.address, place.len).map(|start| start..start + place.len));
             let near = Fetched::new(&**remote, ranges.collect::<Result<Vec<_>>>()?)?;
             pool::try_run(batch.len(), self.threads, |i| {
-                with_desk(|desk| decoder.task(store, &near, u64::MAX, &batch[i], desk))
+                with_desk(|desk| decoder.task(store, &near, u64::MAX, &batch[i], known[i].as_deref(), desk))
             })?;
         }
         Ok(())
@@ -608,6 +656,7 @@ struct Chunked<'a> {
     chunks: &'a Chunks,
     pipeline: &'a Pipeline,
     cache: Option<&'a Cache>,
+    owner: u64,
     grids: &'a [Grid<'a>],
     found: &'a [(Option<Place>, u32, usize)],
     /// Bytes of a whole chunk without filters.
@@ -615,7 +664,65 @@ struct Chunked<'a> {
 }
 
 impl Chunked<'_> {
-    fn task(&self, store: &Store, source: &dyn Source, gap: u64, task: &Task, desk: &mut Desk) -> Result<()> {
+    /// The chunk of a task, if it was decoded lately.
+    fn known(&self, task: &Task) -> Option<Arc<Buffer>> {
+        self.cache?.get((self.owner, task.place?.address))
+    }
+
+    /// Does tasks with chunks of a file that is not far away, in the order of the file.
+    fn near(&self, store: &Store, tasks: &[Task], desk: &mut Desk) -> Result<()> {
+        let source = store.source();
+        let mut buffer = std::mem::take(&mut desk.ahead);
+        let mut run = 0..0;
+        for (i, task) in tasks.iter().enumerate() {
+            let known = self.known(task);
+            let is_ahead = |place: Place| store.position(place.address, 0).is_ok_and(|start| run.contains(&start));
+            if known.is_none() && !task.place.is_some_and(is_ahead) {
+                run = self.run(store, &tasks[i..]);
+                // Nothing is ahead if the source has all of it in memory anyway.
+                let len = if source.view(run.clone()).is_some() { 0 } else { run.end - run.start };
+                source.read_at(buffer.sized(len as usize)?, run.start)?;
+            }
+            let ahead = Ahead { source, start: run.start, bytes: buffer.bytes() };
+            self.task(store, &ahead, GAP, task, known.as_deref(), desk)?;
+        }
+        desk.ahead = buffer;
+        Ok(())
+    }
+
+    /// Where the first chunks are, if they are small ones that follow each other. One read of them all is faster than
+    /// one for each.
+    fn run(&self, store: &Store, tasks: &[Task]) -> Range<u64> {
+        // Of a chunk without filters, maybe only a part is needed.
+        let small = if self.pipeline.is_empty() { GAP } else { SMALL };
+        let places = tasks.iter().map_while(|task| {
+            let place = task.place.filter(|place| place.len <= small)?;
+            let start = store.position(place.address, place.len).ok()?;
+            Some(start..start + place.len)
+        });
+        let (mut run, mut count) = (0..0, 0);
+        for place in places {
+            if count == 0 {
+                run = place;
+            } else if place.start > run.end + GAP || place.end > run.start + AHEAD {
+                break;
+            } else {
+                run.end = run.end.max(place.end);
+            }
+            count += 1;
+        }
+        if count > 1 { run } else { 0..0 }
+    }
+
+    fn task(
+        &self,
+        store: &Store,
+        source: &dyn Source,
+        gap: u64,
+        task: &Task,
+        known: Option<&Buffer>,
+        desk: &mut Desk,
+    ) -> Result<()> {
         let mut is_edge = false;
         let mut patches = self.found[task.boxes.clone()].iter().map(|&(_, request, number)| {
             self.grids[request as usize].patch(number, |axis, cell| {
@@ -631,11 +738,10 @@ impl Chunked<'_> {
             return patches().try_for_each(|patch| self.job.plain(source, start, patch, gap, desk));
         }
         let start = store.position(place.address, place.len)?;
-        let known = self.cache.and_then(|cache| cache.get(place.address));
         if known.is_none() {
             self.pipeline.fits(place.len, place.mask, self.bytes)?;
         }
-        let Desk { room, packed, chunk, gather } = desk;
+        let Desk { room, packed, chunk, gather, .. } = desk;
         let mut decode = |out: &mut [u8]| {
             let range = start..start + place.len;
             let bytes = match source.view(range) {
@@ -651,7 +757,7 @@ impl Chunked<'_> {
         };
         let (size, wants) = (self.job.size(), self.job.wants);
         let mut decoded = None;
-        let bytes: &[u8] = if let Some(known) = &known {
+        let bytes: &[u8] = if let Some(known) = known {
             known.bytes()
         } else if let (Some(row), []) = (first.only_row(), &rest[..])
             && row.count * size == self.bytes as usize
@@ -675,9 +781,40 @@ impl Chunked<'_> {
             patch.rows(&mut |row| self.job.copy(bytes, 0, &row, gather))?;
         }
         if let (Some(cache), Some(decoded)) = (self.cache, decoded) {
-            cache.keep(place.address, decoded.into());
+            cache.keep((self.owner, place.address), decoded.into());
         }
         Ok(())
+    }
+}
+
+/// A source of which some bytes are in memory.
+struct Ahead<'a> {
+    source: &'a dyn Source,
+    start: u64,
+    bytes: &'a [u8],
+}
+
+impl Source for Ahead<'_> {
+    fn size(&self) -> u64 {
+        self.source.size()
+    }
+
+    fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
+        match self.view(at..at + out.len() as u64) {
+            Some(bytes) => {
+                out.copy_from_slice(bytes);
+                Ok(())
+            }
+            None => self.source.read_at(out, at),
+        }
+    }
+
+    fn view(&self, range: Range<u64>) -> Option<&[u8]> {
+        let here = range.start.checked_sub(self.start).and_then(|start| {
+            let end = usize::try_from(range.end - self.start).ok()?;
+            self.bytes.get(start as usize..end)
+        });
+        here.or_else(|| self.source.view(range))
     }
 }
 

@@ -44,6 +44,7 @@ impl Number {
     /// The smallest type that has room for all of its values, and whether the bytes are such numbers already, apart
     /// from their order.
     fn natural(&self) -> Result<(DType, bool)> {
+        self.check()?;
         let (dtype, is_plain) = match self.kind {
             Kind::Bool => (DType::Bool, false),
             Kind::Integer { bits, is_signed, order } => {
@@ -98,6 +99,14 @@ impl Number {
         Ok(self.natural()?.0)
     }
 
+    /// [`Kind::write`] puts the bytes of a number into a whole number.
+    fn check(&self) -> Result<()> {
+        if self.size > MOST_BYTES && self.kind != Kind::Bool {
+            return unsupported(format!("numbers of {} bytes have no tensors", self.size));
+        }
+        Ok(())
+    }
+
     fn order(&self) -> Order {
         match self.kind {
             Kind::Integer { order, .. } | Kind::Float(Float { order, .. }) => order,
@@ -110,6 +119,9 @@ impl Number {
         self.size * if self.is_complex { 2 } else { 1 }
     }
 }
+
+/// Longer numbers than this are not read.
+const MOST_BYTES: usize = 16;
 
 type Function = fn(&[u8], &mut [u8]) -> bool;
 
@@ -138,6 +150,7 @@ enum First {
 impl Converter {
     /// Without a type, it is the one that has room for all numbers that the file can have there.
     pub fn new(number: Number, dtype: Option<DType>) -> Result<Self> {
+        number.check()?;
         let (natural, is_plain) = match (number.natural(), dtype) {
             // Rounding was asked for.
             (Err(_), Some(DType::Float64 | DType::Float32))
@@ -252,7 +265,7 @@ impl Float {
 impl Kind {
     /// Writes one number of any form, as a float or a whole number of the size of `to`.
     fn write(&self, from: &[u8], to: &mut [u8]) {
-        let mut bytes = [0; 16];
+        let mut bytes = [0; MOST_BYTES];
         let bytes = &mut bytes;
         bytes[..from.len()].copy_from_slice(from);
         let used = &mut bytes[..from.len()];

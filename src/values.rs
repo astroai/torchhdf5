@@ -6,13 +6,13 @@ use bolide_base::{Array, DType};
 
 use crate::attribute::Attribute;
 use crate::canvas::Canvas;
-use crate::columns::{Column, Item};
+use crate::columns::{Column, Item, Want};
 use crate::cursor::Cursor;
 use crate::dataset::{Ask, Dataset, whole};
 use crate::datatype::{Datatype, Padding};
-use crate::error::{Error, Result, damaged, unsupported};
+use crate::error::{Error, Result, argument, damaged, unsupported};
 use crate::heap::GlobalHeaps;
-use crate::read::Request;
+use crate::read::{Request, in_a_row};
 use crate::store::Store;
 
 pub enum Values {
@@ -37,7 +37,7 @@ pub struct Part {
 }
 
 impl Dataset {
-    /// Reads some boxes, which together have this shape.
+    /// Reads some boxes, one after the other. All of them together have this shape.
     pub fn load(
         &self,
         requests: &[Request],
@@ -45,6 +45,7 @@ impl Dataset {
         asks: &[Ask],
         threads: Option<usize>,
     ) -> Result<Vec<Part>> {
+        let requests = &in_a_row(requests, shape.iter().fold(1, |all: usize, &length| all.saturating_mul(length)))?;
         let columns = &self.about.columns;
         load(&self.file.store, columns, asks, shape, |canvases| self.read(requests, asks, canvases, threads))
     }
@@ -57,8 +58,10 @@ impl Dataset {
         self.load(&[whole(self.about.shape())], &shape, &asks, None)
     }
 
-    /// Reads some boxes right into the memory of the caller. Its type and its shape have to fit.
+    /// Reads some boxes, one after the other, right into the memory of the caller, which has to have the right length.
     pub fn load_into(&self, out: &mut [u8], requests: &[Request], ask: Ask, threads: Option<usize>) -> Result<()> {
+        let Some(column) = self.about.columns.get(ask.column) else { return argument("there is no such column") };
+        let requests = &in_a_row(requests, elements(out, Want::new(column, ask.dtype)?.size)?)?;
         self.read(requests, &[ask], &[Canvas::new(out)], threads)
     }
 
@@ -82,8 +85,17 @@ impl Dataset {
         dtype: DType,
         threads: Option<usize>,
     ) -> Result<()> {
+        let requests = &in_a_row(requests, elements(out, dtype.size())?)?;
         self.read_pairs(requests, dtype, Canvas::new(out), threads)
     }
+}
+
+/// How many elements of this size fill the memory of a caller.
+fn elements(out: &[u8], size: usize) -> Result<usize> {
+    if size == 0 || !out.len().is_multiple_of(size) {
+        return argument(format!("{} bytes are no whole number of elements of {size} bytes", out.len()));
+    }
+    Ok(out.len() / size)
 }
 
 impl Attribute {
@@ -117,13 +129,13 @@ fn load(
 ) -> Result<Vec<Part>> {
     let mut arrays = vec![];
     for ask in asks {
-        let Some(column) = columns.get(ask.column) else { return crate::error::argument("there is no such column") };
+        let Some(column) = columns.get(ask.column) else { return argument("there is no such column") };
         let shape: Vec<usize> = shape.iter().copied().chain(column.shape()).collect();
         arrays.push(match (&column.item, ask.dtype) {
             (Item::Number(_), Some(dtype)) => Array::new(dtype, &shape)?,
             (Item::Number(number), None) => Array::new(number.dtype()?, &shape)?,
             (_, None) => Array::new(DType::UInt8, &[&shape[..], &[column.size]].concat())?,
-            _ => return crate::error::argument("only numbers can become another type"),
+            _ => return argument("only numbers can become another type"),
         });
     }
     let canvases: Vec<Canvas<'_>> = arrays.iter_mut().map(|array| Canvas::new(array.bytes_mut())).collect();

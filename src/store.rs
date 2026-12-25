@@ -86,6 +86,14 @@ impl<K: Eq + Hash, V> Kept<K, V> {
     }
 }
 
+/// What a structure is. In a damaged file, two of different kinds can be at the same place.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Kind {
+    Plain,
+    Node,
+    Checked(Option<[u8; 4]>),
+}
+
 pub struct Store {
     pub place: Place,
     size: u64,
@@ -98,8 +106,8 @@ pub struct Store {
     /// Another program has the file open to write, or ended without closing it.
     pub is_open_elsewhere: bool,
     blocks: Lock<Kept<u64, Arc<[u8]>>>,
-    /// Structures whose checksums were right.
-    structures: Lock<Kept<(u64, u64), Bytes>>,
+    /// Structures that were looked at and are right, by address, length and kind.
+    structures: Lock<Kept<(u64, u64, Kind), Bytes>>,
 }
 
 impl Store {
@@ -229,33 +237,44 @@ impl Store {
         if len <= BLOCK {
             return self.bytes(address, len);
         }
-        let known = self.structures.lock().map.get(&(address, len)).cloned();
-        if let Some(bytes) = known {
-            return Ok(bytes);
-        }
-        let bytes = self.bytes(address, len)?;
-        let gone = self.structures.lock().keep((address, len), bytes.clone(), len);
-        drop(gone);
-        Ok(bytes)
+        self.structure(address, len, Kind::Plain, || self.bytes(address, len))
+    }
+
+    /// The same for a node of an old B-tree, which has no checksum. `check` looks at it when it is read for the first
+    /// time.
+    pub fn node(&self, address: u64, len: u64, check: impl FnOnce(&[u8]) -> Result<()>) -> Result<Bytes> {
+        self.structure(address, len, Kind::Node, || {
+            let bytes = self.bytes(address, len)?;
+            check(&bytes)?;
+            Ok(bytes)
+        })
     }
 
     /// A structure that ends with a checksum, and may begin with a signature. The answer has neither.
     pub fn checked(&self, address: u64, len: u64, signature: Option<&[u8; 4]>) -> Result<Bytes> {
-        let known = self.structures.lock().map.get(&(address, len)).cloned();
+        self.structure(address, len, Kind::Checked(signature.copied()), || {
+            if len < 8 {
+                return damaged("a structure is too short");
+            }
+            let mut bytes = self.bytes(address, len)?;
+            if let Some(signature) = signature {
+                Cursor::new(&bytes).signature(signature)?;
+            }
+            check(&bytes)?;
+            bytes.range.end -= 4;
+            bytes.skip(if signature.is_some() { 4 } else { 0 });
+            Ok(bytes)
+        })
+    }
+
+    fn structure(&self, address: u64, len: u64, kind: Kind, read: impl FnOnce() -> Result<Bytes>) -> Result<Bytes> {
+        let key = (address, len, kind);
+        let known = self.structures.lock().map.get(&key).cloned();
         if let Some(bytes) = known {
             return Ok(bytes);
         }
-        if len < 8 {
-            return damaged("a structure is too short");
-        }
-        let mut bytes = self.bytes(address, len)?;
-        if let Some(signature) = signature {
-            Cursor::new(&bytes).signature(signature)?;
-        }
-        check(&bytes)?;
-        bytes.range.end -= 4;
-        bytes.skip(if signature.is_some() { 4 } else { 0 });
-        let gone = self.structures.lock().keep((address, len), bytes.clone(), len);
+        let bytes = read()?;
+        let gone = self.structures.lock().keep(key, bytes.clone(), len);
         drop(gone);
         Ok(bytes)
     }

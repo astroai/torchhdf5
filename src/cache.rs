@@ -17,12 +17,15 @@ pub struct Cache {
     kept: Lock<Kept>,
 }
 
+/// The address of a dataset, and that of its chunk. In a damaged file, two datasets can have the same chunk.
+pub type Key = (u64, u64);
+
 #[derive(Default)]
 struct Kept {
-    /// By address, with the time of the last use.
-    chunks: HashMap<u64, (u64, Arc<Buffer>)>,
-    /// The addresses, the one that was used last at the end.
-    order: BTreeMap<u64, u64>,
+    /// With the time of the last use.
+    chunks: HashMap<Key, (u64, Arc<Buffer>)>,
+    /// The chunk that was used last is at the end.
+    order: BTreeMap<u64, Key>,
     time: u64,
     bytes: usize,
 }
@@ -38,15 +41,15 @@ impl Cache {
         self.most > 0 && (chunks == 1 || chunks.saturating_mul(bytes) <= self.most / 2)
     }
 
-    pub fn get(&self, address: u64) -> Option<Arc<Buffer>> {
+    pub fn get(&self, key: Key) -> Option<Arc<Buffer>> {
         if self.most == 0 {
             return None;
         }
         let kept = &mut *self.kept.lock();
-        let (used, chunk) = kept.chunks.get_mut(&address)?;
+        let (used, chunk) = kept.chunks.get_mut(&key)?;
         kept.time += 1;
         kept.order.remove(&std::mem::replace(used, kept.time));
-        kept.order.insert(kept.time, address);
+        kept.order.insert(kept.time, key);
         Some(chunk.clone())
     }
 
@@ -57,8 +60,8 @@ impl Cache {
         {
             let kept = &mut *self.kept.lock();
             while kept.bytes + bytes > self.most
-                && let Some((_, address)) = kept.order.pop_first()
-                && let Some((_, chunk)) = kept.chunks.remove(&address)
+                && let Some((_, key)) = kept.order.pop_first()
+                && let Some((_, chunk)) = kept.chunks.remove(&key)
             {
                 kept.bytes -= chunk.bytes().len();
                 gone.push(chunk);
@@ -70,13 +73,13 @@ impl Cache {
         Ok(room)
     }
 
-    pub fn keep(&self, address: u64, chunk: Arc<Buffer>) {
+    pub fn keep(&self, key: Key, chunk: Arc<Buffer>) {
         let kept = &mut *self.kept.lock();
         kept.time += 1;
         let bytes = chunk.bytes().len();
-        if let Entry::Vacant(entry) = kept.chunks.entry(address) {
+        if let Entry::Vacant(entry) = kept.chunks.entry(key) {
             entry.insert((kept.time, chunk));
-            kept.order.insert(kept.time, address);
+            kept.order.insert(kept.time, key);
             kept.bytes += bytes;
         }
     }

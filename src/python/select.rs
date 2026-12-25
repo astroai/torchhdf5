@@ -183,9 +183,8 @@ pub fn crops(starts: &Bound<'_, PyAny>, sizes: &[usize], lengths: &[u64]) -> PyR
     let mut shape = vec![rows.len()];
     shape.extend(sizes);
     shape.extend(lengths[axes..].iter().map(|&length| length as usize));
-    let count: usize = shape[1..].iter().product();
     let mut requests = vec![];
-    for (i, row) in rows.iter().enumerate() {
+    for row in &rows {
         if row.len() != axes {
             return Err(PyValueError::new_err("all rows of starts have the same length"));
         }
@@ -205,7 +204,7 @@ pub fn crops(starts: &Bound<'_, PyAny>, sizes: &[usize], lengths: &[u64]) -> PyR
                 }
             });
         }
-        requests.push(Request { base: i * count, ..Request::new(picks) });
+        requests.push(Request::new(picks));
     }
     Ok(Selection { requests, shape, fields: vec![] })
 }

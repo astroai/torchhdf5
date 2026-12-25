@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use crate::cursor::{Cursor, Sizes};
 use crate::error::{Result, damaged, unsupported};
-use crate::read::{Axis, Request};
+use crate::read::{Axis, List, Request};
 use crate::store::check;
 
 /// Elements along one axis: blocks of `block` elements, which begin `stride` elements apart. None has no end.
@@ -228,7 +228,7 @@ fn overlap(wanted: &Axis, here: &Slab, source: &Slab, length: u64) -> (Axis, usi
         let first = here.start.saturating_sub(*start).div_ceil(*step);
         let end = here.start.saturating_add(count).saturating_sub(*start).div_ceil(*step).min(*wanted as u64);
         if first >= end {
-            return (Axis::List(vec![]), 0);
+            return (Axis::List(List(vec![])), 0);
         }
         let start = source.start + (start + first * step - here.start);
         return (Axis::Range { start, step: *step, count: (end - first) as usize }, first as usize);
@@ -240,7 +240,7 @@ fn overlap(wanted: &Axis, here: &Slab, source: &Slab, length: u64) -> (Axis, usi
         }
         Axis::List(list) => list.iter().filter_map(|&(element, place)| Some((find(element)?, place))).collect(),
     };
-    (Axis::List(list), 0)
+    (Axis::List(List(list)), 0)
 }
 
 impl Slab {
@@ -516,12 +516,12 @@ mod tests {
             let source = Slab { start: 2, stride: 9, count: Some(1), block: Some(9) };
             for length in [0, 2, 3, 8, 11, 40] {
                 let range = Axis::Range { start, step, count };
-                let list = Axis::List((0..count).map(|i| (start + i as u64 * step, i)).collect());
+                let list = Axis::List(List((0..count).map(|i| (start + i as u64 * step, i)).collect()));
                 let spread = |(axis, first): (Axis, usize)| match axis {
                     Axis::Range { start, step, count } => {
                         (0..count).map(|i| (start + i as u64 * step, first + i)).collect::<Vec<_>>()
                     }
-                    Axis::List(list) => list,
+                    Axis::List(list) => list.0,
                 };
                 assert_eq!(
                     spread(overlap(&range, &here, &source, length)),
