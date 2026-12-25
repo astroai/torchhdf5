@@ -108,7 +108,7 @@ On storage that takes 20 milliseconds to answer, which a small program simulates
 | GOES-16: a whole image | 360 | 13,800 |
 | Fashion-MNIST: all images | 460 | 14,800 |
 | Fashion-MNIST: 200 random images | 210 | 3,900 |
-| Robomimic: all arrays, with `load()` | 730 | 10,700 |
+| Robomimic: all arrays, with `load()` | 510 | 10,700 |
 | one virtual dataset over 200 files | 230 | 4,300 |
 
 ## Files
