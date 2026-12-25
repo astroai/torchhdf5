@@ -118,6 +118,32 @@ mod tests {
         }
     }
 
+    /// `cargo +nightly miri test --lib canvas` looks for two threads that write to the same bytes.
+    #[test]
+    fn threads_take_every_other_column() {
+        let mut out = vec![0; 2 * 6 * 5];
+        let canvas = Canvas::new(&mut out);
+        std::thread::scope(|scope| {
+            for thread in 0..2 {
+                let canvas = &canvas;
+                scope.spawn(move || {
+                    let from = [thread as u8 + 1; 2 * 3 * 4];
+                    let [row, column] = [(4, 6, 12), (3, 2, 4)].map(|(count, from, to)| Stride { count, from, to });
+                    let one = Stride { count: 1, from: 0, to: 0 };
+                    // SAFETY: the other thread has the other columns, and nobody has the last row yet.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        canvas.scatter(&from, 2 * thread, 2, &[one, row, column]);
+                        canvas.part(48 + 6 * thread, 6).fill(9);
+                    }
+                });
+            }
+        });
+        let rows: Vec<_> = out.chunks(12).collect();
+        assert_eq!(rows[..4], [[1, 1, 2, 2, 1, 1, 2, 2, 1, 1, 2, 2]; 4]);
+        assert_eq!(rows[4], [9; 12]);
+    }
+
     #[test]
     #[should_panic(expected = "outside of the tensor")]
     fn a_piece_too_far() {
