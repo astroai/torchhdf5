@@ -17,7 +17,7 @@ use crate::layout::Layout;
 use crate::object::{Header, kind};
 use crate::read::{Elements, Storage, read};
 use crate::request::{Axis, Request};
-use crate::slow::{Timed, WINDOW};
+use crate::slow::{Timed, WINDOW, is_slow, wait_for_all};
 use crate::space::Space;
 use crate::store::Place;
 use crate::virtuals::{Mapping, Selection, are_apart};
@@ -367,7 +367,7 @@ impl Dataset {
     pub(crate) fn prepare(&self) {
         let (about, store) = (&*self.about, &self.file.store);
         if let (Outside::Nothing, Layout::Contiguous(Some(address))) = (&about.outside, &about.layout)
-            && store.is_waiting()
+            && is_slow()
             && let Ok(start) = store.position(*address, about.bytes())
         {
             store.source().prepare(start..start + about.bytes().min(WINDOW));
@@ -429,12 +429,14 @@ impl Dataset {
         threads: Option<usize>,
     ) -> Result<()> {
         // Which parts of the other datasets are needed.
+        let is_needed = |mapping: &&Mapping| {
+            mapping.here != Selection::Nothing && requests.iter().any(|request| mapping.touches(request))
+        };
+        let needed_ones: Vec<&Mapping> = mappings.iter().filter(is_needed).collect();
+        let sources = self.file.each(needed_ones.len(), |i| open(&self.file, needed_ones[i]))?;
         let mut parts: Vec<(Dataset, Vec<Request>)> = vec![];
-        for mapping in mappings.iter().filter(|mapping| mapping.here != Selection::Nothing) {
-            if !requests.iter().any(|request| mapping.touches(request)) {
-                continue;
-            }
-            let Some(source) = open(&self.file, mapping)? else { continue };
+        for (mapping, source) in needed_ones.into_iter().zip(sources) {
+            let Some(source) = source else { continue };
             let mut needed = vec![];
             for request in requests {
                 needed.extend(mapping.requests(request, self.about.shape(), source.about.shape())?);
@@ -459,10 +461,14 @@ impl Dataset {
                 .iter()
                 .try_for_each(|(source, needed, asks)| source.read(needed, asks, canvases, Some(threads)));
         }
-        pool::try_run(jobs.len(), threads, |i| {
+        let read = |i: usize| {
             let (source, needed, asks) = &jobs[i];
             source.read(needed, asks, canvases, Some(1))
-        })
+        };
+        if self.file.store.is_waiting() {
+            return wait_for_all(jobs.len(), read).map(drop);
+        }
+        pool::try_run(jobs.len(), threads, read)
     }
 
     /// The same columns as in another dataset, with the types that they have there.

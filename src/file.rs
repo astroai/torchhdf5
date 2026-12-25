@@ -147,7 +147,7 @@ impl File {
     }
 
     /// Calls `work` with every number below `n`, and at the same time if it has to wait for the file.
-    fn each<T: Send>(&self, n: usize, work: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
+    pub(crate) fn each<T: Send>(&self, n: usize, work: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
         if self.store.is_waiting() { wait_for_all(n, work) } else { (0..n).map(work).collect() }
     }
 

@@ -10,7 +10,7 @@ use bolide_base::lock::Lock;
 
 use crate::cursor::{Cursor, Sizes, is_right};
 use crate::error::{Result, damaged, unsupported};
-use crate::slow::{Timed, is_slow};
+use crate::slow::{Timed, is_slow, is_very_slow};
 
 /// Structures are small and lie close together, so they are read in blocks of this size, which stay in memory.
 const BLOCK: u64 = 16 << 10;
@@ -191,7 +191,7 @@ impl Store {
 
     /// Whether every read costs a wait at the moment, so that many threads should wait at the same time.
     pub fn is_waiting(&self) -> bool {
-        matches!(self.place, Place::Far(_)) || is_slow()
+        matches!(self.place, Place::Far(_)) || is_very_slow()
     }
 
     /// How many bytes there are from address 0 on.

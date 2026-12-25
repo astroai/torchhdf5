@@ -30,19 +30,36 @@ const MOST_WAITING: usize = 24;
 /// How long others count as slow after a slow read, in milliseconds.
 const WHILE: u64 = 2000;
 
-/// Until when, in milliseconds of `now`. All files share it, because asking for bytes that are there costs nearly
-/// nothing.
+/// A read that takes longer than this is slow, apart from half a nanosecond for each byte. A disk nearby has such reads
+/// as well, and asking for bytes that are there costs nearly nothing.
+const SLOW: Duration = Duration::from_micros(50);
+/// After a read that takes as long as this, it is worth to have many threads that wait.
+const VERY_SLOW: Duration = Duration::from_millis(1);
+/// A call that is quicker than this did not wait for anything.
+const QUICK: Duration = Duration::from_micros(300);
+
+/// Until when reads are slow and very slow, in milliseconds of `now`. All files share it, because it is only a hint.
 static SLOW_UNTIL: AtomicU64 = AtomicU64::new(0);
+static VERY_SLOW_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 fn now() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+fn is_before(until: &AtomicU64) -> bool {
+    let until = until.load(Ordering::Relaxed);
+    until > 0 && now() < until
+}
+
 /// Whether somebody had to wait for a file lately.
 pub fn is_slow() -> bool {
-    let until = SLOW_UNTIL.load(Ordering::Relaxed);
-    until > 0 && now() < until
+    is_before(&SLOW_UNTIL)
+}
+
+/// Whether that took so long that many threads should wait at the same time.
+pub fn is_very_slow() -> bool {
+    is_before(&VERY_SLOW_UNTIL)
 }
 
 /// A source that notes when a read takes longer than to copy the bytes from the memory of the system.
@@ -56,8 +73,12 @@ impl<S: Source> Source for Timed<S> {
     fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
         let start = Instant::now();
         self.0.read_at(out, at)?;
-        if start.elapsed() > Duration::from_nanos(50_000 + out.len() as u64 / 2) {
+        let waited = start.elapsed().saturating_sub(Duration::from_nanos(out.len() as u64 / 2));
+        if waited > SLOW {
             SLOW_UNTIL.store(now() + WHILE, Ordering::Relaxed);
+        }
+        if waited > VERY_SLOW {
+            VERY_SLOW_UNTIL.store(now() + WHILE, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -81,10 +102,18 @@ impl<S: Source> Source for Timed<S> {
     }
 }
 
-/// Calls `work` with every number below `n`, on many threads, because all that they do is to wait for the source. The
-/// answers are in order, and an error is the one of the first call that failed.
+/// Calls `work` with every number below `n`, on many threads as soon as one call takes a while, because all that they do
+/// is to wait for the source. The answers are in order, and an error is the one of the first call that failed.
 pub fn wait_for_all<T: Send>(n: usize, work: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
-    let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let mut found = vec![];
+    while found.len() < n {
+        let start = Instant::now();
+        found.push(work(found.len())?);
+        if start.elapsed() > QUICK {
+            break;
+        }
+    }
+    let (next, failed) = (AtomicUsize::new(found.len()), AtomicBool::new(false));
     let some = || {
         let mut answers = vec![];
         while !failed.load(Ordering::Relaxed) {
@@ -100,8 +129,9 @@ pub fn wait_for_all<T: Send>(n: usize, work: impl Fn(usize) -> Result<T> + Sync)
     };
     let mut answers = thread::scope(|scope| {
         // Without more threads, there are fewer answers at the same time.
-        let threads: Vec<_> =
-            (1..n.min(MOST_WAITING)).map_while(|_| thread::Builder::new().spawn_scoped(scope, some).ok()).collect();
+        let threads: Vec<_> = (1..(n - found.len()).min(MOST_WAITING))
+            .map_while(|_| thread::Builder::new().spawn_scoped(scope, some).ok())
+            .collect();
         let mut answers = some();
         for thread in threads {
             answers.extend(thread.join().unwrap_or_else(|panic| resume_unwind(panic)));
@@ -109,7 +139,10 @@ pub fn wait_for_all<T: Send>(n: usize, work: impl Fn(usize) -> Result<T> + Sync)
         answers
     });
     answers.sort_unstable_by_key(|answer| answer.0);
-    answers.into_iter().map(|answer| answer.1).collect()
+    for (_, answer) in answers {
+        found.push(answer?);
+    }
+    Ok(found)
 }
 
 /// Calls `work` for ranges, which come in order. Those that are close together become one.
@@ -202,10 +235,10 @@ mod tests {
     /// A file on a disk that takes 5 milliseconds to answer, in pages, as the memory of the system has them.
     struct Distant {
         bytes: Vec<u8>,
-        /// When each page is here, or was asked for.
+        /// When each page is here, or None if nobody has asked for it.
         pages: Mutex<Vec<Option<Instant>>>,
-        /// How often somebody had to wait.
-        waits: AtomicUsize,
+        /// How many reads wanted something that nobody had asked for before. Each of them is a wait of its own.
+        surprises: AtomicUsize,
     }
 
     const PAGE: usize = 4096;
@@ -214,20 +247,25 @@ mod tests {
         fn new(path: &PathBuf) -> Arc<Self> {
             let bytes = std::fs::read(path).unwrap();
             let pages = Mutex::new(vec![None; bytes.len().div_ceil(PAGE)]);
-            Arc::new(Self { bytes, pages, waits: AtomicUsize::new(0) })
+            Arc::new(Self { bytes, pages, surprises: AtomicUsize::new(0) })
         }
 
-        fn ask(&self, range: Range<u64>) -> Option<Instant> {
+        /// The answer is when the last page is here, and whether somebody asked for all of them before.
+        fn ask(&self, range: &Range<u64>) -> (Option<Instant>, bool) {
             let soon = Instant::now() + Duration::from_millis(5);
-            let pages = range.start as usize / PAGE..(range.end as usize).div_ceil(PAGE);
-            self.pages.lock().unwrap()[pages].iter_mut().map(|page| *page.get_or_insert(soon)).max()
+            let mut pages = self.pages.lock().unwrap();
+            let pages = &mut pages[range.start as usize / PAGE..(range.end as usize).div_ceil(PAGE)];
+            let was_asked = pages.iter().all(Option::is_some);
+            (pages.iter_mut().map(|page| *page.get_or_insert(soon)).max(), was_asked)
         }
 
-        fn wait(&self, until: Option<Instant>) {
-            let left = until.map_or(Duration::ZERO, |until| until.saturating_duration_since(Instant::now()));
-            if !left.is_zero() {
-                self.waits.fetch_add(1, Ordering::Relaxed);
-                thread::sleep(left);
+        fn read(&self, ranges: &[Range<u64>]) {
+            let answers: Vec<_> = ranges.iter().map(|range| self.ask(range)).collect();
+            if answers.iter().any(|answer| !answer.1) {
+                self.surprises.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(until) = answers.iter().filter_map(|answer| answer.0).max() {
+                thread::sleep(until.saturating_duration_since(Instant::now()));
             }
         }
     }
@@ -238,20 +276,21 @@ mod tests {
         }
 
         fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
-            self.wait(self.ask(at..at + out.len() as u64));
+            let range = at..at + out.len() as u64;
+            self.read(std::slice::from_ref(&range));
             out.copy_from_slice(&self.bytes[at as usize..][..out.len()]);
             Ok(())
         }
 
         fn prepare(&self, range: Range<u64>) {
             assert!(range.end <= self.size() && range.end - range.start <= QUESTION, "{range:?} of {}", self.size());
-            self.ask(range);
+            self.ask(&range);
         }
     }
 
     impl Remote for Distant {
         fn read_many(&self, ranges: &[Range<u64>]) -> Result<Vec<Vec<u8>>> {
-            self.wait(ranges.iter().filter_map(|range| self.ask(range.clone())).max());
+            self.read(ranges);
             Ok(ranges.iter().map(|range| self.bytes[range.start as usize..range.end as usize].to_vec()).collect())
         }
     }
@@ -284,16 +323,17 @@ mod tests {
 
     #[test]
     fn many_questions_are_one_wait() {
+        /// The threads may begin with one each, and structures lead to others.
+        const MOST: usize = 8;
         let (path, numbers) = file("waits");
         for is_far in [false, true] {
-            // How long one after the other would take depends on nothing but the number of waits.
-            let check = |most: usize, work: &dyn Fn(&Arc<File>)| {
+            let check = |work: &dyn Fn(&Arc<File>)| {
                 let source = Distant::new(&path);
                 let place = if is_far { Place::Far(source.clone()) } else { Place::Near(source.clone()) };
                 let file = File::new(place, None, Options::default()).unwrap();
                 work(&file);
-                let waits = source.waits.load(Ordering::Relaxed);
-                assert!(waits <= most, "{waits} waits, and {most} are enough. Far away: {is_far}");
+                let waits = source.surprises.load(Ordering::Relaxed);
+                assert!(waits <= MOST, "{waits} waits, and {MOST} are enough. Far away: {is_far}");
             };
             let open = |file: &Arc<File>, name: &str| match file.root().get(name).unwrap() {
                 Some(crate::Object::Dataset(dataset)) => dataset,
@@ -306,8 +346,8 @@ mod tests {
                 out
             };
             for name in ["chunks", "flat"] {
-                check(24, &|file| assert!(read(file, name, whole(&[4096, 4096])) == numbers));
-                check(24, &|file| {
+                check(&|file| assert!(read(file, name, whole(&[4096, 4096])) == numbers));
+                check(&|file| {
                     let rows: Vec<u64> = (0..200).map(|i| i * 1009 % 4096).collect();
                     let request = crate::Request::new(vec![
                         crate::Axis::of(&rows),
@@ -318,12 +358,12 @@ mod tests {
                     assert!(read(file, name, request) == expected);
                 });
             }
-            check(24, &|file| {
+            check(&|file| {
                 let parts = open(file, "texts").load_all().unwrap();
                 let crate::Values::Texts(texts) = &parts[0].values else { panic!() };
                 assert!(texts.iter().enumerate().all(|(i, text)| text.len() == i % 700));
             });
-            check(120, &|file| {
+            check(&|file| {
                 let datasets: Vec<_> = file
                     .root()
                     .walk()
@@ -343,6 +383,18 @@ mod tests {
     #[test]
     fn answers_are_in_order_and_the_first_error_counts() {
         assert_eq!(wait_for_all(1000, Ok).unwrap(), (0..1000).collect::<Vec<_>>());
+        // All but the first 7 calls wait for each other, which only many threads can do.
+        let many = std::sync::Barrier::new(MOST_WAITING);
+        let wait = |i| {
+            match i {
+                6 => thread::sleep(2 * QUICK),
+                7.. => drop(many.wait()),
+                _ => {}
+            }
+            Ok(i)
+        };
+        let n = 7 + 5 * MOST_WAITING;
+        assert_eq!(wait_for_all(n, wait).unwrap(), (0..n).collect::<Vec<_>>());
         assert!(wait_for_all(0, Ok).unwrap().is_empty());
         let failed = wait_for_all(1000, |i| if i % 100 == 7 { crate::error::damaged(format!("{i}")) } else { Ok(i) });
         assert!(failed.unwrap_err().to_string().contains('7'));
