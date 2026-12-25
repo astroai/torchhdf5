@@ -193,11 +193,8 @@ fn shaped<'py>(
         let Some((&length, inner)) = shape.split_first() else {
             return things.next().unwrap_or_else(|| Ok(py.None().into_bound(py)));
         };
-        let list = PyList::empty(py);
-        for _ in 0..length {
-            list.append(build(py, things, inner)?)?;
-        }
-        Ok(list.into_any())
+        let things = (0..length).map(|_| build(py, things, inner)).collect::<PyResult<Vec<_>>>()?;
+        Ok(PyList::new(py, things)?.into_any())
     }
     build(py, &mut things, shape)
 }

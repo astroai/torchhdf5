@@ -10,7 +10,7 @@ use bolide_base::{Source, pool};
 use torchhdf5_codecs::Buffer;
 
 use crate::cache::Cache;
-use crate::canvas::Canvas;
+use crate::canvas::{Canvas, Stride};
 use crate::columns::Want;
 use crate::error::{Result, argument, damaged};
 use crate::filters::{Pipeline, Room};
@@ -26,6 +26,8 @@ const GAP: u64 = 8 << 10;
 const FAR_GAP: u64 = 128 << 10;
 /// Rows are read at once up to so many bytes, which still fit into a cache.
 const AT_ONCE: u64 = 512 << 10;
+/// Rows with fewer elements than this are converted together.
+const FEW: usize = 64;
 /// Rows of so many bytes go right into the tensor.
 const LONG: usize = 16 << 10;
 /// A thread is worth waking for so many bytes of the tensor.
@@ -197,6 +199,13 @@ struct Desk {
     ahead: Buffer,
     chunk: Buffer,
     gather: Vec<u8>,
+    converted: Buffer,
+}
+
+/// The part of it that takes elements out of their chunk.
+struct Unpack<'a> {
+    gather: &'a mut Vec<u8>,
+    converted: &'a mut Buffer,
 }
 
 thread_local! {
@@ -214,7 +223,7 @@ const KEPT: usize = 16 << 20;
 fn with_desk<T>(work: impl FnOnce(&mut Desk) -> T) -> T {
     DESK.with_borrow_mut(|desk| {
         let answer = work(desk);
-        for buffer in [&mut desk.packed, &mut desk.ahead, &mut desk.chunk] {
+        for buffer in [&mut desk.packed, &mut desk.ahead, &mut desk.chunk, &mut desk.converted] {
             buffer.shrink(KEPT);
         }
         desk.room.shrink(KEPT);
@@ -247,6 +256,16 @@ struct Row {
     step: usize,
     count: usize,
     to: usize,
+}
+
+/// Elements that are next to each other, and others like them.
+#[derive(Clone, Copy, Debug)]
+struct Pieces {
+    /// The first element, and its place.
+    from: usize,
+    to: usize,
+    len: usize,
+    strides: [Stride; 3],
 }
 
 /// A box of a chunk, and where it goes.
@@ -309,6 +328,54 @@ impl<'a> Patch<'a> {
             }
         }
         walk(&self.legs, Row { from: self.from, step: 1, count: 1, to: self.to }, work)
+    }
+
+    /// The elements of a row.
+    fn row(&self) -> usize {
+        match self.legs.last() {
+            Some(Leg::Even { count, to: 1, .. }) => *count,
+            _ => 1,
+        }
+    }
+
+    /// How many elements it has, and the number of the last one in the chunk.
+    fn extent(&self) -> (usize, usize) {
+        self.legs.iter().fold((1, self.from), |(all, last), leg| match leg {
+            Leg::Even { count, from, .. } => (all * count, last + (count - 1) * from),
+            Leg::List { list, start, from, .. } => {
+                let end = list.last().map_or(0, |(element, _)| (element - start) as usize);
+                (all * list.len(), last + end * from)
+            }
+        })
+    }
+
+    /// Splits it into pieces of elements that are next to each other, in the chunk and in the output. A piece has one
+    /// element if `is_long` says no to more.
+    fn boxes(&self, is_long: impl Fn(usize) -> bool, work: &mut dyn FnMut(Pieces)) {
+        fn walk(legs: &[Leg<'_>], pieces: Pieces, work: &mut dyn FnMut(Pieces)) {
+            let Some((leg, inner)) = legs.split_first() else { return work(pieces) };
+            let mut next = |from, to| {
+                walk(inner, Pieces { from: pieces.from + from, to: pieces.to + to, ..pieces }, work);
+            };
+            match *leg {
+                Leg::Even { count, from, to } => (0..count).for_each(|i| next(i * from, i * to)),
+                Leg::List { list, start, from, to } => {
+                    list.iter().for_each(|&(element, place)| next((element - start) as usize * from, place * to));
+                }
+            }
+        }
+        let (mut legs, mut len) = (&self.legs[..], 1);
+        if let [outer @ .., Leg::Even { count, from: 1, to: 1 }] = legs
+            && is_long(*count)
+        {
+            (legs, len) = (outer, *count);
+        }
+        let mut strides = [Stride { count: 1, from: 0, to: 0 }; 3];
+        for stride in strides.iter_mut().rev() {
+            let [outer @ .., Leg::Even { count, from, to }] = legs else { break };
+            (legs, *stride) = (outer, Stride { count: *count, from: *from, to: *to });
+        }
+        walk(legs, Pieces { from: self.from, to: self.to, len, strides }, work);
     }
 
     /// The only row, if all of it is one, without gaps in the chunk.
@@ -430,6 +497,42 @@ impl Job<'_> {
         Ok(())
     }
 
+    /// Copies a box out of the bytes of elements, of which the first one has this number.
+    fn unpack(&self, bytes: &[u8], first: usize, patch: &Patch<'_>, desk: &mut Unpack<'_>) -> Result<()> {
+        let size = self.size();
+        let (count, last) = patch.extent();
+        for (column, want) in self.wants.iter().enumerate() {
+            let mut bytes = &bytes[(patch.from - first) * size..=(last - first) * size + size - 1];
+            let (mut step, mut at) = (size, 0);
+            if let Some(start) = want.plain() {
+                at = start;
+            } else if patch.row() < FEW && count >= (last - patch.from).div_ceil(2) {
+                // One call for everything is faster than one for each short row.
+                let converted = desk.converted.sized((last - patch.from + 1) * want.size)?;
+                want.copy(bytes, size, converted, desk.gather)?;
+                (bytes, step) = (converted, want.size);
+            } else {
+                patch.rows(&mut |row| {
+                    let from = &bytes[(row.from - patch.from) * size..];
+                    want.copy(from, row.step * size, self.out(column, &row), desk.gather)
+                })?;
+                continue;
+            }
+            let is_long = |count: usize| step == want.size && matches!(count * step, 1 | 2 | 4 | 8 | 16..);
+            patch.boxes(is_long, &mut |Pieces { from, to, len, strides }| {
+                let strides =
+                    strides.map(|Stride { count, from, to }| Stride { count, from: from * step, to: to * want.size });
+                let from = &bytes[(from - patch.from) * step + at..];
+                // SAFETY: as in `out`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    self.canvases[column].scatter(from, to * want.size, len * want.size, &strides);
+                }
+            });
+        }
+        Ok(())
+    }
+
     /// Writes what stands for elements that nobody has written.
     fn fill(&self, patch: &Patch<'_>) -> Result<()> {
         let fill = self.elements.fill;
@@ -510,7 +613,21 @@ impl Job<'_> {
         {
             return direct(&row);
         }
-        let Desk { packed, gather, .. } = desk;
+        let Desk { packed, gather, converted, .. } = desk;
+        let (count, last) = patch.extent();
+        let span = (last + 1 - patch.from) as u64 * size;
+        if span <= AT_ONCE && count as u64 * size >= span / 2 && patch.row() * self.size() < LONG {
+            let range = base + patch.from as u64 * size..base + (last + 1) as u64 * size;
+            let bytes = match source.view(range.clone()) {
+                Some(bytes) => bytes,
+                None => {
+                    let packed = packed.sized(span as usize)?;
+                    source.read_at(packed, range.start)?;
+                    packed
+                }
+            };
+            return self.unpack(bytes, patch.from, patch, &mut Unpack { gather, converted });
+        }
         let mut rows: Vec<Row> = vec![];
         let mut flush = |rows: &mut Vec<Row>, end: u64| {
             let Some(first) = rows.first() else { return Ok(()) };
@@ -617,7 +734,15 @@ impl Job<'_> {
             found: &found,
             bytes: per_chunk,
         };
-        let threads = self.threads.min((tasks.len() * per_chunk as usize).div_ceil(FOR_A_THREAD));
+        // If a few chunks were decoded lately, probably all were, and only what is copied is work.
+        let few = tasks.iter().step_by(tasks.len() / 4 + 1);
+        let work = if decoder.cache.is_some() && few.into_iter().all(|task| decoder.known(task).is_some()) {
+            let elements: usize = requests.iter().map(|request| request.count()).sum();
+            elements * self.wants.iter().map(|want| want.size).sum::<usize>()
+        } else {
+            tasks.len() * per_chunk as usize
+        };
+        let threads = self.threads.min(work.div_ceil(FOR_A_THREAD)).max(1);
         let From::Far(remote) = &store.place else {
             let at_once = tasks.len().div_ceil(threads * 16).clamp(1, 256);
             return pool::try_run(tasks.len().div_ceil(at_once), threads, |batch| {
@@ -741,7 +866,7 @@ impl Chunked<'_> {
         if known.is_none() {
             self.pipeline.fits(place.len, place.mask, self.bytes)?;
         }
-        let Desk { room, packed, chunk, gather, .. } = desk;
+        let Desk { room, packed, chunk, gather, converted, .. } = desk;
         let mut decode = |out: &mut [u8]| {
             let range = start..start + place.len;
             let bytes = match source.view(range) {
@@ -778,7 +903,7 @@ impl Chunked<'_> {
             chunk
         };
         for patch in patches() {
-            patch.rows(&mut |row| self.job.copy(bytes, 0, &row, gather))?;
+            self.job.unpack(bytes, 0, patch, &mut Unpack { gather, converted })?;
         }
         if let (Some(cache), Some(decoded)) = (self.cache, decoded) {
             cache.keep((self.owner, place.address), decoded.into());

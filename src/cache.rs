@@ -38,7 +38,7 @@ impl Cache {
     /// Whether so many bytes may stay, all of which one call decodes. One chunk always may, because otherwise each row
     /// of it would mean to decode it again.
     pub fn has_room(&self, chunks: usize, bytes: usize) -> bool {
-        self.most > 0 && (chunks == 1 || chunks.saturating_mul(bytes) <= self.most / 2)
+        self.most > 0 && (chunks == 1 || chunks.saturating_mul(bytes) <= self.most)
     }
 
     pub fn get(&self, key: Key) -> Option<Arc<Buffer>> {

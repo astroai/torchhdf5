@@ -35,5 +35,5 @@ pub use link::{Link, Target};
 pub use read::{Axis, List, Request};
 pub use space::Space;
 pub use store::{Place, Remote};
-pub use values::{Part, Pointer, Values};
+pub use values::{Part, Pointer, Texts, Values};
 pub use virtuals::boxes;

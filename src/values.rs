@@ -17,8 +17,7 @@ use crate::store::Store;
 
 pub enum Values {
     Numbers(Array),
-    /// Mostly UTF-8, but nobody checks what a program writes.
-    Texts(Vec<Vec<u8>>),
+    Texts(Texts),
     /// Lists of different lengths, one after the other. List `i` goes from offset `i` to offset `i + 1`.
     Lists {
         offsets: Vec<i64>,
@@ -26,6 +25,39 @@ pub enum Values {
     },
     /// Addresses of objects, for [`crate::File::at`]. None leads nowhere.
     References(Vec<Option<Pointer>>),
+}
+
+/// Many texts, one after the other in memory. Mostly they are UTF-8, but nobody checks what a program writes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Texts {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl Texts {
+    fn push(&mut self, text: &[u8]) -> Result<()> {
+        append(&mut self.bytes, text)?;
+        self.ends.push(self.bytes.len());
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    pub fn get(&self, i: usize) -> Option<&[u8]> {
+        let start = if i == 0 { 0 } else { *self.ends.get(i - 1)? };
+        self.bytes.get(start..*self.ends.get(i)?)
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| &self.bytes[std::mem::replace(&mut start, end)..end])
+    }
 }
 
 /// The values of one column.
@@ -160,14 +192,18 @@ fn resolve(store: &Store, item: &Item, size: usize, data: &[u8]) -> Result<Value
     let slots = data.chunks_exact(size);
     match item {
         Item::Number(_) => Err(Error::Internal("numbers are where they are".into())),
-        Item::Text(padding) => Ok(Values::Texts(slots.map(|text| trim(text, *padding).to_vec()).collect())),
+        Item::Text(padding) => {
+            let mut texts = Texts::default();
+            slots.into_iter().try_for_each(|text| texts.push(trim(text, *padding)))?;
+            Ok(Values::Texts(texts))
+        }
         Item::LongText => {
-            let texts = slots.map(|slot| {
-                let mut out = vec![];
-                follow(store, &mut heaps, slot, 1, &mut out)?;
-                Ok(out)
-            });
-            Ok(Values::Texts(texts.collect::<Result<_>>()?))
+            let mut texts = Texts::default();
+            for slot in slots {
+                follow(store, &mut heaps, slot, 1, &mut texts.bytes)?;
+                texts.ends.push(texts.bytes.len());
+            }
+            Ok(Values::Texts(texts))
         }
         Item::List(base) => {
             let (mut offsets, mut bytes) = (vec![0], vec![]);
@@ -219,14 +255,16 @@ fn follow(store: &Store, heaps: &mut GlobalHeaps, slot: &[u8], size: usize, out:
     let heap = heaps.get(store, heap)?;
     let object = heap.get(index)?;
     match count.checked_mul(size).and_then(|len| object.get(..len)) {
-        Some(bytes) => {
-            let no_room = |_| Error::Memory("there is no room for all lists".into());
-            out.try_reserve(bytes.len()).map_err(no_room)?;
-            out.extend_from_slice(bytes);
-            Ok(())
-        }
+        Some(bytes) => append(out, bytes),
         None => damaged("a list is longer than its place in the heap"),
     }
+}
+
+/// In a damaged file, many slots can lead to the same long list.
+fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+    out.try_reserve(bytes.len()).map_err(|_| Error::Memory("there is no room for all lists and texts".into()))?;
+    out.extend_from_slice(bytes);
+    Ok(())
 }
 
 fn trim(text: &[u8], padding: Padding) -> &[u8] {
@@ -239,5 +277,22 @@ fn trim(text: &[u8], padding: Padding) -> &[u8] {
             // Nobody has written this one, although spaces should be there.
             &text[..cut(text, 0)]
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_texts() {
+        let mut texts = Texts::default();
+        assert!(texts.is_empty() && texts.get(0).is_none());
+        for text in ["one", "", "two"] {
+            texts.push(text.as_bytes()).unwrap();
+        }
+        assert_eq!(texts.iter().collect::<Vec<_>>(), [&b"one"[..], b"", b"two"]);
+        assert_eq!((texts.len(), texts.get(1), texts.get(2)), (3, Some(&b""[..]), Some(&b"two"[..])));
+        assert_eq!(texts.get(3), None);
     }
 }

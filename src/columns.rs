@@ -210,6 +210,11 @@ impl Want {
         self.run == element && self.converter.is_none_or(|converter| converter.is_in_place())
     }
 
+    /// Where its bytes begin in an element, if they go to the output as they are.
+    pub fn plain(&self) -> Option<usize> {
+        (self.axes.is_empty() && self.converter.is_none_or(|converter| converter.is_copy())).then_some(self.at)
+    }
+
     pub fn finish(&self, out: &mut [u8]) {
         if let Some(converter) = &self.converter {
             converter.finish(out);
