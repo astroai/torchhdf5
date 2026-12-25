@@ -1,7 +1,7 @@
 //! A file that nobody sees before it is complete.
 
 use std::fs::{self, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -16,12 +16,17 @@ pub struct Sink {
     replace: bool,
     /// Where the next structure can begin.
     end: u64,
+    /// Something went wrong in the middle of a dataset, so the file must not get its name.
+    pub is_broken: bool,
     is_done: bool,
 }
 
 impl Sink {
     pub fn create(path: &Path, replace: bool) -> Result<Self> {
         static NUMBER: AtomicU64 = AtomicU64::new(0);
+        // A link stays, and leads to the new file.
+        let real = if replace { fs::canonicalize(path).ok() } else { None };
+        let path = real.as_deref().unwrap_or(path);
         let Some(name) = path.file_name() else {
             return Err(Error::Argument(format!("{} is no name for a file", path.display())));
         };
@@ -29,12 +34,16 @@ impl Sink {
         let part = path.with_file_name(format!(".{}.{}-{number}.part", name.to_string_lossy(), std::process::id()));
         let file = OpenOptions::new().write(true).create_new(true).open(&part);
         let file = file.map_err(|error| Error::io(path, &error))?;
-        let sink = Self { file, path: path.into(), part, replace, end: 0, is_done: false };
+        let sink = Self { file, path: path.into(), part, replace, end: 0, is_broken: false, is_done: false };
         sink.check()?;
         Ok(sink)
     }
 
-    fn check(&self) -> Result<()> {
+    /// Whether it can get its name.
+    pub fn check(&self) -> Result<()> {
+        if self.is_broken {
+            return Err(Error::File(format!("{} is not complete, because of an earlier error", self.path.display())));
+        }
         if self.path.is_dir() {
             return Err(Error::Argument(format!("{} is a folder", self.path.display())));
         }
@@ -58,6 +67,7 @@ impl Sink {
     pub fn write_at(&mut self, bytes: &[u8], at: u64) -> Result<()> {
         let file = &mut self.file;
         let done = file.seek(SeekFrom::Start(at)).and_then(|_| file.write_all(bytes));
+        self.is_broken |= done.is_err();
         done.map_err(|error| Error::io(&self.path, &error))
     }
 
@@ -76,10 +86,27 @@ impl Sink {
     /// Gives the file its name.
     pub fn finish(mut self) -> Result<()> {
         self.check()?;
-        let done = self.file.set_len(self.end).and_then(|()| fs::rename(&self.part, &self.path));
-        done.map_err(|error| Error::io(&self.path, &error))?;
+        self.rename().map_err(|error| Error::io(&self.path, &error))?;
         self.is_done = true;
         Ok(())
+    }
+
+    fn rename(&self) -> io::Result<()> {
+        self.file.set_len(self.end)?;
+        if self.replace {
+            if self.path.exists() {
+                // The old file must not go before the new one is safe on the disk.
+                self.file.sync_all()?;
+            }
+            return fs::rename(&self.part, &self.path);
+        }
+        // Unlike a new name, a second name never takes the place of a file that somebody has made meanwhile.
+        match fs::hard_link(&self.part, &self.path) {
+            Ok(()) => fs::remove_file(&self.part),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
+            // Some disks know no second names.
+            Err(_) => fs::rename(&self.part, &self.path),
+        }
     }
 }
 

@@ -130,6 +130,8 @@ impl Dataset {
 /// Datasets with fewer bytes than this are read at the same time, and larger ones one after the other, each with all
 /// threads.
 const SMALL: u64 = 1 << 20;
+/// The same where every read costs a wait.
+const SMALL_AND_SLOW: u64 = 4 << 20;
 /// So many of them are asked for at once if their files take a while to answer.
 const MOST_AT_ONCE: usize = 256;
 
@@ -139,7 +141,8 @@ pub fn load_many(datasets: &[Dataset], threads: Option<usize>) -> Result<Vec<Vec
     let mut found: Vec<Vec<Part>> = datasets.iter().map(|_| vec![]).collect();
     let (mut small, mut large) = (vec![], vec![]);
     for (place, dataset) in found.iter_mut().zip(datasets) {
-        if dataset.about.bytes() < SMALL { &mut small } else { &mut large }.push((place, dataset));
+        let most = if dataset.file.store.is_waiting() { SMALL_AND_SLOW } else { SMALL };
+        if dataset.about.bytes() < most { &mut small } else { &mut large }.push((place, dataset));
     }
     for some in small.chunks_mut(MOST_AT_ONCE) {
         some.iter().for_each(|(_, dataset)| dataset.prepare());

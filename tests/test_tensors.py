@@ -331,6 +331,10 @@ def test_files_that_python_reads(path):
         same(file["cube"][[3, 1], 5:9], truth["cube"][[1, 3], 5:9][::-1])
         same(file["images"][...], truth["images"][...])
         assert file["names"][3] == "name 3" and file.attrs["unit"] == "m"
+        # From several threads at once, if it takes a while.
+        everything = file.load()
+        assert list(everything) == [name for name, _ in file.walk()]
+        same(everything["images"], truth["images"][...])
     again = pickle.loads(pickle.dumps(h5.File("memory://far/file.h5")["flat"]))
     same(again[...], truth["flat"][...])
 

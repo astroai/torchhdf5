@@ -148,7 +148,10 @@ impl Writer {
         if let Body::Dataset(dataset) = &mut self.objects[id].body
             && let (Storage::Chunked(chunks), Some(known)) = (&mut dataset.storage, &mut dataset.shape)
         {
-            chunks.add(&mut self.sink, &bytes, shape[0], self.threads)?;
+            let added = chunks.add(&mut self.sink, &bytes, shape[0], self.threads);
+            // Some of the rows can be there already.
+            self.sink.is_broken |= added.is_err();
+            added?;
             known[0] += shape[0];
         }
         Ok(())
@@ -180,6 +183,7 @@ impl Writer {
 
     /// Completes the file, and gives it its name.
     pub fn finish(mut self) -> Result<()> {
+        self.sink.check()?;
         // What is in a group comes behind it, so its address is known when the group needs it.
         let mut addresses = vec![0; self.objects.len()];
         for (id, object) in std::mem::take(&mut self.objects).into_iter().enumerate().rev() {

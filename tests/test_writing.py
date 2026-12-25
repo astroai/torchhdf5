@@ -1,7 +1,11 @@
 """Files that this library writes, read by h5py and by this library."""
 
+import io
 import os
 import random
+import subprocess
+import sys
+import time
 
 import h5py
 import hdf5plugin  # noqa: F401
@@ -164,6 +168,15 @@ def test_load(tmp_path):
     check(h5.load(path, threads=1), data)
     file = h5.File(path)
     check(file["deep"].load(), data["deep"])
+
+    class Slow(io.BytesIO):
+        """Python has to give its lock to the threads that wait for this."""
+
+        def read(self, size=-1):
+            time.sleep(0.001)
+            return super().read(size)
+
+    check(h5.load(Slow(path.read_bytes())), data)
     found = h5.File(path, "jax")["many"].load()
     assert isinstance(found["7"], jax.Array) and found["7"].shape == (7,)
     order = [name for name, _ in file.walk()]
@@ -304,6 +317,40 @@ def test_a_file_that_nobody_wants(tmp_path):
         h5.Writer(tmp_path / "nowhere" / "file.h5")
     with pytest.raises(ValueError, match="folder"):
         h5.Writer(tmp_path, replace=True)
+
+
+def test_a_link_to_a_file_stays(tmp_path):
+    (tmp_path / "folder").mkdir()
+    h5.save(tmp_path / "folder/real.h5", {"x": 1})
+    (tmp_path / "link.h5").symlink_to("folder/real.h5")
+    h5.save(tmp_path / "link.h5", {"x": 2}, replace=True)
+    assert (tmp_path / "link.h5").is_symlink() and h5.load(tmp_path / "folder/real.h5") == {"x": 2}
+    assert os.listdir(tmp_path / "folder") == ["real.h5"]
+
+
+def test_a_full_disk(tmp_path):
+    """After an error in the middle of a dataset, the file never gets its name."""
+    program = """
+import resource, signal, sys, torch, torchhdf5 as h5
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 20, 1 << 20))
+file = h5.Writer(sys.argv[1])
+errors = 0
+for _ in range(4):
+    try:
+        file.append("x", torch.rand(100_000), chunks=1000)
+    except OSError:
+        errors += 1
+assert errors == 2, errors
+try:
+    file.close()
+except OSError as error:
+    assert "not complete" in str(error)
+else:
+    raise AssertionError("it is complete")
+"""
+    subprocess.run([sys.executable, "-c", program, tmp_path / "file.h5"], check=True)
+    assert os.listdir(tmp_path) == []
 
 
 def test_the_same_bytes(tmp_path):
