@@ -10,6 +10,7 @@ sys.path.insert(0, str(HERE.parent / "tests"))
 
 import h5py  # noqa: E402
 import numpy as np  # noqa: E402
+
 from files import filters  # noqa: E402
 
 LARGEST = 32 << 10

@@ -156,6 +156,7 @@ impl Pipeline {
                 id::DEFLATE => most.saturating_mul(1032),
                 id::LZF => most.saturating_mul(88),
                 id::LZ4 => most.saturating_mul(255),
+                id::ZSTD => most.saturating_mul(1 << 16),
                 _ => return Ok(()),
             }
         }
