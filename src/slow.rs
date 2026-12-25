@@ -5,7 +5,7 @@
 use std::ops::Range;
 use std::panic::resume_unwind;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,39 +27,98 @@ const GAP: u64 = 256 << 10;
 const QUESTION: u64 = 128 << 10;
 /// So many threads wait at the same time, however few processors there are.
 const MOST_WAITING: usize = 24;
-/// How long others count as slow after a slow read, in milliseconds.
+/// So many reads count as slow after one that was, and for so many milliseconds after two that were very slow.
+const AFTER: i32 = 64;
 const WHILE: u64 = 2000;
 
 /// A read that takes longer than this is slow, apart from half a nanosecond for each byte. A disk nearby has such reads
-/// as well, and asking for bytes that are there costs nearly nothing.
+/// as well. Questions about bytes that are there cost up to a third of the time to list a file, so they end soon.
 const SLOW: Duration = Duration::from_micros(50);
-/// After a read that takes as long as this, it is worth to have many threads that wait.
+/// Where reads take as long as this, it is worth to have many threads that wait. One such read may be an accident, when
+/// the system lets another program go first.
 const VERY_SLOW: Duration = Duration::from_millis(1);
 /// A call that is quicker than this did not wait for anything.
 const QUICK: Duration = Duration::from_micros(300);
-
-/// Until when reads are slow and very slow, in milliseconds of `now`. All files share it, because it is only a hint.
-static SLOW_UNTIL: AtomicU64 = AtomicU64::new(0);
-static VERY_SLOW_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 fn now() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-fn is_before(until: &AtomicU64) -> bool {
-    let until = until.load(Ordering::Relaxed);
-    until > 0 && now() < until
+/// How many reads are left for which something counts.
+struct Left(AtomicI32);
+
+impl Left {
+    fn begin(&self) {
+        self.0.store(AFTER, Ordering::Relaxed);
+    }
+
+    /// Without a change most of the time, so that threads do not wait for each other here.
+    fn count(&self) {
+        if self.is_some() {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn is_some(&self) -> bool {
+        self.0.load(Ordering::Relaxed) > 0
+    }
+}
+
+/// How long reads take lately.
+struct Pace {
+    /// The next reads that count as slow.
+    slow: Left,
+    /// The next reads among which a second one that is very slow is no accident.
+    accident: Left,
+    /// Until when all count as very slow, in milliseconds of `now`.
+    very_slow_until: AtomicU64,
+}
+
+/// All files share it, because it is only a hint.
+static PACE: Pace = Pace::new();
+
+impl Pace {
+    const fn new() -> Self {
+        let (slow, accident) = (Left(AtomicI32::new(0)), Left(AtomicI32::new(0)));
+        Self { slow, accident, very_slow_until: AtomicU64::new(0) }
+    }
+
+    /// Notes how long a read had to wait.
+    fn note(&self, waited: Duration) {
+        if waited > SLOW {
+            self.slow.begin();
+        } else {
+            self.slow.count();
+        }
+        if waited > VERY_SLOW {
+            if self.accident.is_some() {
+                self.very_slow_until.store(now() + WHILE, Ordering::Relaxed);
+            }
+            self.accident.begin();
+        } else {
+            self.accident.count();
+        }
+    }
+
+    fn is_slow(&self) -> bool {
+        self.slow.is_some() || self.is_very_slow()
+    }
+
+    fn is_very_slow(&self) -> bool {
+        let until = self.very_slow_until.load(Ordering::Relaxed);
+        until > 0 && now() < until
+    }
 }
 
 /// Whether somebody had to wait for a file lately.
 pub fn is_slow() -> bool {
-    is_before(&SLOW_UNTIL)
+    PACE.is_slow()
 }
 
 /// Whether that took so long that many threads should wait at the same time.
 pub fn is_very_slow() -> bool {
-    is_before(&VERY_SLOW_UNTIL)
+    PACE.is_very_slow()
 }
 
 /// A source that notes when a read takes longer than to copy the bytes from the memory of the system.
@@ -73,13 +132,7 @@ impl<S: Source> Source for Timed<S> {
     fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
         let start = Instant::now();
         self.0.read_at(out, at)?;
-        let waited = start.elapsed().saturating_sub(Duration::from_nanos(out.len() as u64 / 2));
-        if waited > SLOW {
-            SLOW_UNTIL.store(now() + WHILE, Ordering::Relaxed);
-        }
-        if waited > VERY_SLOW {
-            VERY_SLOW_UNTIL.store(now() + WHILE, Ordering::Relaxed);
-        }
+        PACE.note(start.elapsed().saturating_sub(Duration::from_nanos(out.len() as u64 / 2)));
         Ok(())
     }
 
@@ -378,6 +431,30 @@ mod tests {
             });
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn one_slow_read_is_an_accident() {
+        let (quick, slow, very_slow) = (SLOW / 2, SLOW * 2, VERY_SLOW * 2);
+        let pace = Pace::new();
+        let note = |waited, times| (0..times).for_each(|_| pace.note(waited));
+        note(quick, 10);
+        assert!(!pace.is_slow());
+        for waited in [slow, very_slow] {
+            note(waited, 1);
+            assert!(pace.is_slow() && !pace.is_very_slow());
+            note(quick, AFTER - 1);
+            assert!(pace.is_slow());
+            note(quick, 1);
+            assert!(!pace.is_slow());
+        }
+        note(slow, 100);
+        assert!(pace.is_slow() && !pace.is_very_slow());
+        note(very_slow, 1);
+        note(quick, AFTER - 1);
+        note(very_slow, 1);
+        note(quick, 10 * AFTER);
+        assert!(pace.is_slow() && pace.is_very_slow());
     }
 
     #[test]
