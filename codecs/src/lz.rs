@@ -44,13 +44,16 @@ pub fn lzf(packed: &[u8], out: &mut [u8]) -> Result<usize> {
     }
 }
 
+/// Longer copies have time to look for the quickest way.
+const SHORT: usize = 128;
+
 /// Copies `n` bytes from `distance` bytes before, which can be bytes that this copy has just written. The answer is
 /// where the next byte goes. None means that the bytes are not there.
 #[inline(always)]
 pub fn repeat(out: &mut [u8], to: usize, distance: usize, n: usize) -> Option<usize> {
     let from = to.checked_sub(distance).filter(|_| distance > 0)?;
     let end = to.checked_add(n).filter(|&end| end <= out.len())?;
-    if distance >= 16 && end + 16 <= out.len() {
+    if distance >= 16 && n <= SHORT && end + 16 <= out.len() {
         // A few bytes too many do not matter, because the next copy overwrites them.
         let mut done = 0;
         while done < n {

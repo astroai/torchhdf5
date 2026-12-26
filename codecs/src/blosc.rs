@@ -283,15 +283,41 @@ enum Filter {
     Differences,
 }
 
+/// Copies the longest rows that blosclz has, of 32 bytes with one in front, for as long as they follow each other. That is
+/// what becomes of numbers that nothing makes smaller. Nobody has to wait for the length of one row to find the next.
+/// The answer is how many there were.
+fn long_rows(packed: &[u8], out: &mut [u8]) -> usize {
+    let rows = packed.as_chunks::<33>().0.iter().zip(out.as_chunks_mut::<32>().0);
+    let mut count = 0;
+    for ([head, row @ ..], out) in rows {
+        if *head != 31 {
+            break;
+        }
+        *out = *row;
+        count += 1;
+    }
+    count
+}
+
 /// The codec that blosc brings along.
 fn blosclz(packed: &[u8], out: &mut [u8]) -> Result<usize> {
     fn undo(packed: &[u8], out: &mut [u8]) -> Option<usize> {
         let (mut from, mut to) = (1, 0);
         let mut head = usize::from(*packed.first()?) & 31;
         loop {
-            if head < 32 {
+            let long = if head == 31 { long_rows(&packed[from - 1..], &mut out[to..]) } else { 0 };
+            if long > 0 {
+                from += long * 33 - 1;
+                to += long * 32;
+            } else if head < 32 {
                 let n = head + 1;
-                out.get_mut(to..to + n)?.copy_from_slice(packed.get(from..from + n)?);
+                // Most rows are short, and 32 bytes at once are as fast as one.
+                let source = packed.get(from..).and_then(|rest| rest.first_chunk::<32>());
+                if let (Some(source), Some(target)) = (source, out[to..].first_chunk_mut()) {
+                    *target = *source;
+                } else {
+                    out.get_mut(to..to + n)?.copy_from_slice(packed.get(from..from + n)?);
+                }
                 from += n;
                 to += n;
             } else {
