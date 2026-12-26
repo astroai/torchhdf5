@@ -96,7 +96,7 @@ answers are the same.
 | PBMC, genes of 10,000 cells, gzip: all numbers | 161 | 43 | 797 |
 | PBMC: 100 random cells | 18 | | 58 |
 | TopTag, particle physics, blosc: 2 fields of a table of 1.3 GB | 143 | | 230 |
-| Fashion-MNIST as plain float32: all 60,000 images | 32 | 9.3 | 50 |
+| Fashion-MNIST as plain float32: all 60,000 images | 24 | 8.2 | 50 |
 | Fashion-MNIST: 256 random images | 0.46 | | 15 |
 | MobileNet, weights of a model: all 262 arrays | 5.3 | | 57 |
 | Robomimic, robots: the names and shapes of 342 arrays | 1.3 | | 42 |
@@ -141,8 +141,9 @@ with one thread:
 | Fashion-MNIST | 222 | 212 |
 | Fashion-MNIST: 256 random images | 1.0 | 32 |
 
-Large first reads from a quick disk in the machine go past the page cache of the system. On a disk with 6 GB/s, one thread
-read 40 MB of plain numbers in 10 ms that way, and in 20 ms through the page cache.
+Once a process has read more than the memory can hold, large reads from a quick disk in the machine go past the page
+cache of the system. On a disk with 6 GB/s, one thread read 40 MB of plain numbers in 10 ms that way, and in 20 ms
+through the page cache.
 
 ## Files
 
@@ -162,6 +163,10 @@ in a worker of a `DataLoader`. `threads=` changes that.
 
 A damaged file gives an error, and no crash or invented numbers, as far as the damage can be seen. The same goes for a
 file that another program cuts off during a read. HDF5 itself fills in zeros there and says nothing.
+
+Long plain arrays that are in memory already are copied from where the system shows the file, which is quicker than to
+read them. If the file is cut off then, the system sends the signal SIGBUS. So the first such read puts a handler for it
+in front of the one that is there, and hands on everything that has nothing to do with these files.
 
 It reads all versions of the format up to HDF5 2, old and new groups, all kinds of chunk indexes, soft, hard and
 external links, virtual datasets, and data in other files. The filters are gzip, shuffle, fletcher32, szip, nbit,

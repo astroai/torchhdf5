@@ -303,8 +303,8 @@ impl Store {
         self.is_near
     }
 
-    pub fn disk(&self) -> Option<&fs::File> {
-        self.disk.as_deref()
+    pub fn disk(&self) -> Option<&Arc<fs::File>> {
+        self.disk.as_ref()
     }
 
     pub fn source(&self) -> &dyn Source {

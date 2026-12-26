@@ -3,6 +3,7 @@
 
 mod direct;
 mod gzip;
+mod shown;
 
 use std::cell::RefCell;
 use std::fs;
@@ -82,7 +83,7 @@ pub enum Storage<'a> {
 pub enum Where<'a> {
     Anywhere,
     /// It is this file, and whether that is on a disk of this machine.
-    Disk(&'a fs::File, bool),
+    Disk(&'a Arc<fs::File>, bool),
     /// This is the same source, which is far away.
     Far(&'a dyn Remote),
 }
@@ -315,8 +316,8 @@ impl Job<'_> {
 
     /// Data in one piece, which is split here so that several threads can read it.
     fn flat(&self, source: &dyn Source, base: u64, place: Where<'_>, requests: &[&Request]) -> Result<()> {
-        if let (Where::Disk(disk, _), [request]) = (place, requests)
-            && direct::flat(self, disk, base, request)?
+        if let (Where::Disk(disk, is_near), [request]) = (place, requests)
+            && (direct::flat(self, disk, base, request)? || is_near && shown::flat(self, source, disk, base, request)?)
         {
             return Ok(());
         }

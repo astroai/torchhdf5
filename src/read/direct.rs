@@ -29,7 +29,7 @@ pub fn flat(job: &Job<'_>, disk: &File, base: u64, request: &Request) -> Result<
     let start = base + row.from as u64 * size;
     let direct = Direct::new(base..base + shape.iter().product::<u64>() * size);
     let range = start..start + row.count as u64 * size;
-    let Some(way) = direct.way(disk, std::slice::from_ref(&range)) else { return Ok(false) };
+    let Some(way) = direct.way_into(disk, &range) else { return Ok(false) };
     way.read_into(start, job.out(0, &row), job.threads, |part| want.finish(part))?;
     Ok(true)
 }
