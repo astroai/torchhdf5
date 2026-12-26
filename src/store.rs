@@ -1,6 +1,6 @@
 //! The structures of a file as checked bytes, and the superblock, which says how to read all others.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::{Deref, Range};
 use std::sync::Arc;
@@ -10,12 +10,16 @@ use bolide_base::lock::Lock;
 
 use crate::cursor::{Cursor, Sizes, is_right};
 use crate::error::{Result, damaged, unsupported};
-use crate::slow::{Timed, is_slow, is_very_slow};
+use crate::slow::{Timed, Together, is_slow, is_very_slow, may_be_very_slow};
 
 /// Structures are small and lie close together, so they are read in blocks of this size, which stay in memory.
 const BLOCK: u64 = 16 << 10;
 /// From far away, where every read costs a wait.
 const REMOTE_BLOCK: u64 = 256 << 10;
+/// So many bytes come along with a block where reads are very slow, and so many of them are in front of it. The shared
+/// storage of a cluster takes 15 milliseconds for 4 KB and for 1 MB.
+const AROUND: u64 = 1 << 20;
+const BEFORE: u64 = 256 << 10;
 /// So many bytes of blocks, and as many of structures, stay in memory.
 const KEPT: u64 = 64 << 20;
 /// No more bytes than this are asked for before somebody needs them.
@@ -111,6 +115,8 @@ pub struct Store {
     blocks: Lock<Kept<u64, Arc<[u8]>>>,
     /// Structures that were looked at and are right, by address, length and kind.
     structures: Lock<Kept<(u64, u64, Kind), Bytes>>,
+    /// The parts of `REMOTE_BLOCK` bytes that came along with others. A question takes time even if the bytes are there.
+    asked: Lock<HashSet<u64>>,
 }
 
 impl Store {
@@ -130,7 +136,12 @@ impl Store {
             is_open_elsewhere: false,
             blocks: Lock::default(),
             structures: Lock::default(),
+            asked: Lock::default(),
         };
+        // Structures lead from one to the next, and many of them are where a file begins or ends.
+        if let Place::Far(_) = store.place {
+            store.expect([(0, 1), (len.saturating_sub(1), 1)]);
+        }
         let mut start = 0;
         while start + 8 > len || *store.bytes(start, 8)? != SIGNATURE[..] {
             start = if start == 0 { 512 } else { start * 2 };
@@ -181,7 +192,10 @@ impl Store {
         if end > len {
             return damaged(format!("it should have {end} bytes and has {len}, so a part of it is missing"));
         }
-        store.blocks = Lock::default();
+        if may_be_very_slow() {
+            store.ask(0..AROUND);
+            store.ask(len.saturating_sub(AROUND)..len);
+        }
         Ok(store)
     }
 
@@ -237,18 +251,30 @@ impl Store {
         }
         let start = number * size;
         let mut block = vec![0; size.min(self.size.saturating_sub(start)) as usize];
-        if let Place::Near(source) = &self.place
-            && is_slow()
-        {
+        if is_slow() {
             // What is needed next is often close, and takes no more time.
-            let start = start - start % REMOTE_BLOCK;
-            source.prepare(start..self.size.min(start + REMOTE_BLOCK));
+            let (before, len) = if may_be_very_slow() { (BEFORE, AROUND) } else { (0, size) };
+            let start = start.saturating_sub(before);
+            self.ask(start..start + len);
         }
         self.source().read_at(&mut block, start)?;
         let block: Arc<[u8]> = block.into();
         let gone = self.blocks.lock().keep(number, block.clone(), size);
         drop(gone);
         Ok(block)
+    }
+
+    /// Asks for the parts of `REMOTE_BLOCK` bytes in which this range is, if nobody has done so before.
+    fn ask(&self, range: Range<u64>) {
+        let Place::Near(source) = &self.place else { return };
+        let parts = range.start / REMOTE_BLOCK..range.end.min(self.size).div_ceil(REMOTE_BLOCK);
+        let mut asked = self.asked.lock();
+        let new: Vec<u64> = parts.filter(|&part| asked.insert(part)).collect();
+        // The question itself can take a while.
+        drop(asked);
+        let mut together = Together::new(|range| source.prepare(range));
+        new.iter().for_each(|part| together.add(part * REMOTE_BLOCK..self.size.min((part + 1) * REMOTE_BLOCK)));
+        together.finish();
     }
 
     /// Says that structures are needed soon, by address and length. Where every read costs a wait, they come at once.

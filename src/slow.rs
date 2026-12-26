@@ -105,6 +105,10 @@ impl Pace {
         self.slow.is_some() || self.is_very_slow()
     }
 
+    fn may_be_very_slow(&self) -> bool {
+        self.accident.is_some() || self.is_very_slow()
+    }
+
     fn is_very_slow(&self) -> bool {
         let until = self.very_slow_until.load(Ordering::Relaxed);
         until > 0 && now() < until
@@ -114,6 +118,11 @@ impl Pace {
 /// Whether somebody had to wait for a file lately.
 pub fn is_slow() -> bool {
     PACE.is_slow()
+}
+
+/// Whether somebody waited so long that a megabyte would hardly have taken longer, or by accident.
+pub fn may_be_very_slow() -> bool {
+    PACE.may_be_very_slow()
 }
 
 /// Whether that took so long that many threads should wait at the same time.
@@ -380,14 +389,15 @@ mod tests {
         const MOST: usize = 8;
         let (path, numbers) = file("waits");
         for is_far in [false, true] {
-            let check = |work: &dyn Fn(&Arc<File>)| {
+            let check_most = |most: usize, work: &dyn Fn(&Arc<File>)| {
                 let source = Distant::new(&path);
                 let place = if is_far { Place::Far(source.clone()) } else { Place::Near(source.clone()) };
                 let file = File::new(place, None, Options::default()).unwrap();
                 work(&file);
                 let waits = source.surprises.load(Ordering::Relaxed);
-                assert!(waits <= MOST, "{waits} waits, and {MOST} are enough. Far away: {is_far}");
+                assert!(waits <= most, "{waits} waits, and {most} are enough. Far away: {is_far}");
             };
+            let check = |work: &dyn Fn(&Arc<File>)| check_most(MOST, work);
             let open = |file: &Arc<File>, name: &str| match file.root().get(name).unwrap() {
                 Some(crate::Object::Dataset(dataset)) => dataset,
                 _ => panic!("there is no {name}"),
@@ -398,6 +408,8 @@ mod tests {
                 open(file, name).load_into(&mut out, &[request], ask, Some(4)).unwrap();
                 out
             };
+            // The begin of the file, and then its end with all structures.
+            check_most(2, &|file| drop(open(file, "many/7/27")));
             for name in ["chunks", "flat"] {
                 check(&|file| assert!(read(file, name, whole(&[4096, 4096])) == numbers));
                 check(&|file| {

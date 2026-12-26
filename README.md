@@ -140,6 +140,9 @@ On storage that takes 20 milliseconds to answer, which a small program simulates
 An object is safe to use from several threads and after a fork, and can be pickled. A read takes all processors, or one
 in a worker of a `DataLoader`. `threads=` changes that.
 
+A damaged file gives an error, and no crash or invented numbers, as far as the damage can be seen. The same goes for a
+file that another program cuts off during a read. HDF5 itself fills in zeros there and says nothing.
+
 It reads all versions of the format up to HDF5 2, old and new groups, all kinds of chunk indexes, soft, hard and
 external links, virtual datasets, and data in other files. The filters are gzip, shuffle, fletcher32, szip, nbit,
 scaleoffset, lzf, lz4, zstd, bzip2, bitshuffle, blosc and blosc2.
