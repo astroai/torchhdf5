@@ -14,7 +14,11 @@ fuzz_target!(|data: &[u8]| {
         1 => decoder.gzip(packed, &mut out),
         2 => decoder.zstd(packed, &mut out),
         3 => decoder.bzip2(packed, &mut out),
-        4 | 5 => decoder.blosc(packed, &mut out),
+        4 => decoder.blosc(packed, &mut out),
+        5 => match packed.split_first_chunk() {
+            Some((head, packed)) => decoder.blosc_block(head, packed, &mut out).map(|()| 0),
+            None => return,
+        },
         6 | 7 => decoder.blosc_file(packed, &mut out, 1),
         8 => lz4(packed, &mut out),
         9 => lzf(packed, &mut out),
