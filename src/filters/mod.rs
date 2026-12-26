@@ -294,6 +294,11 @@ pub struct Room {
 }
 
 impl Room {
+    /// Unpacks what gzip has packed. The answer is how many bytes came out.
+    pub fn zlib(&mut self, packed: &[u8], out: &mut [u8]) -> Result<usize> {
+        self.decoder.zlib(packed, out)
+    }
+
     /// Gives buffers back that are larger than this.
     pub fn shrink(&mut self, most: usize) {
         self.decoder.shrink(most);

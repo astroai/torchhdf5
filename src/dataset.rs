@@ -16,7 +16,7 @@ use crate::filters::Pipeline;
 use crate::heap::{GlobalHeap, LocalHeap};
 use crate::layout::Layout;
 use crate::object::{Header, kind};
-use crate::read::{Elements, Storage, Where, first, read};
+use crate::read::{Elements, Race, Storage, Where, first, read};
 use crate::request::{Axis, Request};
 use crate::space::Space;
 use crate::store::Place;
@@ -31,6 +31,7 @@ pub struct About {
     pub columns: Vec<Column>,
     pub pipeline: Pipeline,
     layout: Layout,
+    race: Race,
     /// One element, as bytes.
     /// The bytes of an element that nobody has written. If there are none, they are zeros.
     fill: Vec<u8>,
@@ -110,7 +111,7 @@ impl About {
             },
             _ => Outside::Nothing,
         };
-        Ok(Self { address, space, datatype, columns, pipeline, layout, fill, outside })
+        Ok(Self { address, space, datatype, columns, pipeline, layout, race: Race::default(), fill, outside })
     }
 
     pub fn shape(&self) -> &[u64] {
@@ -403,6 +404,7 @@ impl Dataset {
                 owner: about.address,
                 chunks,
                 pipeline: &about.pipeline,
+                race: &about.race,
                 kept: self.file.kept.as_ref(),
             },
             _ => Storage::Nowhere,

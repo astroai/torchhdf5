@@ -6,9 +6,9 @@ use std::ops::Range;
 use bolide_base::Source;
 use bolide_base::direct::{Direct, LEAST, Loaded};
 
-use super::{Chunked, GAP, Job, Task, gzip, with_desk};
+use super::gzip::{self, Plan};
+use super::{Chunked, GAP, Job, Task, with_desk};
 use crate::error::Result;
-use crate::filters::Gzip;
 use crate::patch::Grid;
 use crate::request::Request;
 use crate::store::Store;
@@ -41,7 +41,7 @@ pub fn chunked(
     disk: &File,
     store: &Store,
     tasks: &[Task],
-    gzip: Option<&Gzip>,
+    gzip: Option<&Plan<'_>>,
     (at_once, threads): (usize, usize),
     bytes: u64,
 ) -> Result<bool> {
@@ -76,7 +76,7 @@ pub fn chunked(
     way.read_each(jobs, threads, |numbers, parts| {
         let source = Here { source: store.source(), parts };
         with_desk(|desk| match gzip {
-            Some(gzip) => gzip::near(decoder, gzip, (store, &source), tasks, numbers, &|_| (), desk),
+            Some(plan) => gzip::near(decoder, plan, (store, &source), tasks, numbers, &|_| (), desk),
             None => decoder.near((store, &source), tasks, numbers, &|_| (), desk),
         })
     })?;

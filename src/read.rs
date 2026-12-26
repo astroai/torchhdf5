@@ -25,6 +25,8 @@ use crate::near::{Ahead, Fetched};
 use crate::patch::{Grid, Patch, Pieces, Row};
 use crate::request::Request;
 use crate::store::{Place as From, Remote, Store};
+use gzip::Plan;
+pub use gzip::Race;
 
 /// Data without filters is split into pieces of about so many bytes, which threads read at the same time.
 const PIECE: u64 = 2 << 20;
@@ -62,6 +64,8 @@ pub enum Storage<'a> {
         owner: u64,
         chunks: &'a Chunks,
         pipeline: &'a Pipeline,
+        /// Which way to unpack gzip is the quickest for them.
+        race: &'a Race,
         /// None if nothing should stay in memory.
         kept: Option<&'a Kept>,
     },
@@ -173,8 +177,8 @@ pub fn read(
             Ok(())
         }
         Storage::Flat(source, base, place) => job.flat(*source, *base, *place, &requests),
-        Storage::Chunked { store, owner, chunks, pipeline, kept } => {
-            job.chunked(store, *owner, chunks, pipeline, *kept, &requests)
+        Storage::Chunked { store, owner, chunks, pipeline, race, kept } => {
+            job.chunked(store, *owner, chunks, (pipeline, race), *kept, &requests)
         }
     }
 }
@@ -471,7 +475,7 @@ impl Job<'_> {
         store: &Store,
         owner: u64,
         chunks: &Chunks,
-        pipeline: &Pipeline,
+        (pipeline, race): (&Pipeline, &Race),
         kept: Option<&Kept>,
         requests: &[&Request],
     ) -> Result<()> {
@@ -554,9 +558,9 @@ impl Job<'_> {
         }
         let places = || tasks.iter().filter_map(|task| task.place);
         let bytes = places().map(|place| place.len).fold(0, u64::saturating_add);
-        let gzip = if chunks.is_edge_plain { None } else { Gzip::of(pipeline) }.filter(|gzip| {
+        let gzip = if chunks.is_edge_plain { None } else { Gzip::of(pipeline) }.and_then(|gzip| {
             let count = places().count();
-            gzip::is_worth_it(gzip, count, threads, per_chunk.saturating_mul(count as u64), bytes)
+            Plan::new(gzip, race, (count, threads), (per_chunk.saturating_mul(count as u64), bytes))
         });
         let mut at_once = tasks.len().div_ceil(threads * 16).clamp(1, 256);
         if gzip.is_some() {
@@ -572,7 +576,7 @@ impl Job<'_> {
         pool::try_run(tasks.len().div_ceil(at_once), threads, |batch| {
             let numbers = batch * at_once..((batch + 1) * at_once).min(tasks.len());
             with_desk(|desk| match &gzip {
-                Some(gzip) => gzip::near(&decoder, gzip, whole, &tasks, numbers, &soon, desk),
+                Some(plan) => gzip::near(&decoder, plan, whole, &tasks, numbers, &soon, desk),
                 None => decoder.near(whole, &tasks, numbers, &soon, desk),
             })
         })
