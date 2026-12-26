@@ -114,7 +114,7 @@ A machine of a cluster with a newer Xeon (Platinum 8568Y+) gave 16 processors:
 
 Over all 55 questions of the test bench, most of them with one thread and one processor, torchhdf5 was 6.1 times as fast
 as h5py there, as the geometric mean, and never slower. The gain is smallest where the system copies plain numbers. The
-first read of a whole plain array from a disk takes about as long as with h5py.
+first read of a whole plain array from a slow disk takes about as long as with h5py.
 
 On storage that takes 20 milliseconds to answer, which a small program simulates here, with 4 threads:
 
