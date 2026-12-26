@@ -66,7 +66,7 @@ pub fn chunked(
     if !all.is_sorted_by(|a, b| a.end <= b.start) {
         return Ok(false);
     }
-    let direct = Direct::for_decoders(first.start..last.end);
+    let direct = Direct::new(first.start..last.end);
     let Some(way) = direct.way(disk, &all) else { return Ok(false) };
     let few = (GROUP * tasks.len() as u64).div_ceil(bytes) as usize;
     let at_once = if gzip.is_some() { few.next_multiple_of(3) } else { few }.min(at_once);
