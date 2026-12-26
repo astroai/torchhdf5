@@ -5,6 +5,8 @@ use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use bolide_base::{direct, pool};
+
 use crate::error::{Error, Result};
 
 /// Bytes on their way to a file. It has another name until [`Sink::finish`], and goes away without it.
@@ -67,6 +69,14 @@ impl Sink {
     pub fn write_at(&mut self, bytes: &[u8], at: u64) -> Result<()> {
         let file = &mut self.file;
         let done = file.seek(SeekFrom::Start(at)).and_then(|_| file.write_all(bytes));
+        self.is_broken |= done.is_err();
+        done.map_err(|error| Error::io(&self.path, &error))
+    }
+
+    /// The same for the numbers of a dataset. Many of them go past the page cache, if a disk takes them faster that way.
+    pub fn write_long(&mut self, bytes: &[u8], at: u64, threads: Option<usize>) -> Result<()> {
+        let threads = threads.unwrap_or_else(pool::available).max(1);
+        let done = direct::write_new_bytes(&self.file, at, bytes, threads);
         self.is_broken |= done.is_err();
         done.map_err(|error| Error::io(&self.path, &error))
     }

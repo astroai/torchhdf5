@@ -108,7 +108,7 @@ impl Writer {
                 let len = bytes.len() as u64;
                 // Large ones begin at a page, so that others can map them.
                 let address = self.sink.aligned(len, if len >= 4096 { 4096 } else { 64 });
-                self.sink.write_at(&bytes, address)?;
+                self.sink.write_long(&bytes, address, self.threads)?;
                 (Storage::Flat { address: if len > 0 { address } else { NOWHERE }, bytes: len }, shape)
             }
         };

@@ -113,20 +113,22 @@ A machine of a cluster with a newer Xeon (Platinum 8568Y+) gave 16 processors:
 | NCEP: a year on the whole Earth | 18 | 384 |
 | PBMC | 40 | 981 |
 | Fashion-MNIST | 7.6 | 99 |
+| write 188 MB without compression, with one thread | 48 | 117 |
 
-Over all 55 questions of the test bench, most of them with one thread and one processor, torchhdf5 was 6.1 times as fast
-as h5py there, as the geometric mean, and never slower. The gain is smallest where the system copies plain numbers. The
-first read of a whole plain array from a slow disk takes about as long as with h5py.
+Long arrays are written past the memory of the system where the disk is quicker, as it was there. Over all 55 questions
+of the test bench, most of them with one thread and one processor, torchhdf5 was 6.8 times as fast as h5py there, as the
+geometric mean, and none was slower for certain. The gain is smallest where the system copies plain numbers. The first
+read of a whole plain array from a slow disk takes about as long as with h5py.
 
 On storage that takes 20 milliseconds to answer, which a small program simulates here, with 4 threads:
 
 | question | torchhdf5 | h5py |
 | --- | --- | --- |
-| GOES-16: a whole image | 360 | 13,800 |
-| Fashion-MNIST: all images | 460 | 14,800 |
-| Fashion-MNIST: 200 random images | 210 | 3,900 |
-| Robomimic: all arrays, with `load()` | 510 | 10,700 |
-| one virtual dataset over 200 files | 230 | 4,300 |
+| GOES-16: a whole image | 300 | 13,800 |
+| Fashion-MNIST: all images | 330 | 14,800 |
+| Fashion-MNIST: 200 random images | 130 | 3,900 |
+| Robomimic: all arrays, with `load()` | 380 | 10,700 |
+| one virtual dataset over 200 files | 260 | 4,300 |
 
 Real shared storage reads ahead for h5py too, so the gain is smaller there. The first read from a CephFS of a cluster,
 with one thread:

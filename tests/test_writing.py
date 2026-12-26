@@ -255,6 +255,22 @@ def test_many_names_and_chunks(tmp_path):
         np.testing.assert_array_equal(file["chunks"][...], np.arange(300_000).reshape(-1, 3))
 
 
+@pytest.mark.parametrize("threads", [1, 4])
+def test_long_arrays(tmp_path, threads):
+    """Those from 8 MB on can go past the page cache, in whole pages, and what is next to them does not."""
+    random = torch.Generator().manual_seed(0)
+    arrays = {
+        f"n{n}": torch.randint(0, 256, (n,), dtype=torch.uint8, generator=random) for n in (9_000_001, 5, 8 << 20)
+    }
+    arrays["part"] = arrays["n9000001"][3:-7]
+    with h5.Writer(tmp_path / "file.h5", threads=threads) as file:
+        for name, array in arrays.items():
+            file.write(name, array)
+    with h5py.File(tmp_path / "file.h5") as file:
+        for name, array in arrays.items():
+            assert np.array_equal(file[name][...], array.numpy()), name
+
+
 def test_that_h5py_can_go_on(tmp_path):
     """The library of the HDF Group finds everything where it needs it to change the file."""
     path = tmp_path / "file.h5"
@@ -337,20 +353,24 @@ def test_a_full_disk(tmp_path):
 import resource, signal, sys, torch, torchhdf5 as h5
 signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
 resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 20, 1 << 20))
-file = h5.Writer(sys.argv[1])
-errors = 0
-for _ in range(4):
+for calls, write in [
+    (4, lambda file: file.append("x", torch.rand(100_000), chunks=1000)),
+    (1, lambda file: file.write("x", torch.rand(3_000_000))),
+]:
+    file = h5.Writer(sys.argv[1])
+    errors = 0
+    for _ in range(calls):
+        try:
+            write(file)
+        except OSError:
+            errors += 1
+    assert errors == (calls + 1) // 2, errors
     try:
-        file.append("x", torch.rand(100_000), chunks=1000)
-    except OSError:
-        errors += 1
-assert errors == 2, errors
-try:
-    file.close()
-except OSError as error:
-    assert "not complete" in str(error)
-else:
-    raise AssertionError("it is complete")
+        file.close()
+    except OSError as error:
+        assert "not complete" in str(error)
+    else:
+        raise AssertionError("it is complete")
 """
     subprocess.run([sys.executable, "-c", program, tmp_path / "file.h5"], check=True)
     assert os.listdir(tmp_path) == []
