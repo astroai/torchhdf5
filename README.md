@@ -84,14 +84,14 @@ answers are the same.
 
 | question | 1 thread | 4 threads | h5py |
 | --- | --- | --- | --- |
-| Galaxy10, images, gzip: all 21,785 | 1280 | 322 | 3610 |
-| Galaxy10: 64 random images | 717 | | 1800 |
-| GOES-16, weather satellite, gzip: a whole image | 440 | 133 | 999 |
+| Galaxy10, images, gzip: all 21,785 | 1110 | 293 | 3510 |
+| Galaxy10: 64 random images | 609 | | 1760 |
+| GOES-16, weather satellite, gzip: a whole image | 431 | 112 | 981 |
 | GOES-16: 100 random boxes | 35 | | 87 |
-| LIGO, gravitational waves, gzip: all 16.8 million numbers | 377 | 101 | 741 |
-| NCEP, pressure of the air, gzip: a year on the whole Earth | 79 | 22 | 207 |
+| LIGO, gravitational waves, gzip: all 16.8 million numbers | 308 | 80 | 733 |
+| NCEP, pressure of the air, gzip: a year on the whole Earth | 71 | 19 | 201 |
 | NCEP: a year at one place | 0.90 | | 5.4 |
-| PBMC, genes of 10,000 cells, gzip: all numbers | 179 | 48 | 807 |
+| PBMC, genes of 10,000 cells, gzip: all numbers | 161 | 43 | 797 |
 | PBMC: 100 random cells | 18 | | 58 |
 | TopTag, particle physics, blosc: 2 fields of a table of 1.3 GB | 143 | | 230 |
 | Fashion-MNIST as plain float32: all 60,000 images | 32 | 9.3 | 50 |
