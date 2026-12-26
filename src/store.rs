@@ -47,6 +47,20 @@ impl Place {
     }
 }
 
+/// Whether the file system of this file is on a device. Linux gives the others the major number 0: those behind a network,
+/// and some that have several devices or none.
+#[cfg(target_os = "linux")]
+fn has_device(file: &fs::File) -> bool {
+    use std::os::linux::fs::MetadataExt;
+    const MAJOR: u64 = 0xffff_f000_000f_ff00;
+    file.metadata().is_ok_and(|about| about.st_dev() & MAJOR != 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn has_device(_: &fs::File) -> bool {
+    false
+}
+
 const SIGNATURE: &[u8; 8] = b"\x89HDF\r\n\x1a\n";
 
 /// A piece of a block, or bytes of its own.
@@ -104,8 +118,11 @@ enum Kind {
 
 pub struct Store {
     pub place: Place,
-    /// The same file, if it is on a disk.
+    /// The same file, if the system has it.
     disk: Option<Arc<fs::File>>,
+    /// Whether it is on a device of this machine. That can be late as well when it has much to do, but there each byte that
+    /// nobody needs makes it later, while a network takes as long for a megabyte as for a few bytes.
+    is_near: bool,
     size: u64,
     /// Where address 0 is. Some programs put their own bytes in front of the HDF5 file.
     base: u64,
@@ -123,7 +140,8 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn open(place: Place) -> Result<Self> {
+    /// `disk` is the same file, if the system has it.
+    pub fn open(place: Place, disk: Option<Arc<fs::File>>) -> Result<Self> {
         let place = match place {
             Place::Near(source) => Place::Near(Arc::new(Timed(source))),
             far => far,
@@ -131,7 +149,8 @@ impl Store {
         let len = place.source().size();
         let mut store = Store {
             place,
-            disk: None,
+            is_near: disk.as_deref().is_some_and(has_device),
+            disk,
             size: len,
             base: 0,
             sizes: Sizes { offset: 8, length: 8 },
@@ -196,16 +215,11 @@ impl Store {
         if end > len {
             return damaged(format!("it should have {end} bytes and has {len}, so a part of it is missing"));
         }
-        if is_very_slow() {
+        if !store.is_near && is_very_slow() {
             store.ask(0..AROUND);
             store.ask(len.saturating_sub(AROUND)..len);
         }
         Ok(store)
-    }
-
-    /// Says that the place is this file.
-    pub fn is_on_disk(&mut self, file: Arc<fs::File>) {
-        self.disk = Some(file);
     }
 
     pub fn disk(&self) -> Option<&fs::File> {
@@ -264,7 +278,7 @@ impl Store {
         }
         let start = number * size;
         let mut block = vec![0; size.min(self.size.saturating_sub(start)) as usize];
-        if is_slow() {
+        if !self.is_near && is_slow() {
             // What is needed next is often close, and takes no more time.
             let (before, len) = if is_very_slow() { (BEFORE, AROUND) } else { (0, size) };
             let start = start.saturating_sub(before);

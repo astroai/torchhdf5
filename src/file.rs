@@ -93,10 +93,7 @@ impl File {
         path: Option<PathBuf>,
         options: Options,
     ) -> Result<Arc<File>> {
-        let mut store = Store::open(place)?;
-        if let Some(disk) = disk {
-            store.is_on_disk(disk);
-        }
+        let store = Store::open(place, disk)?;
         if store.is_open_elsewhere && !options.while_written {
             return Err(Error::File(
                 "another program has this file open to write, or has ended without closing it, so what is in it may be \
