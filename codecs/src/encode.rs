@@ -1,5 +1,6 @@
 //! The other way around: bytes become smaller.
 
+use bolide_pack::deflate::{Packer, Wrapper};
 use libdeflater::{CompressionLvl, Compressor};
 
 use crate::wide::{Work, run};
@@ -12,6 +13,7 @@ use crate::{Buffer, Error, Result};
 #[derive(Default)]
 pub struct Encoder {
     deflate: Option<(u8, Compressor)>,
+    numbers: Packer,
     zstd: Option<zstd_safe::CCtx<'static>>,
 }
 
@@ -28,6 +30,12 @@ impl Encoder {
         };
         let out = out.sized(bytes.len().saturating_sub(1))?;
         Ok(deflate.zlib_compress(bytes, out).ok())
+    }
+
+    /// The same for numbers whose bytes are sorted, or have one byte each. This is several times as fast as level 4, and
+    /// the answer has about the same size. Texts become larger than with `zlib`, and take longer.
+    pub fn zlib_of_numbers(&mut self, bytes: &[u8], out: &mut Buffer) -> Result<Option<usize>> {
+        Ok(self.numbers.pack(bytes, Wrapper::Zlib, out.sized(bytes.len().saturating_sub(1))?))
     }
 
     pub fn zstd(&mut self, level: i32, bytes: &[u8], out: &mut Buffer) -> Result<Option<usize>> {
@@ -123,11 +131,20 @@ mod tests {
             assert_eq!(decoder.zstd(&packed.bytes()[..len], &mut back).unwrap(), numbers.len());
             assert_eq!(std::mem::replace(&mut back, vec![0; numbers.len()]), numbers);
         }
+        for size in [1, 4] {
+            let mut sorted = vec![0; numbers.len()];
+            shuffle(size, &numbers, &mut sorted);
+            let len = encoder.zlib_of_numbers(&sorted, &mut packed).unwrap().unwrap();
+            assert_eq!(decoder.zlib(&packed.bytes()[..len], &mut back).unwrap(), numbers.len());
+            assert_eq!(std::mem::replace(&mut back, vec![0; numbers.len()]), sorted);
+        }
         let len = encoder.lz4(&numbers, &mut packed).unwrap().unwrap();
         assert_eq!(lz4(&packed.bytes()[..len], &mut back).unwrap(), numbers.len());
         assert_eq!(back, numbers);
         let noise: Vec<u8> = (0..999u64).map(|i| (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as u8).collect();
         assert_eq!(encoder.zlib(4, &noise[..20], &mut packed).unwrap(), None);
+        assert_eq!(encoder.zlib_of_numbers(&noise[..20], &mut packed).unwrap(), None);
+        assert_eq!(encoder.zlib_of_numbers(&[], &mut packed).unwrap(), None);
         assert_eq!(encoder.lz4(&noise[..20], &mut packed).unwrap(), None);
         assert!(encoder.zlib(13, &noise, &mut packed).is_err());
     }

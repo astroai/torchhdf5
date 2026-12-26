@@ -1,6 +1,11 @@
 [workspace]
 members = ["codecs", "module"]
 
+# What torchhdf5 shares with the other readers. A program that uses several of them needs the same commit in all.
+[workspace.dependencies]
+bolide-base = { git = "https://github.com/astroai/bolide", rev = "569953ddda8e27d728fc1639100c95a58b4eb88c" }
+bolide-pack = { git = "https://github.com/astroai/bolide", rev = "569953ddda8e27d728fc1639100c95a58b4eb88c" }
+
 [package]
 name = "torchhdf5"
 version = "0.1.0"
@@ -15,7 +20,7 @@ include = ["/src", "/README.md", "/LICENSE"]
 python = ["dep:pyo3", "bolide-base/python"]
 
 [dependencies]
-bolide-base = { path = "../base/crates/bolide-base" }
+bolide-base = { workspace = true }
 pyo3 = { version = "0.30.1", features = ["abi3-py311"], optional = true }
 torchhdf5-codecs = { path = "codecs" }
 

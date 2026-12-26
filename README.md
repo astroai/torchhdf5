@@ -98,7 +98,7 @@ answers are the same.
 | Fashion-MNIST: 256 random images | 0.46 | | 15 |
 | MobileNet, weights of a model: all 262 arrays | 5.3 | | 57 |
 | Robomimic, robots: the names and shapes of 342 arrays | 1.3 | | 42 |
-| write NCEP again, gzip 4 | 380 | 106 | 857 |
+| write NCEP again, gzip | 273 | 79 | 872 |
 | write 31 MB without compression | 7.1 | | 7.8 |
 
 A machine of a cluster with a newer Xeon (Platinum 8568Y+) gave 16 processors:
@@ -184,7 +184,8 @@ with h5.Writer("data.h5") as file:
 - Data can be tensors of PyTorch and JAX, arrays of NumPy, `Ragged`, texts, numbers, lists of them, and dicts, which
   become groups.
 - `compression` is `"gzip"`, `"zstd"` or `"lz4"`, with a `level`. Every program with the HDF5 library reads gzip. The
-  others need a plugin there. Chunks are packed on all processors.
+  others need a plugin there. Chunks are packed on all processors. For numbers, the levels 1 to 4 of gzip are the same:
+  about as small as level 4 of zlib, and much quicker.
 - `chunks` is a shape, a number of rows, or True. Without it, compressed data has chunks of about 256 KB. Chunks of one
   batch are best for training, and those of the shape of a crop for crops.
 - `checksum=True` gives each chunk a checksum. A chunk that has changed on a disk is an error then, and not wrong

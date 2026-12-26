@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Reads HDF5 files straight into tensors of PyTorch and JAX, without NumPy and without the HDF5 library"
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "LICENSE-CRATES"]
 requires-python = ">=3.11"
 dependencies = []
 

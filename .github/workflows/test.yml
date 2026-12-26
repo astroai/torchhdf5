@@ -16,19 +16,15 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
-    defaults:
-      run:
-        working-directory: torchhdf5
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
       - uses: actions/checkout@v5
-        with:
-          path: torchhdf5
-      # bolide-base is in the repository of bolide, which has to be next to this one.
-      - uses: actions/checkout@v5
-        with:
-          repository: astroai/bolide
-          path: base
-          token: ${{ secrets.BOLIDE_TOKEN || github.token }}
+      # Cargo gets bolide-base and bolide-pack from the repository of bolide, which is private. The token stays in a file
+      # of this job's machine.
+      - run: git config --global url."https://x-access-token:${TOKEN}@github.com/astroai/bolide".insteadOf https://github.com/astroai/bolide
+        env:
+          TOKEN: ${{ secrets.BOLIDE_TOKEN || github.token }}
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
@@ -39,9 +35,10 @@ jobs:
       - run: cargo test --workspace --release
       - run: pip install ruff torch jax fsspec pytest-xdist '.[test]'
       - run: ruff format --check && ruff check
+      - run: python module/licences.py --check
       - run: pytest -n 4
       - run: pip wheel --no-deps --wheel-dir dist .
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.os }}
-          path: torchhdf5/dist
+          path: dist

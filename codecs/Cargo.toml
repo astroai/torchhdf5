@@ -7,7 +7,8 @@ description = "Decoders for chunks of arrays: gzip, zstd, lz4, lzf, bzip2, blosc
 license = "MIT"
 
 [dependencies]
-bolide-base = { path = "../../base/crates/bolide-base" }
+bolide-base = { workspace = true }
+bolide-pack = { workspace = true }
 bzip2 = "0.6.1"
 libdeflater = "1.27.1"
 lz4_flex = { version = "1.0.0", default-features = false, features = ["std"] }

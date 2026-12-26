@@ -13,7 +13,7 @@ use crate::error::{Result, argument};
 /// How the chunks become smaller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Codec {
-    /// The level is from 0 to 9. Every HDF5 library has this one.
+    /// The level is from 0 to 9. Every HDF5 library has this one. For most numbers, 1 to 4 are the same.
     Gzip(u8),
     /// Others need a plugin for this, such as the package hdf5plugin.
     Zstd(i32),
@@ -57,6 +57,8 @@ impl Packing {
 const USUAL: u64 = 256 << 10;
 /// A chunk cannot have more.
 const MOST: u64 = u32::MAX as u64;
+/// Up to this level of gzip, numbers have a quick way of their own. Higher ones are for those who have the time.
+const QUICK: u8 = 4;
 /// So many bytes are packed before they are written.
 const BATCH: u64 = 64 << 20;
 /// Chunks are put together for one write up to so many bytes.
@@ -70,6 +72,8 @@ pub struct Chunks {
     size: u64,
     codec: Option<Codec>,
     is_shuffled: bool,
+    /// Similar bytes of numbers are next to each other.
+    is_sorted: bool,
     has_checksums: bool,
     pub can_grow: bool,
     places: Vec<Place>,
@@ -121,6 +125,7 @@ impl Chunks {
             size,
             codec: packing.codec,
             is_shuffled,
+            is_sorted: is_number && (is_shuffled || size == 1),
             has_checksums: packing.checksum,
             can_grow,
             places: vec![],
@@ -286,6 +291,7 @@ impl Chunks {
         let encoder = &mut desk.encoder;
         let smaller = match self.codec {
             None => None,
+            Some(Codec::Gzip(1..=QUICK)) if self.is_sorted => encoder.zlib_of_numbers(sorted, &mut out.bytes)?,
             Some(Codec::Gzip(level)) => encoder.zlib(level, sorted, &mut out.bytes)?,
             Some(Codec::Zstd(level)) => encoder.zstd(level, sorted, &mut out.bytes)?,
             // Its filter puts the size of everything, that of a block, and that of each packed block in front.
