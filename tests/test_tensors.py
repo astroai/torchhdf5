@@ -231,6 +231,9 @@ def test_into_a_tensor(path, threads):
             cube.read(slice(5, 25), out=wrong)
     with pytest.raises((ValueError, TypeError)):
         cube.read(slice(5, 25), out=torch.zeros(60, 50, 20).T)
+    # Nobody would see the numbers in a tensor of which PyTorch gives away a copy.
+    with pytest.raises((ValueError, TypeError)):
+        cube.read(slice(5, 25), out=torch._neg_view(torch.zeros(20, 50, 60)))
     with pytest.raises((ValueError, TypeError)):
         cube.read(slice(5, 25), out=jnp.zeros((20, 50, 60)))
 

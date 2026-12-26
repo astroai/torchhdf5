@@ -90,7 +90,10 @@ def test_memory_of_every_kind(tmp_path):
         "another order": whole.astype(">f4"),
         "turned": torch.from_numpy(whole).permute(2, 0, 1),
         "gradients": torch.from_numpy(whole).requires_grad_(),
+        # PyTorch only remembers that the signs are different.
         "conjugate": torch.complex(torch.ones(3), torch.ones(3)).conj(),
+        "imaginary part": torch.complex(torch.ones(3), torch.ones(3)).conj().imag,
+        "negative": torch._neg_view(torch.arange(3)),
         "read only": np.broadcast_to(np.float32(5), (3, 3)),
         "one number": np.float32(1.5),
         "array of the library": h5.File,
@@ -102,7 +105,7 @@ def test_memory_of_every_kind(tmp_path):
     with h5py.File(path) as file:
         for name, thing in things.items():
             if isinstance(thing, torch.Tensor):
-                thing = thing.detach().resolve_conj().numpy()
+                thing = thing.detach().resolve_conj().resolve_neg().numpy()
             elif isinstance(thing, h5.Array):
                 thing = whole
             np.testing.assert_array_equal(file[name][()], thing)

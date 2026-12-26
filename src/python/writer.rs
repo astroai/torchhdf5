@@ -266,9 +266,8 @@ impl Value {
             return Ok(Value::Lists { shape, offsets: offsets.whole()?, values });
         }
         // Tensors of PyTorch that take part in gradients, or are on a GPU, cannot hand over their memory.
-        let object = &if object.hasattr("resolve_conj")? {
-            let here = object.call_method0("detach")?.call_method0("cpu")?;
-            here.call_method0("resolve_conj")?.call_method0("resolve_neg")?
+        let object = &if object.hasattr("detach")? {
+            object.call_method0("detach")?.call_method0("cpu")?
         } else {
             object.clone()
         };
