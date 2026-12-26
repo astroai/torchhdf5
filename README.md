@@ -125,6 +125,17 @@ On storage that takes 20 milliseconds to answer, which a small program simulates
 | Robomimic: all arrays, with `load()` | 510 | 10,700 |
 | one virtual dataset over 200 files | 230 | 4,300 |
 
+Real shared storage reads ahead for h5py too, so the gain is smaller there. The first read from a CephFS of a cluster,
+with one thread:
+
+| question | torchhdf5 | h5py |
+| --- | --- | --- |
+| Galaxy10 | 1,790 | 5,150 |
+| GOES-16: a whole image | 777 | 1,630 |
+| PBMC | 447 | 1,160 |
+| Fashion-MNIST | 222 | 212 |
+| Fashion-MNIST: 256 random images | 1.0 | 32 |
+
 ## Files
 
 `h5.File(source, library="torch", *, cache=64 << 20, other_files="folder", fill_missing=False, while_written=False)`
