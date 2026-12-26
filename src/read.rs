@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use bolide_base::direct::seems_cached;
 use bolide_base::recent::{self, Recent};
-use bolide_base::slow::{Ranges, Soon, Together, is_very_slow};
+use bolide_base::slow::{Ranges, Soon, Together};
 use bolide_base::{Source, pool};
 use torchhdf5_codecs::Buffer;
 use torchhdf5_codecs::streams;
@@ -320,9 +320,9 @@ impl Job<'_> {
         {
             return Ok(());
         }
-        let (is_near, size) = match place {
-            Where::Disk(disk, true) => (true, self.piece(disk, base, requests)),
-            _ => (false, PIECE),
+        let size = match place {
+            Where::Disk(disk, true) => self.piece(disk, base, requests),
+            _ => PIECE,
         };
         let shape = self.elements.shape;
         let mut chunk = vec![1; shape.len()];
@@ -346,7 +346,6 @@ impl Job<'_> {
         }
         let count = *ends.last().unwrap_or(&0);
         let elements: usize = requests.iter().map(|request| request.count()).sum();
-        let in_file = elements as u64 * self.size() as u64;
         let bytes = self.wants.iter().map(|want| want.size).sum::<usize>().saturating_mul(elements);
         // Many small pieces can be a wait for the disk each.
         let threads = self.threads.min((bytes / FOR_A_THREAD).max(count / 16) + 1);
@@ -370,16 +369,11 @@ impl Job<'_> {
             };
             return self.fetch(remote, count, &ranges, &task);
         }
-        // The system itself keeps a disk busy during a long read, so that questions ahead of time only take time. That is
-        // different if the disk takes very long to answer.
-        let is_simple = is_near && in_file / count.max(1) as u64 >= AT_ONCE && !is_very_slow();
-        let soon = (!is_simple).then(|| Soon::of_copies(source, count, in_file, &ranges));
+        let soon = Soon::of_copies(source, count, elements as u64 * self.size() as u64, &ranges);
         pool::try_run(count.div_ceil(at_once), threads, |batch| {
             with_desk(|desk| {
                 for number in batch * at_once..((batch + 1) * at_once).min(count) {
-                    if let Some(soon) = &soon {
-                        soon.ask(number);
-                    }
+                    soon.ask(number);
                     let (patch, start) = piece(number);
                     self.plain(source, start, &patch, desk)?;
                 }
