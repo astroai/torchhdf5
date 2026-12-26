@@ -1,24 +1,27 @@
 //! Reads a part of a dataset into tensors. Threads decode different chunks at the same time, each of them right into
 //! the place where its numbers belong, if the numbers need nothing else.
 
+mod gzip;
+
 use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::Arc;
 
+use bolide_base::slow::{Ranges, Soon, Together};
 use bolide_base::{Source, pool};
 use torchhdf5_codecs::Buffer;
+use torchhdf5_codecs::streams;
 
 use crate::cache::Cache;
 use crate::canvas::{Canvas, Stride};
 use crate::columns::Want;
 use crate::error::{Result, argument, damaged};
-use crate::filters::{Pipeline, Room};
+use crate::filters::{Gzip, Pipeline, Room};
 use crate::index::{Cells, Place, find};
 use crate::layout::Chunks;
 use crate::near::{Ahead, Fetched};
 use crate::patch::{Grid, Patch, Pieces, Row};
 use crate::request::Request;
-use crate::slow::{Ranges, Soon, Together};
 use crate::store::{Place as From, Remote, Store};
 
 /// Data without filters is split into pieces of about so many bytes, which threads read at the same time.
@@ -75,6 +78,9 @@ struct Desk {
     chunk: Buffer,
     gather: Vec<u8>,
     converted: Buffer,
+    /// For several chunks at the same time.
+    rooms: [Buffer; streams::AT_ONCE],
+    unpacker: streams::Unpacker,
 }
 
 /// The part of it that takes elements out of their chunk.
@@ -96,6 +102,7 @@ fn with_desk<T>(work: impl FnOnce(&mut Desk) -> T) -> T {
         for buffer in [&mut desk.packed, &mut desk.ahead, &mut desk.chunk, &mut desk.converted] {
             buffer.shrink(KEPT);
         }
+        desk.rooms.iter_mut().for_each(|room| room.shrink(KEPT));
         desk.room.shrink(KEPT);
         answer
     })
@@ -107,6 +114,15 @@ struct Task {
     place: Option<Place>,
     /// Which boxes want something from it, and the number of the chunk among those of the box.
     boxes: Range<usize>,
+}
+
+/// What is already there of a chunk.
+enum Have<'a> {
+    Nothing,
+    /// All of its numbers.
+    Numbers(&'a Buffer),
+    /// What gzip has packed.
+    Unpacked(&'a [u8], &'a Gzip),
 }
 
 /// Fills one canvas for each of the wanted columns.
@@ -484,16 +500,26 @@ impl Job<'_> {
         if let From::Far(remote) = &store.place {
             return self.fetch(&**remote, tasks.len(), &ranges, &|near, i, desk| {
                 let known = decoder.known(&tasks[i]);
-                decoder.task(store, near, &tasks[i], known.as_deref(), desk)
+                decoder.task(store, near, &tasks[i], known.as_deref().map_or(Have::Nothing, Have::Numbers), desk)
             });
         }
-        let at_once = tasks.len().div_ceil(threads * 16).clamp(1, 256);
-        let sizes = tasks.iter().filter_map(|task| task.place).map(|place| place.len);
-        let bytes = sizes.fold(0, u64::saturating_add);
+        let places = || tasks.iter().filter_map(|task| task.place);
+        let bytes = places().map(|place| place.len).fold(0, u64::saturating_add);
+        let gzip = if chunks.is_edge_plain { None } else { Gzip::of(pipeline) }.filter(|gzip| {
+            let count = places().count();
+            gzip::is_worth_it(gzip, count, threads, per_chunk.saturating_mul(count as u64), bytes)
+        });
+        let mut at_once = tasks.len().div_ceil(threads * 16).clamp(1, 256);
+        if gzip.is_some() {
+            at_once = at_once.next_multiple_of(streams::AT_ONCE);
+        }
         let soon = Soon::new(store.source(), tasks.len(), bytes, &ranges);
         pool::try_run(tasks.len().div_ceil(at_once), threads, |batch| {
             let numbers = batch * at_once..((batch + 1) * at_once).min(tasks.len());
-            with_desk(|desk| decoder.near(store, &tasks, numbers, &soon, desk))
+            with_desk(|desk| match &gzip {
+                Some(gzip) => gzip::near(&decoder, gzip, store, &tasks, numbers, &soon, desk),
+                None => decoder.near(store, &tasks, numbers, &soon, desk),
+            })
         })
     }
 }
@@ -554,7 +580,7 @@ impl Chunked<'_> {
                 source.read_at(buffer.sized(len as usize)?, run.start)?;
             }
             let ahead = Ahead { source, start: run.start, bytes: buffer.bytes() };
-            self.task(store, &ahead, task, known.as_deref(), desk)?;
+            self.task(store, &ahead, task, known.as_deref().map_or(Have::Nothing, Have::Numbers), desk)?;
         }
         desk.ahead = buffer;
         Ok(())
@@ -584,14 +610,21 @@ impl Chunked<'_> {
         if count > 1 { run } else { 0..0 }
     }
 
-    fn task(
-        &self,
-        store: &Store,
-        source: &dyn Source,
-        task: &Task,
-        known: Option<&Buffer>,
-        desk: &mut Desk,
-    ) -> Result<()> {
+    /// Where a chunk goes in the tensor, if all of it belongs there as it is.
+    fn direct(&self, task: &Task) -> Option<&mut [u8]> {
+        let [(_, request, number)] = self.found[task.boxes.clone()] else { return None };
+        let patch = self.grids[request as usize].patch(number, |_, _| ());
+        self.whole(&patch).map(|row| self.job.out(0, &row))
+    }
+
+    /// The only row of a box, if it is all of a chunk, and goes to the tensor as it is.
+    fn whole(&self, patch: &Patch<'_>) -> Option<Row> {
+        let (size, wants) = (self.job.size(), self.job.wants);
+        let row = patch.only_row()?;
+        (row.count * size == self.bytes as usize && wants.len() == 1 && wants[0].is_in_place(size)).then_some(row)
+    }
+
+    fn task(&self, store: &Store, source: &dyn Source, task: &Task, have: Have<'_>, desk: &mut Desk) -> Result<()> {
         let mut is_edge = false;
         let mut patches = self.found[task.boxes.clone()].iter().map(|&(_, request, number)| {
             self.grids[request as usize].patch(number, |axis, cell| {
@@ -607,11 +640,14 @@ impl Chunked<'_> {
             return patches().try_for_each(|patch| self.job.plain(source, start, patch, desk));
         }
         let start = store.position(place.address, place.len)?;
-        if known.is_none() {
+        if let Have::Nothing = have {
             self.pipeline.fits(place.len, place.mask, self.bytes)?;
         }
         let Desk { room, packed, chunk, gather, converted, .. } = desk;
         let mut decode = |out: &mut [u8]| {
+            if let Have::Unpacked(bytes, gzip) = have {
+                return gzip.undo_rest(bytes, out, room);
+            }
             let range = start..start + place.len;
             let bytes = match source.view(range) {
                 Some(bytes) => bytes,
@@ -624,18 +660,13 @@ impl Chunked<'_> {
             };
             self.pipeline.undo(bytes, place.mask, out, room)
         };
-        let (size, wants) = (self.job.size(), self.job.wants);
         let mut decoded = None;
-        let bytes: &[u8] = if let Some(known) = known {
+        let bytes: &[u8] = if let Have::Numbers(known) = have {
             known.bytes()
-        } else if let (Some(row), []) = (first.only_row(), &rest[..])
-            && row.count * size == self.bytes as usize
-            && wants.len() == 1
-            && wants[0].is_in_place(size)
-        {
+        } else if let (Some(row), []) = (self.whole(&first), &rest[..]) {
             let out = self.job.out(0, &row);
             decode(out)?;
-            wants[0].finish(out);
+            self.job.wants[0].finish(out);
             return Ok(());
         } else if let Some(cache) = self.cache {
             let mut out = cache.room(self.bytes as usize)?;

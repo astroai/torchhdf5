@@ -225,6 +225,53 @@ impl Pipeline {
     }
 }
 
+/// The filters of a pipeline that ends with gzip, and maybe with checksums after it.
+pub struct Gzip {
+    before: Pipeline,
+    /// How many bytes those before it add to a chunk.
+    more: usize,
+    sums: usize,
+}
+
+impl Gzip {
+    /// None if gzip is not there, or if it is not certain how many bytes it has packed.
+    pub fn of(pipeline: &Pipeline) -> Option<Self> {
+        let at = pipeline.0.iter().rposition(|filter| filter.id == id::DEFLATE)?;
+        let (before, sums) = (&pipeline.0[..at], &pipeline.0[at + 1..]);
+        let more = before.iter().try_fold(0, |bytes, filter| filter.packed_size(bytes))?;
+        let is_simple = sums.iter().all(|filter| filter.id == id::FLETCHER32);
+        is_simple.then(|| Self { before: Pipeline(before.to_vec()), more, sums: sums.len() })
+    }
+
+    /// Whether the bytes of the elements were sorted before.
+    pub fn is_shuffled(&self) -> bool {
+        self.before.0.iter().any(|filter| filter.id == id::SHUFFLE && filter.param(0).is_ok_and(|size| size > 1))
+    }
+
+    /// Whether nothing is left to undo after it.
+    pub fn is_all(&self) -> bool {
+        self.before.is_empty()
+    }
+
+    /// How many bytes it has packed for a chunk with so many.
+    pub fn unpacked_size(&self, chunk: usize) -> usize {
+        chunk + self.more
+    }
+
+    /// The bytes of a chunk without the checksums, which are compared.
+    pub fn stream<'a>(&self, mut packed: &'a [u8]) -> Result<&'a [u8]> {
+        for _ in 0..self.sums {
+            packed = &packed[..check_fletcher32(packed)?];
+        }
+        Ok(packed)
+    }
+
+    /// Undoes what was before gzip.
+    pub fn undo_rest(&self, unpacked: &[u8], out: &mut [u8], room: &mut Room) -> Result<()> {
+        self.before.undo(unpacked, 0, out, room)
+    }
+}
+
 enum Place {
     Packed(Range<usize>),
     Front(Range<usize>),

@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use bolide_base::Source;
 use bolide_base::lock::Lock;
+use bolide_base::slow::{Timed, Together, is_slow, is_very_slow};
 
 use crate::cursor::{Cursor, Sizes, is_right};
 use crate::error::{Result, damaged, unsupported};
-use crate::slow::{Timed, Together, is_slow, is_very_slow};
 
 /// Structures are small and lie close together, so they are read in blocks of this size, which stay in memory.
 const BLOCK: u64 = 16 << 10;

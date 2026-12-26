@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use bolide_base::Error;
 use bolide_base::lock::Lock;
+use bolide_base::slow::wait_for_all;
 
 use crate::attribute;
 use crate::cache::{self, Cache};
@@ -13,7 +14,6 @@ use crate::dataset::{About, Dataset};
 use crate::error::{Result, damaged, unsupported};
 use crate::link::{self, Link, Target};
 use crate::object::{Header, kind};
-use crate::slow::wait_for_all;
 use crate::store::{Place, Store};
 use crate::values::Part;
 

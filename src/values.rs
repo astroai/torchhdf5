@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use bolide_base::slow::{WINDOW, wait_for_all};
 use bolide_base::{Array, DType, pool};
 
 use crate::attribute::Attribute;
@@ -13,7 +14,6 @@ use crate::datatype::{Datatype, Padding};
 use crate::error::{Error, Result, argument, damaged, unsupported};
 use crate::heap::{GlobalHeap, GlobalHeaps};
 use crate::request::{Request, in_a_row};
-use crate::slow::{WINDOW, wait_for_all};
 use crate::store::Store;
 
 pub enum Values {

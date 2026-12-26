@@ -110,6 +110,57 @@ def test_shapes(path):
         same(cube[:, choice, 0], truth[:, mask, 0])
 
 
+def gzip_file(path, steps, data, chunk):
+    """Writes chunks with these filters in this order. Some chunks are missing, and one was written without filters."""
+    properties = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+    properties.set_chunk(chunk)
+    for step in steps:
+        {"shuffle": properties.set_shuffle, "sum": properties.set_fletcher32}.get(
+            step, lambda: properties.set_deflate(4)
+        )()
+    with h5py.File(path, "w") as file:
+        space = h5py.h5s.create_simple(data.shape)
+        dataset = h5py.Dataset(h5py.h5d.create(file.id, b"x", h5py.h5t.py_create(data.dtype), space, properties))
+        dataset[: chunk[0] * 9] = data[: chunk[0] * 9]
+        dataset[chunk[0] * 10 :] = data[chunk[0] * 10 :]
+        plain = data[chunk[0] : 2 * chunk[0], : chunk[1]]
+        dataset.id.write_direct_chunk((chunk[0], 0), plain.tobytes(), filter_mask=(1 << len(steps)) - 1)
+    data[chunk[0] * 9 : chunk[0] * 10] = 0
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("steps", ["gzip", "shuffle gzip", "shuffle gzip sum", "sum gzip", "shuffle sum gzip sum"])
+def test_many_chunks_with_gzip(tmp_path, steps, threads):
+    """Each thread unpacks several of them at the same time."""
+    data = np.random.default_rng(0).normal(size=(330, 150)).cumsum(0).round(2)
+    gzip_file(tmp_path / "x.h5", steps.split(), data, (16, 25))
+    dataset = h5.File(tmp_path / "x.h5")["x"]
+    rows = np.random.default_rng(1).integers(0, 330, 100)
+    for _ in range(2):
+        same(dataset.read(threads=threads), data)
+        same(dataset.read((slice(5, 320, 3), slice(7, None)), threads=threads), data[5:320:3, 7:])
+        same(dataset.read(rows, threads=threads), data[rows])
+    # All of a chunk is next to each other in the tensor.
+    gzip_file(tmp_path / "y.h5", steps.split(), data := data[:320, :25].copy(), (4, 25))
+    same(h5.File(tmp_path / "y.h5")["x"].read(threads=threads), data)
+
+
+@pytest.mark.parametrize("steps", ["gzip", "shuffle gzip", "gzip sum"])
+def test_one_damaged_chunk_with_gzip(tmp_path, steps):
+    data = np.random.default_rng(0).normal(size=(320, 50)).round(2)
+    gzip_file(tmp_path / "x.h5", steps.split(), data, (8, 25))
+    with h5py.File(tmp_path / "x.h5") as file:
+        places = [file["x"].id.get_chunk_info(i) for i in (4, 40, 77)]
+    whole = (tmp_path / "x.h5").read_bytes()
+    for place in places:
+        for at in (0, 40, place.size // 2, place.size - 2):
+            changed = bytearray(whole)
+            changed[place.byte_offset + at] ^= 0x55
+            with pytest.raises(OSError, match="damaged"):
+                h5.File(bytes(changed))["x"].read(threads=1)
+    same(h5.File(whole)["x"].read(threads=1), data)
+
+
 def test_wrong_indexes(path):
     file = h5.File(path)
     cube = file["cube"]

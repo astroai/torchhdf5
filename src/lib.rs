@@ -24,7 +24,6 @@ mod patch;
 pub mod python;
 mod read;
 mod request;
-mod slow;
 mod space;
 mod store;
 mod values;

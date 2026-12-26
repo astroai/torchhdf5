@@ -13,6 +13,11 @@ mod shuffle;
 #[allow(unsafe_code)]
 pub mod wide;
 
+/// Several streams of deflate at the same time on one thread.
+pub mod streams {
+    pub use bolide_pack::deflate::{AT_ONCE, Job, Jobs, SPARE, Trouble, Unpacker, Wrapper};
+}
+
 pub use bolide_base::{Error, Result};
 pub use buffer::Buffer;
 pub use checksum::fletcher32;

@@ -3,6 +3,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use bolide_base::slow::{Timed, WINDOW, is_slow, wait_for_all};
 use bolide_base::{DType, Error, Source, pool};
 
 use crate::canvas::Canvas;
@@ -17,7 +18,6 @@ use crate::layout::Layout;
 use crate::object::{Header, kind};
 use crate::read::{Elements, Storage, read};
 use crate::request::{Axis, Request};
-use crate::slow::{Timed, WINDOW, is_slow, wait_for_all};
 use crate::space::Space;
 use crate::store::Place;
 use crate::virtuals::{Mapping, Selection, are_apart};
