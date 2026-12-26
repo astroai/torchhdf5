@@ -105,15 +105,16 @@ A machine of a cluster with a newer Xeon (Platinum 8568Y+) gave 16 processors:
 
 | question | 16 threads | h5py |
 | --- | --- | --- |
-| Galaxy10 | 175 | 4,830 |
-| GOES-16: a whole image | 72 | 1,500 |
-| LIGO | 75 | 1,230 |
-| NCEP: a year on the whole Earth | 17 | 349 |
-| PBMC | 41 | 882 |
-| Fashion-MNIST | 6.5 | 87 |
+| Galaxy10 | 192 | 5,140 |
+| GOES-16: a whole image | 79 | 1,590 |
+| LIGO | 70 | 1,260 |
+| NCEP: a year on the whole Earth | 18 | 384 |
+| PBMC | 40 | 981 |
+| Fashion-MNIST | 7.6 | 99 |
 
-Over all 55 questions of the test bench, most of them with one thread, torchhdf5 was 6.6 times as fast as h5py there, as
-the geometric mean. The smallest gains are those where the system copies plain numbers, 1.1 to 1.4 times.
+Over all 55 questions of the test bench, most of them with one thread and one processor, torchhdf5 was 6.1 times as fast
+as h5py there, as the geometric mean, and never slower. The gain is smallest where the system copies plain numbers. The
+first read of a whole plain array from a disk takes about as long as with h5py.
 
 On storage that takes 20 milliseconds to answer, which a small program simulates here, with 4 threads:
 
