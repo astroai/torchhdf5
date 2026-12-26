@@ -9,8 +9,9 @@ use std::fs;
 use std::ops::Range;
 use std::sync::Arc;
 
+use bolide_base::direct::seems_cached;
 use bolide_base::recent::{self, Recent};
-use bolide_base::slow::{Ranges, Soon, Together};
+use bolide_base::slow::{Ranges, Soon, Together, is_very_slow};
 use bolide_base::{Source, pool};
 use torchhdf5_codecs::Buffer;
 use torchhdf5_codecs::streams;
@@ -30,6 +31,9 @@ pub use gzip::Race;
 
 /// Data without filters is split into pieces of about so many bytes, which threads read at the same time.
 const PIECE: u64 = 2 << 20;
+/// The same for what a disk of this machine still has to deliver. The longer a read is, the less often the disk waits
+/// for the next one, and threads that share it in small pieces get in each other's way.
+const FROM_DISK: u64 = 64 << 20;
 /// Rows with so many bytes between them are read at once, because one read more takes as long as that.
 const GAP: u64 = 8 << 10;
 /// Rows are read at once up to so many bytes, which still fit into a cache.
@@ -77,8 +81,8 @@ pub enum Storage<'a> {
 #[derive(Clone, Copy)]
 pub enum Where<'a> {
     Anywhere,
-    /// It is this file on a disk.
-    Disk(&'a fs::File),
+    /// It is this file, and whether that is on a disk of this machine.
+    Disk(&'a fs::File, bool),
     /// This is the same source, which is far away.
     Far(&'a dyn Remote),
 }
@@ -296,18 +300,35 @@ impl Job<'_> {
         debug_assert!(all.is_ok());
     }
 
+    /// How long pieces should be on a disk of this machine.
+    fn piece(&self, disk: &fs::File, base: u64, requests: &[&Request]) -> u64 {
+        let ([request], [want]) = (requests, self.wants) else { return PIECE };
+        let row = Grid::new(request, self.elements.shape).patch(0, |_, _| ()).only_row();
+        let Some(row) = row.filter(|_| want.is_in_place(self.size())) else { return PIECE };
+        let start = base + row.from as u64 * self.size() as u64;
+        let range = start..start + row.count as u64 * self.size() as u64;
+        let is_cold = || seems_cached(disk, std::slice::from_ref(&range)) == Some(false);
+        // One for each thread, because some disks need several reads at the same time.
+        let largest = ((range.end - range.start) / self.threads.max(1) as u64).min(FROM_DISK);
+        if largest > PIECE && is_cold() { largest } else { PIECE }
+    }
+
     /// Data in one piece, which is split here so that several threads can read it.
     fn flat(&self, source: &dyn Source, base: u64, place: Where<'_>, requests: &[&Request]) -> Result<()> {
-        if let (Where::Disk(disk), [request]) = (place, requests)
+        if let (Where::Disk(disk, _), [request]) = (place, requests)
             && direct::flat(self, disk, base, request)?
         {
             return Ok(());
         }
+        let (is_near, size) = match place {
+            Where::Disk(disk, true) => (true, self.piece(disk, base, requests)),
+            _ => (false, PIECE),
+        };
         let shape = self.elements.shape;
         let mut chunk = vec![1; shape.len()];
         let mut inner = self.size() as u64;
         for axis in (0..shape.len()).rev() {
-            chunk[axis] = (PIECE / inner).clamp(1, shape[axis].max(1));
+            chunk[axis] = (size / inner).clamp(1, shape[axis].max(1));
             inner *= shape[axis].max(1);
             if chunk[axis] < shape[axis] {
                 break;
@@ -325,6 +346,7 @@ impl Job<'_> {
         }
         let count = *ends.last().unwrap_or(&0);
         let elements: usize = requests.iter().map(|request| request.count()).sum();
+        let in_file = elements as u64 * self.size() as u64;
         let bytes = self.wants.iter().map(|want| want.size).sum::<usize>().saturating_mul(elements);
         // Many small pieces can be a wait for the disk each.
         let threads = self.threads.min((bytes / FOR_A_THREAD).max(count / 16) + 1);
@@ -348,11 +370,16 @@ impl Job<'_> {
             };
             return self.fetch(remote, count, &ranges, &task);
         }
-        let soon = Soon::of_copies(source, count, elements as u64 * self.size() as u64, &ranges);
+        // The system itself keeps a disk busy during a long read, so that questions ahead of time only take time. That is
+        // different if the disk takes very long to answer.
+        let is_simple = is_near && in_file / count.max(1) as u64 >= AT_ONCE && !is_very_slow();
+        let soon = (!is_simple).then(|| Soon::of_copies(source, count, in_file, &ranges));
         pool::try_run(count.div_ceil(at_once), threads, |batch| {
             with_desk(|desk| {
                 for number in batch * at_once..((batch + 1) * at_once).min(count) {
-                    soon.ask(number);
+                    if let Some(soon) = &soon {
+                        soon.ask(number);
+                    }
                     let (patch, start) = piece(number);
                     self.plain(source, start, &patch, desk)?;
                 }

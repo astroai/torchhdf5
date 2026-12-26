@@ -440,7 +440,7 @@ import os, sys
 import h5py, numpy as np, torchhdf5 as h5
 path, name, threads = sys.argv[1], sys.argv[2], int(sys.argv[3])
 truth = h5py.File(path)[name]
-for key in [slice(None), slice(100, 1900), slice(None, None, 7)]:
+for key in [slice(None), slice(100, -100), slice(None, None, 7)]:
     with open(path, "rb") as file:
         os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
     found = h5.File(path, "numpy")[name].read(key, threads=threads)
@@ -456,6 +456,7 @@ def test_files_that_are_not_in_memory(tmp_path):
     with h5py.File(path, "w", userblock_size=512) as file:
         file["odd"] = np.zeros(77, "i1")
         file["plain"] = data
+        file["long"] = np.arange(5e6).reshape(5000, 1000)
         file["swapped"] = data.astype(">f4")
         file.create_dataset("chunks", data=data, chunks=(100, 1000))
         file.create_dataset("gzip", data=data, chunks=(16, 500), compression="gzip", shuffle=True)
@@ -466,7 +467,7 @@ def test_files_that_are_not_in_memory(tmp_path):
     for threads in "13":
         runs = {
             name: subprocess.Popen([sys.executable, "-c", COLD, path, name, threads], stderr=subprocess.PIPE)
-            for name in ("plain", "swapped", "chunks", "gzip", "rows", "lzf")
+            for name in ("plain", "long", "swapped", "chunks", "gzip", "rows", "lzf")
         }
         for name, run in runs.items():
             assert run.wait() == 0, (name, threads, run.stderr.read())

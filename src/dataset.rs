@@ -394,7 +394,7 @@ impl Dataset {
                 let bytes = about.space.count() * about.datatype.size as u64;
                 let place = match (&store.place, store.disk()) {
                     (Place::Far(remote), _) => Where::Far(&**remote),
-                    (_, Some(disk)) => Where::Disk(disk),
+                    (_, Some(disk)) => Where::Disk(disk, store.is_near()),
                     _ => Where::Anywhere,
                 };
                 Storage::Flat(store.source(), store.position(*address, bytes)?, place)

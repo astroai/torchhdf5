@@ -222,6 +222,11 @@ impl Store {
         Ok(store)
     }
 
+    /// Whether it is on a disk of this machine.
+    pub fn is_near(&self) -> bool {
+        self.is_near
+    }
+
     pub fn disk(&self) -> Option<&fs::File> {
         self.disk.as_deref()
     }
