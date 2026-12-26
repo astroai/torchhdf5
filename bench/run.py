@@ -30,7 +30,7 @@ def rows(length, count, seed=0):
 
 def whole(name, path):
     def ask(folder):
-        ours, theirs = h5.File(folder / name, cache=0), h5py.File(folder / name, rdcc_nbytes=0)
+        ours, theirs = h5.File(folder / name, cache=False), h5py.File(folder / name, rdcc_nbytes=0)
         a, b = ours[path], theirs[path]
         return {
             "torchhdf5": lambda: a[...],
@@ -54,7 +54,7 @@ for title, name, path in [
 
 @question
 def whole_table_blosc(folder):
-    a, b = h5.File(folder / "toptag.h5", cache=0)["table/table"], h5py.File(folder / "toptag.h5")["table/table"]
+    a, b = h5.File(folder / "toptag.h5", cache=False)["table/table"], h5py.File(folder / "toptag.h5")["table/table"]
     return {
         "torchhdf5": lambda: a["values_block_0"],
         "torchhdf5, 1 thread": lambda: a.read("values_block_0", threads=1),
@@ -71,7 +71,7 @@ def boxes(name, path, size, count=100):
         keys = [tuple(slice(s, s + n) for s, n in zip(start, size)) for start in starts.tolist()]
 
         def fresh():
-            return h5.File(folder / name, cache=0)[path]
+            return h5.File(folder / name, cache=False)[path]
 
         c = fresh()
         return {

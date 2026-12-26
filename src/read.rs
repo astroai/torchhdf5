@@ -1,18 +1,20 @@
 //! Reads a part of a dataset into tensors. Threads decode different chunks at the same time, each of them right into
 //! the place where its numbers belong, if the numbers need nothing else.
 
+mod direct;
 mod gzip;
 
 use std::cell::RefCell;
+use std::fs;
 use std::ops::Range;
 use std::sync::Arc;
 
+use bolide_base::recent::Recent;
 use bolide_base::slow::{Ranges, Soon, Together};
 use bolide_base::{Source, pool};
 use torchhdf5_codecs::Buffer;
 use torchhdf5_codecs::streams;
 
-use crate::cache::Cache;
 use crate::canvas::{Canvas, Stride};
 use crate::columns::Want;
 use crate::error::{Result, argument, damaged};
@@ -43,20 +45,38 @@ const SMALL: u64 = 16 << 10;
 /// up to so many bytes.
 const AHEAD: u64 = 128 << 10;
 
+/// Chunks that were decoded lately. In a damaged file, two datasets can have the same chunk, so the key is the address of
+/// the dataset, and that of the chunk.
+pub type Kept = Recent<(u64, u64), Arc<Buffer>>;
+
+/// One call keeps no more bytes than this, unless they belong to a single chunk.
+const KEEP_AT_ONCE: usize = 256 << 20;
+
 /// Where the bytes of the elements are.
 pub enum Storage<'a> {
-    /// One after the other in some source, from this byte on. The last one is the same source if it is far away.
-    Flat(&'a dyn Source, u64, Option<&'a dyn Remote>),
+    /// One after the other in some source, from this byte on.
+    Flat(&'a dyn Source, u64, Where<'a>),
     Chunked {
         store: &'a Store,
         /// The address of the dataset.
         owner: u64,
         chunks: &'a Chunks,
         pipeline: &'a Pipeline,
-        cache: &'a Cache,
+        /// None if nothing should stay in memory.
+        kept: Option<&'a Kept>,
     },
     /// Nowhere, because nobody has written any.
     Nowhere,
+}
+
+/// What more is known about a source.
+#[derive(Clone, Copy)]
+pub enum Where<'a> {
+    Anywhere,
+    /// It is this file on a disk.
+    Disk(&'a fs::File),
+    /// This is the same source, which is far away.
+    Far(&'a dyn Remote),
 }
 
 /// All about the elements that has to be known to read them.
@@ -112,6 +132,8 @@ fn with_desk<T>(work: impl FnOnce(&mut Desk) -> T) -> T {
 struct Task {
     /// None if nobody has written it.
     place: Option<Place>,
+    /// Whether to keep the chunk when it is decoded.
+    stays: bool,
     /// Which boxes want something from it, and the number of the chunk among those of the box.
     boxes: Range<usize>,
 }
@@ -150,11 +172,16 @@ pub fn read(
             }
             Ok(())
         }
-        Storage::Flat(source, base, remote) => job.flat(*source, *base, *remote, &requests),
-        Storage::Chunked { store, owner, chunks, pipeline, cache } => {
-            job.chunked(store, *owner, chunks, pipeline, cache, &requests)
+        Storage::Flat(source, base, place) => job.flat(*source, *base, *place, &requests),
+        Storage::Chunked { store, owner, chunks, pipeline, kept } => {
+            job.chunked(store, *owner, chunks, pipeline, *kept, &requests)
         }
     }
+}
+
+/// Where the first wanted element of an array is that lies in the file as it is, counted in elements.
+pub fn first(request: &Request, shape: &[u64]) -> u64 {
+    if request.count() == 0 { 0 } else { Grid::new(request, shape).patch(0, |_, _| ()).from as u64 }
 }
 
 struct Job<'a> {
@@ -266,7 +293,12 @@ impl Job<'_> {
     }
 
     /// Data in one piece, which is split here so that several threads can read it.
-    fn flat(&self, source: &dyn Source, base: u64, remote: Option<&dyn Remote>, requests: &[&Request]) -> Result<()> {
+    fn flat(&self, source: &dyn Source, base: u64, place: Where<'_>, requests: &[&Request]) -> Result<()> {
+        if let (Where::Disk(disk), [request]) = (place, requests)
+            && direct::flat(self, disk, base, request)?
+        {
+            return Ok(());
+        }
         let shape = self.elements.shape;
         let mut chunk = vec![1; shape.len()];
         let mut inner = self.size() as u64;
@@ -305,7 +337,7 @@ impl Job<'_> {
             let (patch, start) = piece(number);
             self.places(start, &patch, work);
         };
-        if let Some(remote) = remote {
+        if let Where::Far(remote) = place {
             let task = |near: &Fetched<'_>, number: usize, desk: &mut Desk| {
                 let (patch, start) = piece(number);
                 self.plain(near, start, &patch, desk)
@@ -440,7 +472,7 @@ impl Job<'_> {
         owner: u64,
         chunks: &Chunks,
         pipeline: &Pipeline,
-        cache: &Cache,
+        kept: Option<&Kept>,
         requests: &[&Request],
     ) -> Result<()> {
         pipeline.check()?;
@@ -474,14 +506,27 @@ impl Job<'_> {
                 {
                     last.boxes.end = i + 1;
                 }
-                _ => tasks.push(Task { place: *place, boxes: i..i + 1 }),
+                _ => tasks.push(Task { place: *place, stays: false, boxes: i..i + 1 }),
+            }
+        }
+        let elements: usize = requests.iter().map(|request| request.count()).sum();
+        let wanted = elements.saturating_mul(self.wants.iter().map(|want| want.size).sum());
+        let unpacked = tasks.len().saturating_mul(per_chunk as usize);
+        let can_stay = is_filtered && (tasks.len() == 1 || unpacked <= KEEP_AT_ONCE);
+        // Whether the call takes only a part of its chunks. Then the next one probably wants another part of them.
+        let is_part = wanted < unpacked / 4 * 3;
+        if let Some(kept) = kept.filter(|_| can_stay) {
+            for task in &mut tasks {
+                // A whole chunk stays only from its second use on, because most programs read each of them once.
+                task.stays = task.place.is_some_and(|place| is_part || kept.was_seen((owner, place.address)));
             }
         }
         let decoder = Chunked {
             job: self,
             chunks,
             pipeline,
-            cache: (is_filtered && cache.has_room(tasks.len(), per_chunk as usize)).then_some(cache),
+            kept: kept.filter(|_| can_stay),
+            is_part,
             owner,
             grids: &grids,
             found: &found,
@@ -489,12 +534,8 @@ impl Job<'_> {
         };
         // If a few chunks were decoded lately, probably all were, and only what is copied is work.
         let few = tasks.iter().step_by(tasks.len() / 4 + 1);
-        let work = if decoder.cache.is_some() && few.into_iter().all(|task| decoder.known(task).is_some()) {
-            let elements: usize = requests.iter().map(|request| request.count()).sum();
-            elements * self.wants.iter().map(|want| want.size).sum::<usize>()
-        } else {
-            tasks.len() * per_chunk as usize
-        };
+        let is_known = decoder.kept.is_some() && few.into_iter().all(|task| decoder.known(task).is_some());
+        let work = if is_known { wanted } else { unpacked };
         let threads = self.threads.min(work.div_ceil(FOR_A_THREAD)).max(1);
         let ranges = |i: usize, work: &mut dyn FnMut(Range<u64>)| decoder.places(store, &tasks[i], work);
         if let From::Far(remote) = &store.place {
@@ -513,12 +554,18 @@ impl Job<'_> {
         if gzip.is_some() {
             at_once = at_once.next_multiple_of(streams::AT_ONCE);
         }
+        if let Some(disk) = store.disk()
+            && direct::chunked(&decoder, disk, store, &tasks, gzip.as_ref(), (at_once, threads), bytes)?
+        {
+            return Ok(());
+        }
         let soon = Soon::new(store.source(), tasks.len(), bytes, &ranges);
+        let (whole, soon) = ((store, store.source()), |i: usize| soon.ask(i));
         pool::try_run(tasks.len().div_ceil(at_once), threads, |batch| {
             let numbers = batch * at_once..((batch + 1) * at_once).min(tasks.len());
             with_desk(|desk| match &gzip {
-                Some(gzip) => gzip::near(&decoder, gzip, store, &tasks, numbers, &soon, desk),
-                None => decoder.near(store, &tasks, numbers, &soon, desk),
+                Some(gzip) => gzip::near(&decoder, gzip, whole, &tasks, numbers, &soon, desk),
+                None => decoder.near(whole, &tasks, numbers, &soon, desk),
             })
         })
     }
@@ -528,7 +575,9 @@ struct Chunked<'a> {
     job: &'a Job<'a>,
     chunks: &'a Chunks,
     pipeline: &'a Pipeline,
-    cache: Option<&'a Cache>,
+    kept: Option<&'a Kept>,
+    /// Whether the call takes only a part of its chunks.
+    is_part: bool,
     owner: u64,
     grids: &'a [Grid<'a>],
     found: &'a [(Option<Place>, u32, usize)],
@@ -539,7 +588,7 @@ struct Chunked<'a> {
 impl Chunked<'_> {
     /// The chunk of a task, if it was decoded lately.
     fn known(&self, task: &Task) -> Option<Arc<Buffer>> {
-        self.cache?.get((self.owner, task.place?.address))
+        self.kept?.get((self.owner, task.place?.address))
     }
 
     /// Calls `work` with the places that a task reads, for [`Soon`].
@@ -554,23 +603,23 @@ impl Chunked<'_> {
         }
     }
 
-    /// Does some tasks with chunks of a file that is not far away, in the order of the file.
+    /// Does some tasks with chunks of a file that is not far away, in the order of the file. The bytes come from a source
+    /// that is the store or has parts of it. `soon` hears about each task before its bytes are read.
     fn near(
         &self,
-        store: &Store,
+        (store, source): (&Store, &dyn Source),
         tasks: &[Task],
         numbers: Range<usize>,
-        soon: &Soon<'_>,
+        soon: &dyn Fn(usize),
         desk: &mut Desk,
     ) -> Result<()> {
-        let source = store.source();
         let mut buffer = std::mem::take(&mut desk.ahead);
         let mut run = 0..0;
         for i in numbers.clone() {
             let task = &tasks[i];
             let known = self.known(task);
             if known.is_none() {
-                soon.ask(i);
+                soon(i);
             }
             let is_ahead = |place: Place| store.position(place.address, 0).is_ok_and(|start| run.contains(&start));
             if known.is_none() && !task.place.is_some_and(is_ahead) {
@@ -610,8 +659,11 @@ impl Chunked<'_> {
         if count > 1 { run } else { 0..0 }
     }
 
-    /// Where a chunk goes in the tensor, if all of it belongs there as it is.
+    /// Where a chunk goes in the tensor, if all of it belongs there as it is, and nowhere else.
     fn direct(&self, task: &Task) -> Option<&mut [u8]> {
+        if task.stays {
+            return None;
+        }
         let [(_, request, number)] = self.found[task.boxes.clone()] else { return None };
         let patch = self.grids[request as usize].patch(number, |_, _| ());
         self.whole(&patch).map(|row| self.job.out(0, &row))
@@ -663,13 +715,15 @@ impl Chunked<'_> {
         let mut decoded = None;
         let bytes: &[u8] = if let Have::Numbers(known) = have {
             known.bytes()
-        } else if let (Some(row), []) = (self.whole(&first), &rest[..]) {
+        } else if let (Some(row), []) = (self.whole(&first), &rest[..])
+            && !task.stays
+        {
             let out = self.job.out(0, &row);
             decode(out)?;
             self.job.wants[0].finish(out);
             return Ok(());
-        } else if let Some(cache) = self.cache {
-            let mut out = cache.room(self.bytes as usize)?;
+        } else if task.stays {
+            let mut out = Buffer::default();
             decode(out.sized(self.bytes as usize)?)?;
             decoded.insert(out).bytes()
         } else {
@@ -680,8 +734,8 @@ impl Chunked<'_> {
         for patch in patches() {
             self.job.unpack(bytes, 0, patch, &mut Unpack { gather, converted })?;
         }
-        if let (Some(cache), Some(decoded)) = (self.cache, decoded) {
-            cache.keep((self.owner, place.address), decoded.into());
+        if let (Some(kept), Some(decoded)) = (self.kept, decoded) {
+            kept.keep((self.owner, place.address), Arc::new(decoded), self.bytes as usize, self.is_part);
         }
         Ok(())
     }

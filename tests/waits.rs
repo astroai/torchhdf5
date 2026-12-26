@@ -61,7 +61,7 @@ impl Source for Distant {
     }
 
     fn prepare(&self, range: Range<u64>) {
-        assert!(range.end <= self.size() && range.end - range.start <= 128 << 10, "{range:?} of {}", self.size());
+        assert!(range.end <= self.size(), "{range:?} of {}", self.size());
         self.ask(&range);
     }
 }

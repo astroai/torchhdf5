@@ -10,7 +10,7 @@
 >>> h5.save("new.h5", {"images": tensor, "names": ["one", "two"]}, compression="gzip")
 """
 
-from ._native import Array, Attributes, Dataset, File, Group, Reference, Writer
+from ._native import Array, Attributes, Dataset, File, Group, Reference, Writer, keep_unpacked
 from .ragged import Ragged
 from .samples import Samples
 from .whole import load, save
@@ -25,6 +25,7 @@ __all__ = [
     "Reference",
     "Samples",
     "Writer",
+    "keep_unpacked",
     "load",
     "save",
 ]

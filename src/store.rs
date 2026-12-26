@@ -1,6 +1,7 @@
 //! The structures of a file as checked bytes, and the superblock, which says how to read all others.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::hash::Hash;
 use std::ops::{Deref, Range};
 use std::sync::Arc;
@@ -103,6 +104,8 @@ enum Kind {
 
 pub struct Store {
     pub place: Place,
+    /// The same file, if it is on a disk.
+    disk: Option<Arc<fs::File>>,
     size: u64,
     /// Where address 0 is. Some programs put their own bytes in front of the HDF5 file.
     base: u64,
@@ -128,6 +131,7 @@ impl Store {
         let len = place.source().size();
         let mut store = Store {
             place,
+            disk: None,
             size: len,
             base: 0,
             sizes: Sizes { offset: 8, length: 8 },
@@ -197,6 +201,15 @@ impl Store {
             store.ask(len.saturating_sub(AROUND)..len);
         }
         Ok(store)
+    }
+
+    /// Says that the place is this file.
+    pub fn is_on_disk(&mut self, file: Arc<fs::File>) {
+        self.disk = Some(file);
+    }
+
+    pub fn disk(&self) -> Option<&fs::File> {
+        self.disk.as_deref()
     }
 
     pub fn source(&self) -> &dyn Source {

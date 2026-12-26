@@ -9,11 +9,11 @@ use bolide_base::lock::Lock;
 use bolide_base::slow::wait_for_all;
 
 use crate::attribute;
-use crate::cache::{self, Cache};
 use crate::dataset::{About, Dataset};
 use crate::error::{Result, damaged, unsupported};
 use crate::link::{self, Link, Target};
 use crate::object::{Header, kind};
+use crate::read::Kept;
 use crate::store::{Place, Store};
 use crate::values::Part;
 
@@ -28,8 +28,9 @@ pub enum Others {
 
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// So many bytes of decoded chunks stay in memory.
-    pub cache: usize,
+    /// Keep decoded chunks, for whoever wants another part of the same ones. [`bolide_base::recent::limit`] says how many
+    /// bytes those of all files may take together.
+    pub cache: bool,
     pub others: Others,
     /// Let what is in files that are missing have the fill value, as the HDF5 library does.
     pub fill_missing: bool,
@@ -39,7 +40,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { cache: cache::DEFAULT, others: Others::Folder, fill_missing: false, while_written: false }
+        Self { cache: true, others: Others::Folder, fill_missing: false, while_written: false }
     }
 }
 
@@ -55,7 +56,8 @@ const HEADER: u64 = 1 << 10;
 
 pub struct File {
     pub(crate) store: Store,
-    pub(crate) cache: Cache,
+    /// Decoded chunks by the address of their dataset, and their own one.
+    pub(crate) kept: Option<Kept>,
     path: Option<PathBuf>,
     options: Options,
     others: Lock<Vec<(PathBuf, Arc<File>)>>,
@@ -74,14 +76,27 @@ pub enum Object {
 impl File {
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Arc<File>> {
         let path = path.as_ref();
-        let source = Arc::new(bolide_base::File::open(path)?);
-        let file = Self::new(Place::Near(source), Some(path.to_path_buf()), options);
+        let source = bolide_base::File::open(path)?;
+        let disk = source.file().clone();
+        let file = Self::of(Place::Near(Arc::new(source)), Some(disk), Some(path.to_path_buf()), options);
         file.map_err(|error| error.at(path.display()))
     }
 
     /// A file that is somewhere else, for example in memory. Without a path, it leads to no other files.
     pub fn new(place: Place, path: Option<PathBuf>, options: Options) -> Result<Arc<File>> {
-        let store = Store::open(place)?;
+        Self::of(place, None, path, options)
+    }
+
+    fn of(
+        place: Place,
+        disk: Option<Arc<std::fs::File>>,
+        path: Option<PathBuf>,
+        options: Options,
+    ) -> Result<Arc<File>> {
+        let mut store = Store::open(place)?;
+        if let Some(disk) = disk {
+            store.is_on_disk(disk);
+        }
         if store.is_open_elsewhere && !options.while_written {
             return Err(Error::File(
                 "another program has this file open to write, or has ended without closing it, so what is in it may be \
@@ -99,7 +114,7 @@ impl File {
         }
         Ok(Arc::new(File {
             store,
-            cache: Cache::new(options.cache),
+            kept: options.cache.then(Kept::default),
             path,
             options,
             others: Lock::default(),

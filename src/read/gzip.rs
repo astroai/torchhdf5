@@ -6,7 +6,6 @@
 use std::ops::Range;
 
 use bolide_base::Source;
-use bolide_base::slow::Soon;
 use torchhdf5_codecs::Buffer;
 use torchhdf5_codecs::streams::{AT_ONCE, Job, Jobs, SPARE, Trouble, Wrapper};
 
@@ -39,13 +38,12 @@ pub fn is_worth_it(gzip: &Gzip, count: usize, threads: usize, bytes: u64, packed
 pub fn near(
     decoder: &Chunked<'_>,
     gzip: &Gzip,
-    store: &Store,
+    (store, source): (&Store, &dyn Source),
     tasks: &[Task],
     mut numbers: Range<usize>,
-    soon: &Soon<'_>,
+    soon: &dyn Fn(usize),
     desk: &mut Desk,
 ) -> Result<()> {
-    let source = store.source();
     let bytes = gzip.unpacked_size(decoder.bytes as usize);
     let (mut buffer, mut rooms) = (std::mem::take(&mut desk.ahead), std::mem::take(&mut desk.rooms));
     let mut unpacker = std::mem::take(&mut desk.unpacker);
@@ -62,7 +60,7 @@ pub fn near(
                 decoder.task(store, source, task, Have::Numbers(&known), desk)?;
                 continue;
             }
-            soon.ask(i);
+            soon(i);
             match task.place {
                 // The others are something special, or damaged.
                 Some(place) if place.mask == 0 && place.len <= 2 * decoder.bytes => {
@@ -84,7 +82,7 @@ pub fn near(
             free.push(room.sized(bytes + SPARE)?);
         }
         let waiting = group.iter().map(|(task, _)| *task).zip(packed);
-        let mut streams = Streams { decoder, gzip, store, waiting, free, desk, result: Ok(()) };
+        let mut streams = Streams { decoder, gzip, store, source, waiting, free, desk, result: Ok(()) };
         unpacker.unpack_each(Wrapper::Zlib, &mut streams);
         streams.result?;
     }
@@ -124,6 +122,7 @@ struct Streams<'a, 'd, I> {
     decoder: &'a Chunked<'a>,
     gzip: &'a Gzip,
     store: &'a Store,
+    source: &'a dyn Source,
     waiting: I,
     /// Memory for chunks that cannot go right into the tensor.
     free: Vec<&'a mut [u8]>,
@@ -154,7 +153,7 @@ impl<'a, I: Iterator<Item = (&'a Task, &'a [u8])>> Jobs<'a> for Streams<'a, '_, 
     }
 
     fn done(&mut self, job: Job<'a, Label<'a>>, result: std::result::Result<(usize, usize), Trouble>) {
-        let Self { decoder, gzip, store, desk, .. } = self;
+        let Self { decoder, gzip, store, source, desk, .. } = self;
         let Job { out, label: Label { task, is_direct }, .. } = job;
         let bytes = gzip.unpacked_size(decoder.bytes as usize);
         let done: Result<(), Error> = match result {
@@ -163,11 +162,11 @@ impl<'a, I: Iterator<Item = (&'a Task, &'a [u8])>> Jobs<'a> for Streams<'a, '_, 
                     decoder.job.wants[0].finish(out);
                     Ok(())
                 } else {
-                    decoder.task(store, store.source(), task, Have::Unpacked(&out[..bytes], gzip), desk)
+                    decoder.task(store, *source, task, Have::Unpacked(&out[..bytes], gzip), desk)
                 }
             }
             // The decoder for one stream has the last word, and knows what is wrong.
-            _ => decoder.task(store, store.source(), task, Have::Nothing, desk),
+            _ => decoder.task(store, *source, task, Have::Nothing, desk),
         };
         if !is_direct {
             self.free.push(out);

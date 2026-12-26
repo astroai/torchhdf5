@@ -2,7 +2,6 @@
 
 mod attribute;
 mod btree2;
-mod cache;
 #[allow(unsafe_code)]
 mod canvas;
 mod columns;

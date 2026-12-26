@@ -11,7 +11,7 @@ fn main() -> torchhdf5::Result<()> {
         return Ok(());
     };
     let start = Instant::now();
-    let file = File::open(&path, Options { cache: 0, ..Options::default() })?;
+    let file = File::open(&path, Options { cache: false, ..Options::default() })?;
     let Some(Object::Dataset(dataset)) = file.root().get(&name)? else {
         eprintln!("there is no dataset {name}");
         return Ok(());

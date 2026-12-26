@@ -16,7 +16,7 @@ use crate::filters::Pipeline;
 use crate::heap::{GlobalHeap, LocalHeap};
 use crate::layout::Layout;
 use crate::object::{Header, kind};
-use crate::read::{Elements, Storage, read};
+use crate::read::{Elements, Storage, Where, first, read};
 use crate::request::{Axis, Request};
 use crate::space::Space;
 use crate::store::Place;
@@ -385,25 +385,42 @@ impl Dataset {
         let store = &self.file.store;
         let mut memory = None;
         let storage = match (&about.outside, &about.layout) {
-            (Outside::Memory(bytes), _) => Storage::Flat(memory.insert(Memory(bytes)), 0, None),
-            (Outside::Files(files), _) => Storage::Flat(files, 0, None),
+            (Outside::Memory(bytes), _) => Storage::Flat(memory.insert(Memory(bytes)), 0, Where::Anywhere),
+            (Outside::Files(files), _) => Storage::Flat(files, 0, Where::Anywhere),
             (Outside::Unreachable(error), _) => return Err(error.clone()),
             (Outside::Mappings(_), _) => return unsupported("pairs of whole numbers in a virtual dataset"),
             (_, Layout::Contiguous(Some(address))) => {
                 let bytes = about.space.count() * about.datatype.size as u64;
-                let remote = if let Place::Far(remote) = &store.place { Some(&**remote) } else { None };
-                Storage::Flat(store.source(), store.position(*address, bytes)?, remote)
+                let place = match (&store.place, store.disk()) {
+                    (Place::Far(remote), _) => Where::Far(&**remote),
+                    (_, Some(disk)) => Where::Disk(disk),
+                    _ => Where::Anywhere,
+                };
+                Storage::Flat(store.source(), store.position(*address, bytes)?, place)
             }
             (_, Layout::Chunked(chunks)) => Storage::Chunked {
                 store,
                 owner: about.address,
                 chunks,
                 pipeline: &about.pipeline,
-                cache: &self.file.cache,
+                kept: self.file.kept.as_ref(),
             },
             _ => Storage::Nowhere,
         };
         self.elements(storage, requests, wants, canvases, threads)
+    }
+
+    /// Where the first byte of a box is in the file, if the bytes of all elements lie there one after the other. 0 is
+    /// right for all others.
+    pub(crate) fn begins_at(&self, requests: &[Request]) -> u64 {
+        let About { layout, space, datatype, outside, .. } = &*self.about;
+        match (layout, outside, requests) {
+            (Layout::Contiguous(Some(address)), Outside::Nothing, [request]) => {
+                let before = first(request, &space.shape).saturating_mul(datatype.size as u64);
+                self.file.store.position(address.saturating_add(before), 0).unwrap_or(0)
+            }
+            _ => 0,
+        }
     }
 
     fn elements(
@@ -509,7 +526,8 @@ pub(crate) fn read_bytes(
     canvases: &[Canvas<'_>],
 ) -> Result<()> {
     let wants = columns.iter().map(|column| Want::new(column, None)).collect::<Result<Vec<_>>>()?;
-    let elements = Elements { storage: Storage::Flat(&Memory(data), 0, None), shape, size: datatype.size, fill: &[] };
+    let elements =
+        Elements { storage: Storage::Flat(&Memory(data), 0, Where::Anywhere), shape, size: datatype.size, fill: &[] };
     read(&elements, &[whole(shape)], &wants, canvases, None)
 }
 

@@ -80,7 +80,8 @@ impl Dataset {
     ) -> Result<Vec<Part>> {
         let requests = &in_a_row(requests, shape.iter().fold(1, |all: usize, &length| all.saturating_mul(length)))?;
         let columns = &self.about.columns;
-        load(&self.file.store, columns, asks, shape, |canvases| self.read(requests, asks, canvases, threads))
+        let at = self.begins_at(requests);
+        load(&self.file.store, columns, asks, shape, at, |canvases| self.read(requests, asks, canvases, threads))
     }
 
     /// Reads all of it.
@@ -192,7 +193,7 @@ impl Attribute {
 fn load_bytes(store: &Store, datatype: &Datatype, data: &[u8], shape: &[u64]) -> Result<Vec<Part>> {
     let columns = Column::of(datatype)?;
     let asks: Vec<Ask> = (0..columns.len()).map(|column| Ask { column, dtype: None }).collect();
-    load(store, &columns, &asks, &lengths(shape), |canvases| {
+    load(store, &columns, &asks, &lengths(shape), 0, |canvases| {
         crate::dataset::read_bytes(datatype, &columns, data, shape, canvases)
     })
 }
@@ -201,11 +202,13 @@ fn lengths(shape: &[u64]) -> Vec<usize> {
     shape.iter().map(|&length| length as usize).collect()
 }
 
+/// Fills tensors for some columns. If the bytes come from one place of the file as they are, that is `at`.
 fn load(
     store: &Store,
     columns: &[Column],
     asks: &[Ask],
     shape: &[usize],
+    at: u64,
     fill: impl FnOnce(&[Canvas<'_>]) -> Result<()>,
 ) -> Result<Vec<Part>> {
     let mut arrays = vec![];
@@ -213,8 +216,8 @@ fn load(
         let Some(column) = columns.get(ask.column) else { return argument("there is no such column") };
         let shape: Vec<usize> = shape.iter().copied().chain(column.shape()).collect();
         arrays.push(match (&column.item, ask.dtype) {
-            (Item::Number(_), Some(dtype)) => Array::new(dtype, &shape)?,
-            (Item::Number(number), None) => Array::new(number.dtype()?, &shape)?,
+            (Item::Number(_), Some(dtype)) => Array::for_bytes_at(at, dtype, &shape)?,
+            (Item::Number(number), None) => Array::for_bytes_at(at, number.dtype()?, &shape)?,
             (_, None) => Array::new(DType::UInt8, &[&shape[..], &[column.size]].concat())?,
             _ => return argument("only numbers can become another type"),
         });

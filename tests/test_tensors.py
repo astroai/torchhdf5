@@ -2,6 +2,7 @@
 
 import io
 import multiprocessing
+import os
 import pickle
 import subprocess
 import sys
@@ -367,6 +368,83 @@ def test_pickles_processes_and_threads(path):
     [thread.start() for thread in threads]
     [thread.join() for thread in threads]
     assert not wrong
+
+
+class Counted(io.BytesIO):
+    """A file that counts how often somebody reads from it."""
+
+    count = 0
+
+    def reads(self, work):
+        """How many reads this took."""
+        before = self.count
+        work()
+        return self.count - before
+
+    def read(self, *size):
+        self.count += 1
+        return super().read(*size)
+
+
+COLD = """
+import os, sys
+import h5py, numpy as np, torchhdf5 as h5
+path, name, threads = sys.argv[1], sys.argv[2], int(sys.argv[3])
+truth = h5py.File(path)[name]
+for key in [slice(None), slice(100, 1900), slice(None, None, 7)]:
+    with open(path, "rb") as file:
+        os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    found = h5.File(path, "numpy")[name].read(key, threads=threads)
+    expected = truth[key]
+    assert found.dtype == expected.dtype.newbyteorder("=") and np.array_equal(found, expected), key
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "posix_fadvise"), reason="only Linux can forget a file")
+def test_files_that_are_not_in_memory(tmp_path):
+    """The first large read of each process goes past the page cache, so each of them needs its own."""
+    path, data = tmp_path / "file.h5", np.random.default_rng(0).normal(size=(2000, 1000)).round(2)
+    with h5py.File(path, "w", userblock_size=512) as file:
+        file["odd"] = np.zeros(77, "i1")
+        file["plain"] = data
+        file["swapped"] = data.astype(">f4")
+        file.create_dataset("chunks", data=data, chunks=(100, 1000))
+        file.create_dataset("gzip", data=data, chunks=(16, 500), compression="gzip", shuffle=True)
+        file.create_dataset("rows", data=data, chunks=(4, 1000), compression="gzip", compression_opts=1)
+        file.create_dataset("lzf", data=data, chunks=(64, 300), compression="lzf", fletcher32=True)
+        file.flush()
+        os.fsync(file.id.get_vfd_handle())
+    for threads in "13":
+        runs = {
+            name: subprocess.Popen([sys.executable, "-c", COLD, path, name, threads], stderr=subprocess.PIPE)
+            for name in ("plain", "swapped", "chunks", "gzip", "rows", "lzf")
+        }
+        for name, run in runs.items():
+            assert run.wait() == 0, (name, threads, run.stderr.read())
+
+
+def test_decoded_chunks_stay(path):
+    source = Counted(path.read_bytes())
+    images, truth = h5.File(source)["images"], h5py.File(path)["images"][...]
+    try:
+        # A part of a chunk keeps it for the other parts, also after its last use.
+        same(images[3], truth[3])
+        assert source.reads(lambda: same(images[4:7], truth[4:7])) == 0
+        assert source.reads(lambda: same(images[8], truth[8])) > 0
+        # Whole chunks stay when they are read again.
+        assert source.reads(lambda: same(images[16:32], truth[16:32])) > 0
+        assert source.reads(lambda: same(images[16:32], truth[16:32])) > 0
+        assert source.reads(lambda: same(images[16:32], truth[16:32])) == 0
+        # The limit holds for what is there already.
+        h5.keep_unpacked(0)
+        for _ in range(2):
+            assert source.reads(lambda: same(images[3], truth[3])) > 0
+        h5.keep_unpacked(1 << 28)
+        images = h5.File(source, cache=False)["images"]
+        for _ in range(3):
+            assert source.reads(lambda: same(images[3], truth[3])) > 0
+    finally:
+        h5.keep_unpacked(1 << 28)
 
 
 def test_files_that_python_reads(path):

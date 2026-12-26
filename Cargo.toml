@@ -3,14 +3,14 @@ members = ["codecs", "module"]
 
 # What torchhdf5 shares with the other readers. A program that uses several of them needs the same commit in all.
 [workspace.dependencies]
-bolide-base = { git = "https://github.com/astroai/bolide", rev = "327897fb50a33d2af9b946a1a78fdfced5450c27" }
-bolide-pack = { git = "https://github.com/astroai/bolide", rev = "327897fb50a33d2af9b946a1a78fdfced5450c27" }
+bolide-base = { git = "https://github.com/astroai/bolide", rev = "7592687ab68b0872e8deda66451f7a946e76ff20" }
+bolide-pack = { git = "https://github.com/astroai/bolide", rev = "7592687ab68b0872e8deda66451f7a946e76ff20" }
 
 [package]
 name = "torchhdf5"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Reads HDF5 files straight into the memory of tensors, without the HDF5 library"
 license = "MIT"
 include = ["/src", "/README.md", "/LICENSE"]

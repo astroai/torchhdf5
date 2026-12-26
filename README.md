@@ -66,7 +66,7 @@ should become whole numbers.
 | `data.read_direct(array)` | `data.read(out=tensor)`; pinned memory is fine, and quick to copy to a GPU |
 | `table.fields(["x", "y"])[...]` | `table["x", "y"]`, or `table.read(["x", "y"])` |
 | `texts.asstr()[...]` | `texts[...]` |
-| `h5py.File(path, rdcc_nbytes=n)`, for each dataset | `h5.File(path, cache=n)`, for the whole file |
+| `h5py.File(path, rdcc_nbytes=n)`, for each dataset | `h5.keep_unpacked(n)`, for all files together |
 | `h5py.File(path, swmr=True)` | `h5.File(path, while_written=True)` |
 | `import hdf5plugin` | not needed |
 | `file.create_dataset(name, data=x, compression="gzip")` | `file.write(name, x, compression="gzip")` with `h5.Writer` |
@@ -137,13 +137,17 @@ with one thread:
 | Fashion-MNIST | 222 | 212 |
 | Fashion-MNIST: 256 random images | 1.0 | 32 |
 
+Large first reads from a quick disk in the machine go past the page cache of the system. On a disk with 6 GB/s, one thread
+read 40 MB of plain numbers in 10 ms that way, and in 20 ms through the page cache.
+
 ## Files
 
-`h5.File(source, library="torch", *, cache=64 << 20, other_files="folder", fill_missing=False, while_written=False)`
+`h5.File(source, library="torch", *, cache=True, other_files="folder", fill_missing=False, while_written=False)`
 
 - `source` is a path, an open file, or an address for fsspec such as `s3://bucket/data.h5`.
 - `library` is `"torch"`, `"jax"`, `"numpy"` or None. None gives `torchhdf5.Array`, which every library can read.
-- `cache` is how many bytes of decoded chunks stay in memory.
+- `cache` keeps decoded chunks in memory, for whoever wants another part of the same ones. Those of all files together
+  take up to 256 MB, or what `h5.keep_unpacked(bytes)` says.
 - `other_files` says where files may be to which links, virtual datasets and external data lead: in the same `"folder"`,
   `"anywhere"`, or `"never"`.
 - `fill_missing` gives the fill value for data in files that are not there. Without it, that is an error.

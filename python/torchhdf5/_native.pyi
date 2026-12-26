@@ -60,7 +60,7 @@ class File(Group):
         source: Any,
         library: Library = "torch",
         *,
-        cache: int = ...,
+        cache: bool = True,
         other_files: Literal["folder", "anywhere", "never"] = "folder",
         fill_missing: bool = False,
         while_written: bool = False,
@@ -165,3 +165,5 @@ class Writer:
     def discard(self) -> None: ...
     def __enter__(self) -> Writer: ...
     def __exit__(self, kind: Any, error: Any, trace: Any) -> None: ...
+
+def keep_unpacked(bytes: int) -> None: ...

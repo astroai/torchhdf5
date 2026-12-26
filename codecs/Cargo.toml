@@ -2,7 +2,7 @@
 name = "torchhdf5-codecs"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Decoders for chunks of arrays: gzip, zstd, lz4, lzf, bzip2, blosc, and the filters that sort bytes and bits"
 license = "MIT"
 

@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use bolide_base::DType;
 use bolide_base::python::{Library, View};
+use bolide_base::recent;
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyIterator, PyList, PySlice, PyString, PyTuple};
@@ -32,6 +33,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyAttributes>()?;
     module.add_class::<Reference>()?;
     module.add_class::<writer::PyWriter>()?;
+    module.add_function(wrap_pyfunction!(keep_unpacked, module)?)?;
     module.add_function(wrap_pyfunction!(_open, module)?)
 }
 
@@ -166,7 +168,8 @@ struct PyGroup {
 /// `source` is a path, an address such as "s3://bucket/data.h5", the bytes of a file, or an object that is open for
 /// reading. `library` says what tensors are made: "torch", "jax", "numpy", or None for arrays that any library can take.
 ///
-/// `cache` is how many bytes of decoded chunks stay in memory. `other_files` says which files this one may lead to:
+/// With `cache`, decoded chunks stay in memory for whoever wants another part of them. `keep_unpacked` says how many bytes
+/// those of all files may take. `other_files` says which files this one may lead to:
 /// those in its "folder", those "anywhere", or "never" any. With `fill_missing`, data in files that are missing has the
 /// fill value, and otherwise it is an error. With `while_written`, a file that another program is writing can be read.
 #[pyclass(name = "File", module = "torchhdf5", frozen, extends = PyGroup)]
@@ -181,12 +184,12 @@ impl PyFile {
 #[pymethods]
 impl PyFile {
     #[new]
-    #[pyo3(signature = (source, library=Library::PyTorch, *, cache=crate::cache::DEFAULT, other_files="folder",
+    #[pyo3(signature = (source, library=Library::PyTorch, *, cache=true, other_files="folder",
                         fill_missing=false, while_written=false))]
     fn new(
         source: Bound<'_, PyAny>,
         library: Library,
-        cache: usize,
+        #[pyo3(from_py_with = is_true)] cache: bool,
         other_files: &str,
         fill_missing: bool,
         while_written: bool,
@@ -208,12 +211,24 @@ impl PyFile {
     fn __exit__(&self, _kind: Py<PyAny>, _error: Py<PyAny>, _trace: Py<PyAny>) {}
 }
 
+/// Whether an object counts as true, as with `if` in Python.
+fn is_true(object: &Bound<'_, PyAny>) -> PyResult<bool> {
+    object.is_truthy()
+}
+
+/// Keeps no more than so many bytes of decoded chunks, for whoever wants another part of them. That is for all files
+/// together, and 256 MB if nobody says something else. 0 gives all of them back.
+#[pyfunction]
+fn keep_unpacked(bytes: usize) {
+    recent::limit(bytes);
+}
+
 /// Opens an object of a file again.
 #[pyfunction]
 fn _open(
     source: Bound<'_, PyAny>,
     library: Library,
-    options: (usize, u8, bool, bool),
+    options: (bool, u8, bool, bool),
     way: Bound<'_, PyAny>,
 ) -> PyResult<Py<PyAny>> {
     let py = source.py();
@@ -238,7 +253,7 @@ fn _open(
 }
 
 /// What to call to get an object again in another process.
-type Again<'py> = (Bound<'py, PyAny>, (Py<PyAny>, Option<&'static str>, (usize, u8, bool, bool), Py<PyAny>));
+type Again<'py> = (Bound<'py, PyAny>, (Py<PyAny>, Option<&'static str>, (bool, u8, bool, bool), Py<PyAny>));
 
 fn reduce<'py>(py: Python<'py>, home: &Home, file: &Arc<File>, way: &Way) -> PyResult<Again<'py>> {
     let library = match home.library {
