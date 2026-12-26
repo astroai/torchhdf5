@@ -10,7 +10,7 @@ use bolide_base::lock::Lock;
 
 use crate::cursor::{Cursor, Sizes, is_right};
 use crate::error::{Result, damaged, unsupported};
-use crate::slow::{Timed, Together, is_slow, is_very_slow, may_be_very_slow};
+use crate::slow::{Timed, Together, is_slow, is_very_slow};
 
 /// Structures are small and lie close together, so they are read in blocks of this size, which stay in memory.
 const BLOCK: u64 = 16 << 10;
@@ -192,7 +192,7 @@ impl Store {
         if end > len {
             return damaged(format!("it should have {end} bytes and has {len}, so a part of it is missing"));
         }
-        if may_be_very_slow() {
+        if is_very_slow() {
             store.ask(0..AROUND);
             store.ask(len.saturating_sub(AROUND)..len);
         }
@@ -253,7 +253,7 @@ impl Store {
         let mut block = vec![0; size.min(self.size.saturating_sub(start)) as usize];
         if is_slow() {
             // What is needed next is often close, and takes no more time.
-            let (before, len) = if may_be_very_slow() { (BEFORE, AROUND) } else { (0, size) };
+            let (before, len) = if is_very_slow() { (BEFORE, AROUND) } else { (0, size) };
             let start = start.saturating_sub(before);
             self.ask(start..start + len);
         }

@@ -23,20 +23,27 @@ const TURN: u64 = 8 << 20;
 const MOST_IN_TURN: u64 = 64;
 /// What lies closer together than this comes as one.
 const GAP: u64 = 256 << 10;
+/// In pieces from this size on, Linux reads ahead by itself.
+const LONG: u64 = 512 << 10;
 /// Linux reads no more than this for one question about most disks, and drops the rest of the question.
 const QUESTION: u64 = 128 << 10;
 /// So many threads wait at the same time, however few processors there are.
 const MOST_WAITING: usize = 24;
-/// So many reads count as slow after one that was, and for so many milliseconds after two that were very slow.
+/// So many reads count as slow after one that was, and all for so many milliseconds after they were very slow.
 const AFTER: i32 = 64;
 const WHILE: u64 = 2000;
 
 /// A read that takes longer than this is slow, apart from half a nanosecond for each byte. A disk nearby has such reads
 /// as well. Questions about bytes that are there cost up to a third of the time to list a file, so they end soon.
 const SLOW: Duration = Duration::from_micros(50);
-/// Where reads take as long as this, it is worth to have many threads that wait. One such read may be an accident, when
-/// the system lets another program go first.
+/// Where reads take longer than this on average, many threads should wait at the same time. One read of a disk nearby can
+/// take a few milliseconds as well, so the last ones count together. Here, each byte may take 2 nanoseconds: a disk that
+/// reads no more than 500 MB in a second makes nobody wait for its answer.
 const VERY_SLOW: Duration = Duration::from_millis(1);
+/// The average is about that of so many reads. One that takes longer than all of them may is enough.
+const LAST: u64 = 8;
+/// What takes less than this is no wait. Then the average stays 0, and no thread has to tell the others.
+const NO_WAIT: Duration = Duration::from_micros(100);
 /// A call that is quicker than this did not wait for anything.
 const QUICK: Duration = Duration::from_micros(300);
 
@@ -69,8 +76,8 @@ impl Left {
 struct Pace {
     /// The next reads that count as slow.
     slow: Left,
-    /// The next reads among which a second one that is very slow is no accident.
-    accident: Left,
+    /// The average that `VERY_SLOW` is about, in nanoseconds.
+    wait: AtomicU64,
     /// Until when all count as very slow, in milliseconds of `now`.
     very_slow_until: AtomicU64,
 }
@@ -80,24 +87,25 @@ static PACE: Pace = Pace::new();
 
 impl Pace {
     const fn new() -> Self {
-        let (slow, accident) = (Left(AtomicI32::new(0)), Left(AtomicI32::new(0)));
-        Self { slow, accident, very_slow_until: AtomicU64::new(0) }
+        Self { slow: Left(AtomicI32::new(0)), wait: AtomicU64::new(0), very_slow_until: AtomicU64::new(0) }
     }
 
-    /// Notes how long a read had to wait.
-    fn note(&self, waited: Duration) {
-        if waited > SLOW {
+    /// Notes how long a read of so many bytes took.
+    fn note(&self, took: Duration, bytes: u64) {
+        if took > SLOW + Duration::from_nanos(bytes / 2) {
             self.slow.begin();
         } else {
             self.slow.count();
         }
-        if waited > VERY_SLOW {
-            if self.accident.is_some() {
+        let wait = took.saturating_sub(Duration::from_nanos(bytes.saturating_mul(2)));
+        let wait = if wait < NO_WAIT { 0 } else { wait.as_nanos() as u64 };
+        let before = self.wait.load(Ordering::Relaxed);
+        if before > 0 || wait > 0 {
+            let average = before - before.div_ceil(LAST) + wait / LAST;
+            self.wait.store(average, Ordering::Relaxed);
+            if average > VERY_SLOW.as_nanos() as u64 {
                 self.very_slow_until.store(now() + WHILE, Ordering::Relaxed);
             }
-            self.accident.begin();
-        } else {
-            self.accident.count();
         }
     }
 
@@ -105,8 +113,9 @@ impl Pace {
         self.slow.is_some() || self.is_very_slow()
     }
 
+    /// Whether one of the last reads was, which may have been an accident.
     fn may_be_very_slow(&self) -> bool {
-        self.accident.is_some() || self.is_very_slow()
+        self.wait.load(Ordering::Relaxed) > VERY_SLOW.as_nanos() as u64 / LAST || self.is_very_slow()
     }
 
     fn is_very_slow(&self) -> bool {
@@ -120,12 +129,8 @@ pub fn is_slow() -> bool {
     PACE.is_slow()
 }
 
-/// Whether somebody waited so long that a megabyte would hardly have taken longer, or by accident.
-pub fn may_be_very_slow() -> bool {
-    PACE.may_be_very_slow()
-}
-
-/// Whether that took so long that many threads should wait at the same time.
+/// Whether that took so long that many threads should wait at the same time, and that a megabyte would hardly have taken
+/// longer than a few bytes.
 pub fn is_very_slow() -> bool {
     PACE.is_very_slow()
 }
@@ -141,7 +146,7 @@ impl<S: Source> Source for Timed<S> {
     fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
         let start = Instant::now();
         self.0.read_at(out, at)?;
-        PACE.note(start.elapsed().saturating_sub(Duration::from_nanos(out.len() as u64 / 2)));
+        PACE.note(start.elapsed(), out.len() as u64);
         Ok(())
     }
 
@@ -249,6 +254,8 @@ pub struct Soon<'a> {
     /// How many are asked for ahead of time, and by one thread at once.
     ahead: usize,
     turn: usize,
+    /// Whether it is worth to ask in any case, and now.
+    needed: (bool, fn() -> bool),
     /// The first piece that nobody has asked for.
     next: Lock<usize>,
 }
@@ -256,15 +263,36 @@ pub struct Soon<'a> {
 impl<'a> Soon<'a> {
     /// All `count` pieces together have about so many bytes.
     pub fn new(source: &'a dyn Source, count: usize, bytes: u64, ranges: &'a Ranges<'a>) -> Self {
+        Self::when((false, is_slow), source, count, bytes, ranges)
+    }
+
+    /// The same for pieces that somebody only copies, without other work between them. The system itself reads ahead
+    /// in long ones. On a quick disk, bytes that come long before they are needed only leave the caches again.
+    pub fn of_copies(source: &'a dyn Source, count: usize, bytes: u64, ranges: &'a Ranges<'a>) -> Self {
+        let is_long = bytes / count.max(1) as u64 >= LONG;
+        // If there is a doubt, the questions come before the first piece. Later, Linux forgets those about folders that
+        // are programs (FUSE).
+        let needed: (bool, fn() -> bool) =
+            if is_long { (PACE.may_be_very_slow(), is_very_slow) } else { (false, is_slow) };
+        Self::when(needed, source, count, bytes, ranges)
+    }
+
+    fn when(
+        needed: (bool, fn() -> bool),
+        source: &'a dyn Source,
+        count: usize,
+        bytes: u64,
+        ranges: &'a Ranges<'a>,
+    ) -> Self {
         let mean = (bytes / count.max(1) as u64).max(1);
         let (ahead, turn) = ((WINDOW / mean) as usize, (TURN / mean).clamp(1, MOST_IN_TURN) as usize);
-        Self { source, ranges, count, ahead: ahead.clamp(1, MOST_PIECES), turn, next: Lock::default() }
+        Self { source, ranges, count, ahead: ahead.clamp(1, MOST_PIECES), turn, needed, next: Lock::default() }
     }
 
     /// Who is about to read this piece asks for it, because even one read of a long piece can become many short ones, and
     /// for others that come after it.
     pub fn ask(&self, piece: usize) {
-        while is_slow() {
+        while self.needed.0 || (self.needed.1)() {
             let mine = {
                 let mut next = self.next.lock();
                 let start = (*next).max(piece);
@@ -294,7 +322,7 @@ mod tests {
     use crate::{Data, File, Options, Packing, Place, Remote, Split, Writer, load_many, whole};
     use bolide_base::DType;
 
-    /// A file on a disk that takes 5 milliseconds to answer, in pages, as the memory of the system has them.
+    /// A file on a disk that takes 10 milliseconds to answer, in pages, as the memory of the system has them.
     struct Distant {
         bytes: Vec<u8>,
         /// When each page is here, or None if nobody has asked for it.
@@ -314,7 +342,7 @@ mod tests {
 
         /// The answer is when the last page is here, and whether somebody asked for all of them before.
         fn ask(&self, range: &Range<u64>) -> (Option<Instant>, bool) {
-            let soon = Instant::now() + Duration::from_millis(5);
+            let soon = Instant::now() + Duration::from_millis(10);
             let mut pages = self.pages.lock().unwrap();
             let pages = &mut pages[range.start as usize / PAGE..(range.end as usize).div_ceil(PAGE)];
             let was_asked = pages.iter().all(Option::is_some);
@@ -447,26 +475,38 @@ mod tests {
 
     #[test]
     fn one_slow_read_is_an_accident() {
-        let (quick, slow, very_slow) = (SLOW / 2, SLOW * 2, VERY_SLOW * 2);
         let pace = Pace::new();
-        let note = |waited, times| (0..times).for_each(|_| pace.note(waited));
+        let note = |took, times| (0..times).for_each(|_| pace.note(took, 0));
+        let quick = SLOW / 2;
         note(quick, 10);
         assert!(!pace.is_slow());
-        for waited in [slow, very_slow] {
-            note(waited, 1);
+        for took in [SLOW * 2, VERY_SLOW * 5] {
+            note(took, 1);
             assert!(pace.is_slow() && !pace.is_very_slow());
+            assert_eq!(pace.may_be_very_slow(), took > VERY_SLOW);
             note(quick, AFTER - 1);
             assert!(pace.is_slow());
             note(quick, 1);
-            assert!(!pace.is_slow());
+            assert!(!pace.is_slow() && !pace.may_be_very_slow());
         }
-        note(slow, 100);
-        assert!(pace.is_slow() && !pace.is_very_slow());
-        note(very_slow, 1);
-        note(quick, AFTER - 1);
-        note(very_slow, 1);
+        // What the shared storage of a cluster takes is enough at once.
+        note(VERY_SLOW * 13, 1);
+        assert!(pace.is_very_slow());
         note(quick, 10 * AFTER);
-        assert!(pace.is_slow() && pace.is_very_slow());
+        assert!(pace.is_slow() && pace.is_very_slow() && pace.wait.load(Ordering::Relaxed) == 0);
+        // Less than that is enough after a few reads.
+        let pace = Pace::new();
+        let reads = (1..100).find(|_| {
+            pace.note(VERY_SLOW * 2, 0);
+            pace.is_very_slow()
+        });
+        assert!((2..=8).contains(&reads.unwrap()), "{reads:?}");
+        // A disk that reads 800 MB in a second, with a hiccup now and then.
+        let pace = Pace::new();
+        for i in 0..100 {
+            pace.note(Duration::from_micros(if i % 30 == 0 { 9_000 } else { 2_500 }), 2 << 20);
+            assert!(pace.is_slow() && !pace.is_very_slow());
+        }
     }
 
     #[test]

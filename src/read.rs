@@ -296,7 +296,7 @@ impl Job<'_> {
             };
             return self.fetch(remote, count, &ranges, &task);
         }
-        let soon = Soon::new(source, count, elements as u64 * self.size() as u64, &ranges);
+        let soon = Soon::of_copies(source, count, elements as u64 * self.size() as u64, &ranges);
         pool::try_run(count.div_ceil(at_once), threads, |batch| {
             with_desk(|desk| {
                 for number in batch * at_once..((batch + 1) * at_once).min(count) {
