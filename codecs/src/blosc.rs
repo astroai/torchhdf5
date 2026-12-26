@@ -1,7 +1,6 @@
 //! The formats of Blosc 1 and Blosc 2: blocks that are shuffled and then packed with a codec, several streams each.
 
 use std::cell::RefCell;
-use std::ops::Range;
 
 use bolide_base::pool;
 
@@ -44,25 +43,30 @@ struct Head {
     len: usize,
 }
 
-/// Whether somebody wants any of these bytes of a chunk.
-type Wanted<'a> = &'a (dyn Fn(Range<usize>) -> bool + Sync);
-
 impl Decoder {
     /// One chunk of Blosc 1 or 2, which says itself which codec and which filters it needs.
     pub fn blosc(&mut self, packed: &[u8], out: &mut [u8]) -> Result<usize> {
-        undo(packed, out, self, 1, &|_| true)
+        undo(packed, out, self, 1)
     }
 
-    /// Only the blocks of such a chunk with bytes that somebody wants, on up to so many threads. The rest of `out` keeps
-    /// what is in it, or not.
-    pub fn blosc_parts(
-        &mut self,
-        packed: &[u8],
-        out: &mut [u8],
-        threads: usize,
-        wanted: &(dyn Fn(Range<usize>) -> bool + Sync),
-    ) -> Result<usize> {
-        undo(packed, out, self, threads, wanted)
+    /// One block of a chunk of Blosc 1 that begins with `head`, for somebody who reads only some blocks of a file.
+    /// `packed` starts where the block does, and may go on behind it. `out` has as many bytes as the block.
+    pub fn blosc_block(&mut self, head: &[u8; 16], packed: &[u8], out: &mut [u8]) -> Result<()> {
+        let (flags, block) = (head[2], u32(&mut &head[8..])? as usize);
+        let is_new = flags & (SHUFFLED | BITS_SHUFFLED) == SHUFFLED | BITS_SHUFFLED;
+        if is_new || flags & IS_COPY != 0 || head[3] == 0 || out.is_empty() || out.len() > block {
+            return damaged("blosc has no such block");
+        }
+        let head = Head {
+            is_new,
+            version: head[0],
+            flags,
+            size: head[3].into(),
+            block,
+            filters: [(0, 0); 6],
+            len: head.len(),
+        };
+        head.undo_block(packed, out, None, self)
     }
 
     /// A chunk, or a whole file of Blosc 2 with one chunk in it.
@@ -71,7 +75,7 @@ impl Decoder {
     }
 }
 
-fn undo(packed: &[u8], out: &mut [u8], decoder: &mut Decoder, threads: usize, wanted: Wanted<'_>) -> Result<usize> {
+fn undo(packed: &[u8], out: &mut [u8], decoder: &mut Decoder, threads: usize) -> Result<usize> {
     let mut rest = packed;
     let head = next(&mut rest, 4)?;
     let (version, flags, size) = (head[0], head[2], usize::from(head[3]));
@@ -136,7 +140,7 @@ fn undo(packed: &[u8], out: &mut [u8], decoder: &mut Decoder, threads: usize, wa
             // The others say how they differ from this one.
             head.undo_block(streams, out, None, decoder)?;
             first = Some(&*out);
-        } else if wanted(i * block..i * block + out.len()) {
+        } else {
             blocks.push((streams, out));
         }
     }
@@ -328,7 +332,7 @@ fn blosclz(packed: &[u8], out: &mut [u8]) -> Result<usize> {
 fn undo_file(packed: &[u8], out: &mut [u8], decoder: &mut Decoder, threads: usize) -> Result<usize> {
     let short = || damaged("a file of blosc2 ends too early");
     if packed.get(2..10) != Some(b"b2frame\0") {
-        return undo(packed, out, decoder, threads, &|_| true);
+        return undo(packed, out, decoder, threads);
     }
     // Its numbers have the highest byte first, and each has one byte in front that says how long it is.
     let number = |at: usize, len: usize| {
@@ -342,7 +346,7 @@ fn undo_file(packed: &[u8], out: &mut [u8], decoder: &mut Decoder, threads: usiz
     let mut place = [0; 8];
     let index = head.checked_add(len).and_then(|at| packed.get(at..));
     let Some(index) = index else { return short() };
-    if all == 0 || undo(index, &mut place, decoder, 1, &|_| true)? != 8 {
+    if all == 0 || undo(index, &mut place, decoder, 1)? != 8 {
         return unsupported("a chunk has a file of blosc2 with several chunks, which cannot be read yet");
     }
     if place[7] & 0x80 != 0 {
@@ -358,10 +362,10 @@ fn undo_file(packed: &[u8], out: &mut [u8], decoder: &mut Decoder, threads: usiz
         Some(blocks) => {
             let mut sorted = Buffer::default();
             let sorted = sorted.sized(out.len())?;
-            let n = undo(chunk, sorted, decoder, threads, &|_| true)?;
+            let n = undo(chunk, sorted, decoder, threads)?;
             blocks.put(&sorted[..n], out)
         }
-        None => undo(chunk, out, decoder, threads, &|_| true),
+        None => undo(chunk, out, decoder, threads),
     }
 }
 
@@ -423,5 +427,50 @@ impl Blocks {
             }
         }
         Ok(out.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_block_alone_is_the_same() {
+        // Three blocks of shuffled numbers. What does not get shorter is there as it is.
+        let (all, block, size) = (5200_usize, 2048, 4);
+        let mut head = [2, 1, SHUFFLED, size as u8].to_vec();
+        head.extend([all, block, 0].iter().flat_map(|n| (*n as u32).to_le_bytes()));
+        let (mut starts, mut blocks) = (vec![], vec![]);
+        for len in [block, block, all - 2 * block] {
+            starts.push(16 + 3 * 4 + blocks.len());
+            let streams = if len == block { size } else { 1 };
+            for stream in 0..streams {
+                blocks.extend((len as u32 / streams as u32).to_le_bytes());
+                blocks.extend((0..len / streams).map(|i| (i * 7 + i / 256 + 31 * stream + len) as u8));
+            }
+        }
+        let table = starts.iter().flat_map(|start| (*start as u32).to_le_bytes());
+        let mut packed = [head, table.collect(), blocks].concat();
+        let len = packed.len() as u32;
+        packed[12..16].copy_from_slice(&len.to_le_bytes());
+
+        let (mut decoder, mut right, mut out) = (Decoder::default(), vec![0; all], vec![0; all]);
+        assert_eq!(decoder.blosc(&packed, &mut right).unwrap(), all);
+        let mut head: [u8; 16] = packed[..16].try_into().unwrap();
+        for (start, out) in starts.iter().zip(out.chunks_mut(block)) {
+            decoder.blosc_block(&head, &packed[*start..], out).unwrap();
+        }
+        assert_eq!(out, right);
+
+        // What is no block is an error.
+        let first = &packed[starts[0]..];
+        assert!(decoder.blosc_block(&head, &first[..block], &mut out[..block]).is_err());
+        assert!(decoder.blosc_block(&head, first, &mut out[..block + 1]).is_err());
+        assert!(decoder.blosc_block(&head, first, &mut []).is_err());
+        for (at, value) in [(2, IS_COPY), (2, SHUFFLED | BITS_SHUFFLED), (3, 0)] {
+            let old = std::mem::replace(&mut head[at], value);
+            assert!(decoder.blosc_block(&head, first, &mut out[..block]).is_err());
+            head[at] = old;
+        }
     }
 }
