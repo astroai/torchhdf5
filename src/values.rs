@@ -147,15 +147,21 @@ pub fn load_many(datasets: &[Dataset], threads: Option<usize>) -> Result<Vec<Vec
     }
     for some in small.chunks_mut(MOST_AT_ONCE) {
         some.iter().for_each(|(_, dataset)| dataset.prepare());
-        if some.iter().any(|(_, dataset)| dataset.file.store.is_waiting()) {
-            let parts = wait_for_all(some.len(), |i| some[i].1.load_whole(Some(1)))?;
-            some.iter_mut().zip(parts).for_each(|((place, _), parts)| **place = parts);
+        // Those of one file are next to each other.
+        for same in some.chunk_by(|one, next| Arc::ptr_eq(&one.1.file, &next.1.file)) {
+            same[0].1.file.store.bring(same.iter().filter_map(|(_, dataset)| dataset.place()).collect());
+        }
+        let done = if some.iter().any(|(_, dataset)| dataset.file.store.is_waiting()) {
+            wait_for_all(some.len(), |i| some[i].1.load_whole(Some(1)))
+                .map(|parts| some.iter_mut().zip(parts).for_each(|((place, _), parts)| **place = parts))
         } else {
             pool::run_each(some.iter_mut().collect(), threads, |(place, dataset)| {
                 **place = dataset.load_whole(Some(1))?;
                 Ok(())
-            })?;
-        }
+            })
+        };
+        some.iter().for_each(|(_, dataset)| dataset.file.store.bring(vec![]));
+        done?;
     }
     // The first one that nobody has asked for, and how many bytes were, and were read.
     let (mut next, mut asked, mut done) = (0, 0, 0);

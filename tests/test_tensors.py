@@ -473,9 +473,13 @@ def test_files_that_are_not_in_memory(tmp_path):
             assert run.wait() == 0, (name, threads, run.stderr.read())
 
 
-def test_decoded_chunks_stay(path):
-    source = Counted(path.read_bytes())
-    images, truth = h5.File(source)["images"], h5py.File(path)["images"][...]
+def test_decoded_chunks_stay(tmp_path):
+    # Smaller chunks could come together with the structures.
+    truth = np.random.default_rng(0).integers(0, 255, (40, 256, 260), "u1")
+    with h5py.File(tmp_path / "file.h5", "w") as file:
+        file.create_dataset("images", data=truth, chunks=(8, 256, 260), compression="lzf")
+    source = Counted((tmp_path / "file.h5").read_bytes())
+    images = h5.File(source)["images"]
     try:
         # A part of a chunk keeps it for the other parts, also after its last use.
         same(images[3], truth[3])
@@ -519,6 +523,50 @@ def test_files_that_python_reads(path):
         same(everything["images"], truth["images"][...])
     again = pickle.loads(pickle.dumps(h5.File("memory://far/file.h5")["flat"]))
     same(again[...], truth["flat"][...])
+
+
+class Server:
+    """Bytes that are far away. It counts the questions, and can lose a part of each answer."""
+
+    def __init__(self, data, lost=0):
+        self.data, self.size, self.lost, self.count = data, len(data), lost, 0
+
+    def read_many(self, ranges):
+        self.count += 1
+        return [self.data[start:stop] for start, stop in ranges][: len(ranges) - self.lost]
+
+
+def test_questions_to_a_server(tmp_path, path):
+    # What came with the structures is not asked for again.
+    with h5py.File(tmp_path / "small.h5", "w") as file:
+        file["plain"] = np.arange(1000)
+        file.create_dataset("gzip", data=np.arange(1000), chunks=(100,), compression="gzip")
+    server = Server((tmp_path / "small.h5").read_bytes())
+    file = h5.File(server)
+    for name in ("plain", "gzip", "plain"):
+        same(file[name][5:995], np.arange(5, 995))
+    assert server.count == 1
+    # Here only the ends came, and all of it is right.
+    with h5py.File(tmp_path / "large.h5", "w") as file:
+        file["first"], file["long"], file["last"] = 1.5, np.arange(200_000), np.arange(100)
+    server = Server((tmp_path / "large.h5").read_bytes())
+    file, count = h5.File(server), server.count
+    same(file["long"][...], np.arange(200_000))
+    same(file["long"][30_000:35_000], np.arange(30_000, 35_000))
+    same(file["last"][...], np.arange(100))
+    assert file["first"][()] == 1.5 and count == 1 and server.count <= 4
+    with pytest.raises(OSError, match="fewer bytes"):
+        h5.File(Server(path.read_bytes(), lost=1))["cube"][...]
+    # Many small datasets take one question.
+    with h5py.File(tmp_path / "many.h5", "w") as file:
+        for i in range(100):
+            file[f"{i:02}"] = np.full(10_000, i)
+    server = Server((tmp_path / "many.h5").read_bytes())
+    file = h5.File(server)
+    before, arrays = server.count, file.load()
+    assert server.count - before <= 6 and len(arrays) == 100
+    for i in range(100):
+        same(arrays[f"{i:02}"], np.full(10_000, i))
 
 
 def test_wrong_files(tmp_path, path):

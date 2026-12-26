@@ -11,7 +11,8 @@ use bolide_base::lock::Lock;
 use bolide_base::slow::{Timed, Together, is_slow, is_very_slow};
 
 use crate::cursor::{Cursor, Sizes, is_right};
-use crate::error::{Result, damaged, unsupported};
+use crate::error::{Error, Result, damaged, unsupported};
+use crate::near::{Fetched, Parts, part_of};
 
 /// Structures are small and lie close together, so they are read in blocks of this size, which stay in memory.
 const BLOCK: u64 = 16 << 10;
@@ -25,6 +26,8 @@ const BEFORE: u64 = 256 << 10;
 const KEPT: u64 = 64 << 20;
 /// No more bytes than this are asked for before somebody needs them.
 const EXPECTED: u64 = 16 << 20;
+/// The same for datasets that somebody reads together.
+const BROUGHT: u64 = 64 << 20;
 
 /// A source where every read costs a wait, such as a server. Many reads at the same time cost one wait.
 pub trait Remote: Source {
@@ -108,6 +111,72 @@ impl<K: Eq + Hash, V> Kept<K, V> {
     }
 }
 
+/// What has come from a file.
+#[derive(Default)]
+struct Here {
+    /// Parts of the same length by their number. Only the last one can be shorter.
+    blocks: Lock<Kept<u64, Arc<[u8]>>>,
+    /// Others for somebody who has asked for them with [`Store::bring`].
+    parts: Lock<Arc<Parts>>,
+}
+
+/// A source that is far away, and what has come from it already. Small datasets often come together with the structures.
+struct Seen {
+    source: Arc<dyn Remote>,
+    here: Arc<Here>,
+}
+
+impl Seen {
+    /// The bytes of a range, if all of them are here.
+    fn known(&self, range: &Range<u64>) -> Option<Vec<u8>> {
+        let parts = self.here.parts.lock().clone();
+        if let Some(bytes) = part_of(&parts, range.clone()) {
+            return Some(bytes.to_vec());
+        }
+        let (first, end) = (range.start / REMOTE_BLOCK, range.end.div_ceil(REMOTE_BLOCK));
+        let blocks = self.here.blocks.lock();
+        let parts = (first..end).map(|number| blocks.map.get(&number).cloned()).collect::<Option<Vec<_>>>()?;
+        drop(blocks);
+        let mut bytes = Vec::with_capacity((range.end - range.start) as usize);
+        for (number, block) in (first..).zip(parts) {
+            let start = number * REMOTE_BLOCK;
+            let to = (range.end - start).min(REMOTE_BLOCK) as usize;
+            bytes.extend_from_slice(block.get(range.start.saturating_sub(start) as usize..to)?);
+        }
+        Some(bytes)
+    }
+}
+
+impl Source for Seen {
+    fn size(&self) -> u64 {
+        self.source.size()
+    }
+
+    fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
+        match self.known(&(at..at + out.len() as u64)) {
+            Some(bytes) => out.copy_from_slice(&bytes),
+            None => self.source.read_at(out, at)?,
+        }
+        Ok(())
+    }
+}
+
+impl Remote for Seen {
+    fn read_many(&self, ranges: &[Range<u64>]) -> Result<Vec<Vec<u8>>> {
+        let mut parts: Vec<Option<Vec<u8>>> = ranges.iter().map(|range| self.known(range)).collect();
+        let missing: Vec<Range<u64>> =
+            ranges.iter().zip(&parts).filter(|(_, part)| part.is_none()).map(|(range, _)| range.clone()).collect();
+        if !missing.is_empty() {
+            let come = self.source.read_many(&missing)?;
+            if come.len() != missing.len() {
+                return Err(Error::File("the source has sent fewer bytes than it should".into()));
+            }
+            parts.iter_mut().filter(|part| part.is_none()).zip(come).for_each(|(part, bytes)| *part = Some(bytes));
+        }
+        Ok(parts.into_iter().flatten().collect())
+    }
+}
+
 /// What a structure is. In a damaged file, two of different kinds can be at the same place.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
@@ -132,7 +201,7 @@ pub struct Store {
     pub extension: Option<u64>,
     /// Another program has the file open to write, or ended without closing it.
     pub is_open_elsewhere: bool,
-    blocks: Lock<Kept<u64, Arc<[u8]>>>,
+    here: Arc<Here>,
     /// Structures that were looked at and are right, by address, length and kind.
     structures: Lock<Kept<(u64, u64, Kind), Bytes>>,
     /// The parts of `REMOTE_BLOCK` bytes that came along with others. A question takes time even if the bytes are there.
@@ -142,9 +211,10 @@ pub struct Store {
 impl Store {
     /// `disk` is the same file, if the system has it.
     pub fn open(place: Place, disk: Option<Arc<fs::File>>) -> Result<Self> {
+        let here: Arc<Here> = Arc::default();
         let place = match place {
             Place::Near(source) => Place::Near(Arc::new(Timed(source))),
-            far => far,
+            Place::Far(source) => Place::Far(Arc::new(Seen { source, here: here.clone() })),
         };
         let len = place.source().size();
         let mut store = Store {
@@ -157,7 +227,7 @@ impl Store {
             root: 0,
             extension: None,
             is_open_elsewhere: false,
-            blocks: Lock::default(),
+            here,
             structures: Lock::default(),
             asked: Lock::default(),
         };
@@ -165,6 +235,7 @@ impl Store {
         if let Place::Far(_) = store.place {
             store.expect([(0, 1), (len.saturating_sub(1), 1)]);
         }
+        store.ask_for_ends();
         let mut start = 0;
         while start + 8 > len || *store.bytes(start, 8)? != SIGNATURE[..] {
             start = if start == 0 { 512 } else { start * 2 };
@@ -215,11 +286,16 @@ impl Store {
         if end > len {
             return damaged(format!("it should have {end} bytes and has {len}, so a part of it is missing"));
         }
-        if !store.is_near && is_very_slow() {
-            store.ask(0..AROUND);
-            store.ask(len.saturating_sub(AROUND)..len);
-        }
+        // The first reads may have shown that it is slow.
+        store.ask_for_ends();
         Ok(store)
+    }
+
+    fn ask_for_ends(&self) {
+        if !self.is_near && is_very_slow() {
+            self.ask(0..AROUND);
+            self.ask(self.size.saturating_sub(AROUND)..self.size);
+        }
     }
 
     /// Whether it is on a disk of this machine.
@@ -277,7 +353,7 @@ impl Store {
     }
 
     fn block(&self, number: u64, size: u64) -> Result<Arc<[u8]>> {
-        let known = self.blocks.lock().map.get(&number).cloned();
+        let known = self.here.blocks.lock().map.get(&number).cloned();
         if let Some(block) = known {
             return Ok(block);
         }
@@ -291,7 +367,7 @@ impl Store {
         }
         self.source().read_at(&mut block, start)?;
         let block: Arc<[u8]> = block.into();
-        let gone = self.blocks.lock().keep(number, block.clone(), size);
+        let gone = self.here.blocks.lock().keep(number, block.clone(), size);
         drop(gone);
         Ok(block)
     }
@@ -331,7 +407,7 @@ impl Store {
         }
         numbers.sort_unstable();
         numbers.dedup();
-        let blocks = self.blocks.lock();
+        let blocks = self.here.blocks.lock();
         numbers.retain(|number| !blocks.map.contains_key(number));
         drop(blocks);
         numbers.truncate(most);
@@ -352,12 +428,28 @@ impl Store {
                         continue;
                     }
                     for (number, block) in run.iter().zip(bytes.chunks(size as usize)) {
-                        let gone = self.blocks.lock().keep(*number, block.into(), size);
+                        let gone = self.here.blocks.lock().keep(*number, block.into(), size);
                         drop(gone);
                     }
                 }
             }
         }
+    }
+
+    /// Brings ranges of a file that is far away with one question, for somebody who then reads each of them. They stay until
+    /// the next call.
+    pub fn bring(&self, mut ranges: Vec<Range<u64>>) {
+        let Place::Far(source) = &self.place else { return };
+        ranges.sort_unstable_by_key(|range| range.start);
+        let mut bytes = 0;
+        ranges.retain(|range| {
+            bytes += range.end - range.start;
+            bytes <= BROUGHT
+        });
+        // Who needs something that did not come reads it again, and gets the error.
+        let parts = if ranges.len() < 2 { None } else { Fetched::new(&**source, ranges).ok() };
+        let old = std::mem::replace(&mut *self.here.parts.lock(), Arc::new(parts.map_or_else(Vec::new, |it| it.parts)));
+        drop(old);
     }
 
     /// The same as `bytes` for long structures without a checksum, which are needed again and again.

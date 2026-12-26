@@ -366,13 +366,21 @@ impl Dataset {
 
     /// Says that it is needed soon, or the first part of it, if that is one place in a file.
     pub(crate) fn prepare(&self) {
-        let (about, store) = (&*self.about, &self.file.store);
-        if let (Outside::Nothing, Layout::Contiguous(Some(address))) = (&about.outside, &about.layout)
-            && is_slow()
-            && let Ok(start) = store.position(*address, about.bytes())
+        if is_slow()
+            && let Some(range) = self.place()
         {
-            store.source().prepare(start..start + about.bytes().min(WINDOW));
+            self.file.store.source().prepare(range.start..range.end.min(range.start + WINDOW));
         }
+    }
+
+    /// Where all of it is, if that is one place in its file.
+    pub(crate) fn place(&self) -> Option<Range<u64>> {
+        let about = &*self.about;
+        let (Outside::Nothing, Layout::Contiguous(Some(address))) = (&about.outside, &about.layout) else {
+            return None;
+        };
+        let start = self.file.store.position(*address, about.bytes()).ok()?;
+        Some(start..start + about.bytes())
     }
 
     fn read_wants(

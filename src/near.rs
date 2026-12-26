@@ -43,11 +43,13 @@ impl Source for Ahead<'_> {
     }
 }
 
+/// Parts of a source by the place where each begins, in order.
+pub type Parts = Vec<(u64, Vec<u8>)>;
+
 /// A source that is far away, with parts of it in memory.
 pub struct Fetched<'a> {
     remote: &'a dyn Remote,
-    /// Where each begins, in order.
-    pub parts: Vec<(u64, Vec<u8>)>,
+    pub parts: Parts,
 }
 
 impl<'a> Fetched<'a> {
@@ -87,8 +89,13 @@ impl Source for Fetched<'_> {
     }
 
     fn view(&self, range: Range<u64>) -> Option<&[u8]> {
-        let i = self.parts.partition_point(|part| part.0 <= range.start).checked_sub(1)?;
-        let (start, bytes) = &self.parts[i];
-        bytes.get((range.start - start) as usize..(range.end - start) as usize)
+        part_of(&self.parts, range)
     }
+}
+
+/// The bytes of a range, if one of these [`Parts`] has all of them.
+pub fn part_of(parts: &[(u64, Vec<u8>)], range: Range<u64>) -> Option<&[u8]> {
+    let i = parts.partition_point(|part| part.0 <= range.start).checked_sub(1)?;
+    let (start, bytes) = &parts[i];
+    bytes.get((range.start - start) as usize..(range.end - start) as usize)
 }
