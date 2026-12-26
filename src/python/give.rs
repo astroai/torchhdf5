@@ -106,20 +106,31 @@ pub fn give<'py>(
                 if is_one && part.shape.is_empty() {
                     values
                 } else {
-                    // JAX would make 32 bits of 64 anyway, and complain about it.
-                    let small: Option<Vec<i32>> = offsets.iter().map(|&offset| i32::try_from(offset).ok()).collect();
-                    let offsets = match small {
-                        Some(small) if library == Library::Jax => Array::of(&small, &[small.len()])?,
-                        _ => Array::of(&offsets, &[offsets.len()])?,
-                    };
-                    let offsets = offsets.into_python(py, library)?;
-                    py.import("torchhdf5.ragged")?.getattr("Ragged")?.call1((values, offsets, part.shape))?
+                    ragged(py, values, &offsets, part.shape, library)?
                 }
             }
         };
         Ok((part.names, thing))
     };
     nest(py, parts.into_iter().map(one))
+}
+
+/// Lists that lie next to each other in `values`.
+pub fn ragged<'py>(
+    py: Python<'py>,
+    values: Bound<'py, PyAny>,
+    offsets: &[i64],
+    shape: Vec<usize>,
+    library: Library,
+) -> PyResult<Bound<'py, PyAny>> {
+    // JAX would make 32 bits of 64 anyway, and complain about it.
+    let small: Option<Vec<i32>> = offsets.iter().map(|&offset| i32::try_from(offset).ok()).collect();
+    let offsets = match small {
+        Some(small) if library == Library::Jax => Array::of(&small, &[small.len()])?,
+        _ => Array::of(offsets, &[offsets.len()])?,
+    };
+    let offsets = offsets.into_python(py, library)?;
+    py.import("torchhdf5.ragged")?.getattr("Ragged")?.call1((values, offsets, shape))
 }
 
 /// The same as plain values of Python: numbers, texts, and lists of them. None stands for nothing.

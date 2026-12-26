@@ -2,6 +2,8 @@ from collections.abc import Iterator, Sequence
 from types import EllipsisType
 from typing import Any, Literal, SupportsIndex
 
+from torchhdf5.ragged import Ragged
+
 Library = Literal["torch", "jax", "numpy"] | None
 Codec = Literal["gzip", "zstd", "lz4"] | None
 Chunks = int | Sequence[int] | bool | None
@@ -125,6 +127,16 @@ class Dataset:
         out: Any = None,
         threads: int | None = None,
     ) -> Any: ...
+    def ranges(
+        self,
+        starts: Any,
+        stops: Any,
+        *,
+        field: str | None = None,
+        dtype: Any = None,
+        out: Any = None,
+        threads: int | None = None,
+    ) -> Ragged: ...
     def __getitem__(self, key: Index | tuple[Index, ...] | str | list[str]) -> Any: ...
     def __getitems__(self, numbers: Sequence[int]) -> list[Any]: ...
     def __iter__(self) -> Iterator[Any]: ...

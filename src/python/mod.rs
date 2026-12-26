@@ -22,7 +22,7 @@ use crate::values::{Part, Pointer};
 use crate::virtuals::boxes;
 use crate::{Ask, Attributes, Dataset, File, Group, Object, Options, Others, Request, Target, load_many};
 use give::{give, plain};
-use select::{Selection, crops, select};
+use select::{Selection, crops, ranges, select};
 
 /// Adds everything to a module.
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -726,6 +726,35 @@ impl PyDataset {
         let mut selection = crops(starts, &shape, self.dataset.about.shape())?;
         selection.fields.extend(field);
         self.load(py, selection, dtype.map(give::dtype_of).transpose()?, out, threads)
+    }
+
+    /// Pieces of different lengths along the first axis, as `Ragged`: all `values` in one tensor, and the `offsets` between
+    /// the pieces.
+    ///
+    /// That is how sparse matrices, texts as numbers, or the events of many sources lie in a file: next to each other, with
+    /// a list that says where each one begins.
+    ///
+    /// ```python
+    /// ends = file["matrix/indptr"][...]
+    /// rows = file["matrix/data"].ranges(ends[:-1][batch], ends[1:][batch])
+    /// ```
+    #[pyo3(signature = (starts, stops, *, field=None, dtype=None, out=None, threads=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn ranges(
+        &self,
+        py: Python<'_>,
+        starts: &Bound<'_, PyAny>,
+        stops: &Bound<'_, PyAny>,
+        field: Option<String>,
+        dtype: Option<&Bound<'_, PyAny>>,
+        out: Option<&Bound<'_, PyAny>>,
+        threads: Option<usize>,
+    ) -> PyResult<Py<PyAny>> {
+        let (mut selection, offsets) = ranges(starts, stops, self.dataset.about.shape())?;
+        selection.fields.extend(field);
+        let values = self.load(py, selection, dtype.map(give::dtype_of).transpose()?, out, threads)?;
+        let shape = vec![offsets.len() - 1];
+        Ok(give::ragged(py, values.into_bound(py), &offsets, shape, self.home.library)?.unbind())
     }
 
     /// For `numpy.asarray`.

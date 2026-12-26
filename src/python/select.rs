@@ -208,3 +208,46 @@ pub fn crops(starts: &Bound<'_, PyAny>, sizes: &[usize], lengths: &[u64]) -> PyR
     }
     Ok(Selection { requests, shape, fields: vec![] })
 }
+
+/// Pieces of the first axis one after the other, and where each of them begins in the result and the last one ends.
+pub fn ranges(starts: &Bound<'_, PyAny>, stops: &Bound<'_, PyAny>, lengths: &[u64]) -> PyResult<(Selection, Vec<i64>)> {
+    let Some((&length, inner)) = lengths.split_first() else {
+        return Err(PyIndexError::new_err("a dataset with a single element has no ranges"));
+    };
+    let numbers = |object: &Bound<'_, PyAny>| match View::of(object) {
+        Ok(view) if view.shape().len() == 1 => tensor(&view),
+        Ok(_) => Err(PyValueError::new_err("starts and stops have one number for each range")),
+        Err(_) => object.extract(),
+    };
+    let (starts, stops) = (numbers(starts)?, numbers(stops)?);
+    if starts.len() != stops.len() {
+        let text = format!("there are {} starts and {} stops", starts.len(), stops.len());
+        return Err(PyValueError::new_err(text));
+    }
+    let mut pieces: Vec<(u64, u64)> = vec![];
+    let (mut offsets, mut all) = (vec![0], 0usize);
+    for (&start, &stop) in starts.iter().zip(&stops) {
+        if start < 0 || stop < start || stop as u64 > length {
+            return Err(PyIndexError::new_err(format!(
+                "there is no range from {start} to {stop} on the first axis, which has the length {length}"
+            )));
+        }
+        let (start, stop) = (start as u64, stop as u64);
+        all = all.saturating_add((stop - start) as usize);
+        offsets.push(all as i64);
+        match pieces.last_mut() {
+            // Rows of a sparse matrix often follow each other, and are one piece then.
+            Some(last) if last.1 == start => last.1 = stop,
+            _ if start == stop => {}
+            _ => pieces.push((start, stop)),
+        }
+    }
+    let axes = |(start, stop)| {
+        let first = Axis::Range { start, step: 1, count: (stop - start) as usize };
+        let rest = inner.iter().map(|&length| Axis::Range { start: 0, step: 1, count: length as usize });
+        std::iter::once(first).chain(rest).collect()
+    };
+    let requests = pieces.into_iter().map(|piece| Request::new(axes(piece))).collect();
+    let shape = std::iter::once(all).chain(inner.iter().map(|&length| length as usize)).collect();
+    Ok((Selection { requests, shape, fields: vec![] }, offsets))
+}

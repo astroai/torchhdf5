@@ -17,6 +17,7 @@ images[[7, 3, 3, 9]]  # rows in any order, also twice
 images.read([7, 3, 9], dtype="float32")
 images.read(slice(0, 64), out=batch)  # into a tensor that is there already
 images.crops([[0, 5, 5], [8, 2, 0]], (20, 20))  # one box of 20 x 20 for each row of starts
+images.ranges([0, 90], [3, 95])  # pieces of different lengths, next to each other in one tensor
 ```
 
 Whole files take one call:
@@ -62,6 +63,7 @@ should become whole numbers.
 | the same, to read all | `file.load()`, or `file["group"].load()` |
 | `data[np.unique(rows)]`, then put in order again | `data[rows]` |
 | `torch.stack([... for start in starts])` | `data.crops(starts, shape)` |
+| `[data[a:b] for a, b in ...]`, such as rows of a sparse matrix | `data.ranges(starts, stops)`, which is a `Ragged` |
 | `data.astype("f4")[...]` | `data.read(dtype="float32")` |
 | `data.read_direct(array)` | `data.read(out=tensor)`; pinned memory is fine, and quick to copy to a GPU |
 | `table.fields(["x", "y"])[...]` | `table["x", "y"]`, or `table.read(["x", "y"])` |

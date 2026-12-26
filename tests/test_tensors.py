@@ -58,6 +58,14 @@ def same(tensor, array):
     np.testing.assert_array_equal(tensor, array)
 
 
+def plain(thing):
+    if isinstance(thing, dict):
+        return {name: plain(part) for name, part in thing.items()}
+    if isinstance(thing, torch.Tensor):
+        return thing.tolist()
+    return thing if isinstance(thing, str) else [*map(plain, thing)]
+
+
 @pytest.mark.parametrize("library", ["torch", "jax"])
 def test_types(tmp_path, library):
     path = write(tmp_path / "file.h5", "types", "latest")
@@ -257,6 +265,47 @@ def test_boxes(path):
     with pytest.raises(ValueError):
         file["cube"].crops([[0, 0]], (10, 9, 8))
     assert file["cube"].crops(np.zeros((0, 3), int), (2, 2, 2)).shape == (0, 2, 2, 2)
+
+
+def test_ranges(path):
+    file, truth = h5.File(path), h5py.File(path)
+    rng = np.random.default_rng(2)
+    for name in ("flat", "images", "cube", "table", "names", "lists"):
+        whole = truth[name][...]
+        starts = rng.integers(0, len(whole) + 1, 12)
+        stops = np.minimum(starts + rng.integers(0, 9, 12), len(whole))
+        found = file[name].ranges(starts, torch.from_numpy(stops))
+        assert isinstance(found, h5.Ragged) and len(found) == 12
+        assert np.diff(found.offsets).tolist() == (stops - starts).tolist()
+        for ours, start, stop in zip(found, starts, stops, strict=True):
+            if isinstance(ours, torch.Tensor):
+                same(ours, whole[start:stop])
+            assert plain(ours) == plain(file[name][int(start) : int(stop)])
+    # Those that follow each other, all of it, and nothing.
+    cube, images = truth["cube"][...], truth["images"][...]
+    ends = [0, 3, 3, 17, len(cube)]
+    rows = file["cube"].ranges(ends[:-1], ends[1:], dtype="float32", threads=2)
+    same(rows.values, cube.astype("f4"))
+    assert rows.offsets.tolist() == ends and [len(row) for row in rows] == np.diff(ends).tolist()
+    assert list(file["cube"].ranges([], [])) == [] and file["cube"].ranges([5], [5]).values.shape == (
+        0,
+        *cube.shape[1:],
+    )
+    out = torch.zeros(5, *images.shape[1:], dtype=torch.uint8)
+    rows = file["images"].ranges([9, 0], [11, 3], out=out)
+    assert rows.values is out
+    same(out, images[[9, 10, 0, 1, 2]])
+    name = file["table"].fields[0]
+    same(file["table"].ranges([2], [4], field=name)[0], truth["table"][name][2:4])
+    rows = h5.File(path, "jax")["images"].ranges([1, 4], [2, 6])
+    assert isinstance(rows.values, jnp.ndarray) and [row.shape[0] for row in rows] == [1, 2]
+    for starts, stops, error in (([3], [2], IndexError), ([-1], [2], IndexError), ([0], [len(cube) + 1], IndexError)):
+        with pytest.raises(error):
+            file["cube"].ranges(starts, stops)
+    with pytest.raises(ValueError):
+        file["cube"].ranges([1, 2], [3])
+    with pytest.raises((TypeError, ValueError)):
+        file["cube"].ranges([[1]], torch.zeros(1, 1, dtype=torch.int64))
 
 
 def test_tables(path):
