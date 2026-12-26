@@ -9,7 +9,7 @@ use std::fs;
 use std::ops::Range;
 use std::sync::Arc;
 
-use bolide_base::recent::Recent;
+use bolide_base::recent::{self, Recent};
 use bolide_base::slow::{Ranges, Soon, Together};
 use bolide_base::{Source, pool};
 use torchhdf5_codecs::Buffer;
@@ -516,9 +516,17 @@ impl Job<'_> {
         // Whether the call takes only a part of its chunks. Then the next one probably wants another part of them.
         let is_part = wanted < unpacked / 4 * 3;
         if let Some(kept) = kept.filter(|_| can_stay) {
+            // Whole chunks do not drive out others. What would not stay in the end goes right into the tensor instead.
+            let mut more = 0;
+            let mut has_room = || {
+                more += per_chunk as usize;
+                recent::has_room(more)
+            };
             for task in &mut tasks {
-                // A whole chunk stays only from its second use on, because most programs read each of them once.
-                task.stays = task.place.is_some_and(|place| is_part || kept.was_seen((owner, place.address)));
+                // A whole chunk stays only from its second use on, because most programs read each of them once. To keep it
+                // takes a tenth of the time for it with gzip, and half of it with the quickest codecs.
+                let mut is_worth_it = |place: Place| kept.was_seen((owner, place.address)) && has_room();
+                task.stays = task.place.is_some_and(|place| is_part || is_worth_it(place));
             }
         }
         let decoder = Chunked {
