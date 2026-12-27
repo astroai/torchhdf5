@@ -13,7 +13,7 @@ use std::sync::Arc;
 use bolide_base::direct::seems_cached;
 use bolide_base::recent::{self, Recent};
 use bolide_base::slow::{Ranges, Soon, Together};
-use bolide_base::{Source, pool};
+use bolide_base::{Source, pool, steady};
 use torchhdf5_codecs::Buffer;
 use torchhdf5_codecs::streams;
 
@@ -186,6 +186,25 @@ pub fn read(
             job.chunked(store, *owner, chunks, (pipeline, race), *kept, &requests)
         }
     }
+}
+
+/// A number for what [`read`] has made, which two different results hardly ever share.
+pub fn print(shape: &[u64], requests: &[Request], wants: &[Want], canvases: &[Canvas<'_>]) -> u64 {
+    let mut all = 0u64;
+    for request in requests.iter().filter(|request| request.count() > 0) {
+        let whole = Grid::new(request, shape);
+        let done = whole.patch(0, |_, _| ()).rows(&mut |row| {
+            for (want, canvas) in wants.iter().zip(canvases) {
+                // SAFETY: these places belong to this request, and all threads that have filled them are done.
+                #[allow(unsafe_code)]
+                let made = unsafe { canvas.part(row.to * want.size, row.count * want.size) };
+                all = all.rotate_left(9).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ steady::print(&*made);
+            }
+            Ok(())
+        });
+        debug_assert!(done.is_ok());
+    }
+    all
 }
 
 /// Where the first wanted element of an array is that lies in the file as it is, counted in elements.

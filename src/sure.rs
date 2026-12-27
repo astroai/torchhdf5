@@ -2,15 +2,13 @@
 //!
 //! If a program cuts a file off while the system copies the end of it for somebody else, that end can be zeros, and nothing
 //! says so. The program may also write the same bytes again at once, so that the file looks as if nothing had happened.
-//! Only its times tell. After a change, whoever reads takes only what comes twice in a row. A file that grows because
-//! somebody writes to it all the time can be read like this too. It takes about twice as long.
+//! Only its times tell. After a change, everything is read again, until nobody writes meanwhile, or until the same comes
+//! several times in a row. So a file that grows because somebody writes to it all the time can be read like this too.
 
-use std::ops::Range;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::fs;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bolide_base::array::Shared;
+use bolide_base::steady::{self, wait_for_write};
 use bolide_base::{Error, Source, Version};
 
 use crate::error::Result;
@@ -23,6 +21,11 @@ const LONG_STEP_NS: i64 = 3_000_000_000;
 const PIECE: usize = 64 << 10;
 /// After so many different answers, nobody can say what is in the file.
 const TRIES: usize = 100;
+/// The same has to come out so often if the file has changed each time, or if a change may look like none.
+const AFTER_CHANGE: usize = 3;
+const IN_DOUBT: usize = 2;
+/// How long to try.
+const PATIENCE: Duration = Duration::from_secs(2);
 
 /// Whether each change from now on gives a file another version than this one.
 pub fn is_settled(version: &Version) -> bool {
@@ -58,49 +61,39 @@ pub fn read_again(source: &dyn Source, out: &mut [u8], at: u64) -> Result<()> {
     Ok(())
 }
 
-/// A source whose reads are made sure while anybody wants that.
-pub struct Sure<S> {
-    pub source: S,
-    pub careful: Arc<AtomicUsize>,
-}
-
-impl<S: Source> Source for Sure<S> {
-    fn size(&self) -> u64 {
-        self.source.size()
-    }
-
-    fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
-        self.source.read_at(out, at)?;
-        if self.careful.load(SeqCst) > 0 { read_again(&self.source, out, at) } else { Ok(()) }
-    }
-
-    fn view(&self, range: Range<u64>) -> Option<&[u8]> {
-        self.source.view(range)
-    }
-
-    fn prepare(&self, range: Range<u64>) {
-        self.source.prepare(range);
-    }
-
-    fn begin(&self, ranges: &[Range<u64>]) {
-        self.source.begin(ranges);
-    }
-
-    fn version(&self) -> Option<Version> {
-        self.source.version()
-    }
-
-    fn is_far(&self) -> bool {
-        self.source.is_far()
-    }
-
-    fn whole(&self) -> Option<Shared> {
-        self.source.whole()
+/// Calls `work`, which reads something from these files, until nobody has written to them meanwhile, or until the same
+/// comes out several times in a row. `print` makes a number of what `work` has made, which two different results hardly
+/// ever share.
+pub fn until_sure(files: &[&fs::File], mut work: impl FnMut() -> Result<()>, print: impl Fn() -> u64) -> Result<()> {
+    let now = || files.iter().map(|file| Version::now(file).ok()).collect::<Option<Vec<_>>>();
+    let start = Instant::now();
+    let (mut last, mut same) = (None, 0);
+    loop {
+        // The time of a file is that at which a call began to write to it. A long one could still be under way, and two
+        // quick looks would see the same half of it.
+        files.iter().for_each(|file| wait_for_write(file));
+        let before = now();
+        let made = work();
+        let is_quiet = before.is_some() && now() == before;
+        let is_settled = is_quiet && before.iter().flatten().all(is_settled);
+        let found = made.as_ref().map_or_else(|error| steady::print(&error.to_string()), |()| print());
+        same = if last == Some(found) { same + 1 } else { 1 };
+        last = Some(found);
+        if is_settled || same >= if is_quiet { IN_DOUBT } else { AFTER_CHANGE } {
+            return made;
+        }
+        if start.elapsed() > PATIENCE {
+            let text = "another program changes the file all the time, so nobody can say what is in it";
+            return made.and_then(|()| Err(Error::File(text.into())));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
     use super::*;
 
     /// Gives zeros for the last bytes in the first few reads.
@@ -125,12 +118,40 @@ mod tests {
 
     #[test]
     fn bytes_have_to_come_twice() {
-        let source = Sure { source: Torn(AtomicUsize::new(4)), careful: Arc::new(AtomicUsize::new(1)) };
+        let torn = Torn(AtomicUsize::new(4));
         let mut bytes = vec![0; 3 * PIECE + 5];
-        source.read_at(&mut bytes, 7).unwrap();
+        torn.read_at(&mut bytes, 7).unwrap();
+        read_again(&torn, &mut bytes, 7).unwrap();
         assert!(bytes.iter().zip(7u64..).all(|(&byte, at)| byte == (at % 251) as u8 + 1));
-        let error = Sure { source: Torn(AtomicUsize::new(1000)), careful: source.careful }.read_at(&mut bytes, 7);
-        assert!(error.is_err());
+        assert!(read_again(&Torn(AtomicUsize::new(1000)), &mut bytes, 7).is_err());
+    }
+
+    #[test]
+    fn work_is_done_until_nobody_writes_or_the_same_comes_out() {
+        let path = std::env::temp_dir().join(format!("torchhdf5-sure-{}", std::process::id()));
+        fs::write(&path, "some").unwrap();
+        let file = fs::File::open(&path).unwrap();
+        // Each try has one of these results, and somebody writes to the file during those above 9.
+        let tries = |results: &[u64], pause| {
+            std::thread::sleep(Duration::from_millis(pause));
+            let count = Cell::new(0);
+            let work = || {
+                count.set(count.get() + 1);
+                if results[count.get() - 1] > 9 {
+                    fs::write(&path, "other").unwrap();
+                    // The clock for such times goes on in steps.
+                    std::thread::sleep(Duration::from_millis(11));
+                }
+                Ok(())
+            };
+            until_sure(&[&file], work, || results[count.get() - 1]).unwrap();
+            count.get()
+        };
+        assert_eq!(tries(&[1], 50), 1);
+        assert_eq!(tries(&[10, 11, 11, 11], 50), 4);
+        assert_eq!(tries(&[10, 1, 1], 50), 3);
+        assert_eq!(tries(&[2, 3, 3], 0).min(2), 2);
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]

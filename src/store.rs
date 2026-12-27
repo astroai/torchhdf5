@@ -9,13 +9,14 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 
 use bolide_base::lock::Lock;
 use bolide_base::slow::{Timed, Together, is_slow, is_very_slow};
+use bolide_base::steady::wait_for_write;
 use bolide_base::{Source, Version};
 
 use crate::cursor::{Cursor, Sizes, is_right};
 use crate::error::{Error, Result, damaged, unsupported};
 use crate::near::{Fetched, Parts, part_of};
 use crate::read::Kept as Chunks;
-use crate::sure::{Sure, is_settled, read_again};
+use crate::sure::{is_settled, read_again, until_sure};
 
 /// Structures are small and lie close together, so they are read in blocks of this size, which stay in memory.
 const BLOCK: u64 = 16 << 10;
@@ -212,8 +213,8 @@ pub struct Store {
     seen: Lock<Option<(Version, bool)>>,
     /// Goes up when the file is seen to have changed. What was read before does not stay in memory then.
     changes: AtomicU64,
-    /// So many requests want every read to be sure at the moment.
-    careful: Arc<AtomicUsize>,
+    /// So many requests read everything again at the moment, because the file changes.
+    careful: AtomicUsize,
     /// Structures that were looked at and are right, by address, length and kind.
     structures: Lock<Kept<(u64, u64, Kind), Bytes>>,
     /// The parts of `REMOTE_BLOCK` bytes that came along with others. A question takes time even if the bytes are there.
@@ -223,10 +224,10 @@ pub struct Store {
 impl Store {
     /// `disk` is the same file, if the system has it.
     pub fn open(place: Place, disk: Option<Arc<fs::File>>) -> Result<Self> {
-        let (here, careful): (Arc<Here>, Arc<AtomicUsize>) = Default::default();
+        let here: Arc<Here> = Arc::default();
         let seen = disk.as_ref().and_then(|disk| Version::now(disk).ok()).map(|now| (now, is_settled(&now)));
         let place = match place {
-            Place::Near(source) => Place::Near(Arc::new(Sure { source: Timed(source), careful: careful.clone() })),
+            Place::Near(source) => Place::Near(Arc::new(Timed(source))),
             Place::Far(source) => Place::Far(Arc::new(Seen { source, here: here.clone() })),
         };
         let len = place.source().size();
@@ -244,7 +245,7 @@ impl Store {
             chunks: Lock::default(),
             seen: Lock::new(seen),
             changes: AtomicU64::new(0),
-            careful,
+            careful: AtomicUsize::new(0),
             structures: Lock::default(),
             asked: Lock::default(),
         };
@@ -320,7 +321,7 @@ impl Store {
         self.is_near
     }
 
-    /// The file for the ways to read it that go past the source. While every read has to be sure, nobody may take them.
+    /// The file for the ways to read it that go past the source. Nobody takes them while the file changes.
     pub fn disk(&self) -> Option<&Arc<fs::File>> {
         self.disk.as_ref().filter(|_| self.careful.load(SeqCst) == 0)
     }
@@ -348,6 +349,9 @@ impl Store {
         {
             return *is_known;
         }
+        // Its time is that at which a call began to write to it. Whoever reads next should not see half of that.
+        wait_for_write(disk);
+        let now = Version::now(disk).ok();
         *seen = now.map(|now| (now, is_settled(&now)));
         self.size.fetch_max(now.map_or(0, |now| now.size), SeqCst);
         // Whoever read something before the first of these does not keep it, and whoever got something out of memory
@@ -375,8 +379,8 @@ impl Store {
     }
 
     /// Calls `work`, which reads something from the file. If another program writes to the file meanwhile, `work` is
-    /// called again, and then every read is made sure, see [`Sure`].
-    pub fn read_whole(&self, mut work: impl FnMut() -> Result<()>) -> Result<()> {
+    /// called again, see [`until_sure`].
+    pub fn read_whole(&self, mut work: impl FnMut() -> Result<()>, print: impl Fn() -> u64) -> Result<()> {
         // The second question is whether it has settled since the last look.
         if (self.is_settled() || (!self.is_unchanged() && self.is_settled()))
             && let Some(result) = self.unless_changed(&mut work)
@@ -384,7 +388,7 @@ impl Store {
             return result;
         }
         let _careful = Careful::new(&self.careful);
-        work()
+        until_sure(self.disk.as_deref().as_slice(), work, print)
     }
 
     /// Reads bytes that may stay in memory.
@@ -603,7 +607,7 @@ impl Store {
     }
 }
 
-/// Counts a request that wants every read to be sure, for as long as this exists.
+/// Counts a request that reads everything again, for as long as this exists.
 struct Careful<'a>(&'a AtomicUsize);
 
 impl<'a> Careful<'a> {

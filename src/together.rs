@@ -1,12 +1,13 @@
 //! Many datasets of a file at the same time, whose numbers are in memory already and lie there as they are, such as the
 //! weights of a model. Threads share the bytes of all of them, so it does not matter how large each one is.
 
+use std::cell::RefCell;
 use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 
 use bolide_base::direct::{seems_cached, shows_quickly};
-use bolide_base::{pool, stores};
+use bolide_base::{pool, steady, stores};
 use bolide_map::Map;
 
 use crate::columns::Want;
@@ -49,7 +50,9 @@ pub fn load(store: &Store, parts: &mut [Plain<'_>], threads: usize) -> Result<()
     let count = parts.len();
     let all: usize = parts.iter().map(|part| part.out.len()).sum();
     let most = (all / (threads * FOR_EACH)).clamp(LEAST, MOST);
-    store.read_whole(|| {
+    let parts = RefCell::new(parts);
+    let work = || {
+        let parts = &mut **parts.borrow_mut();
         let sample = &mut parts[count / 2];
         let is_worth_it = all >= SHOWN && stores::pays_for_each(sample.out, all / sample.out.len());
         let disk = store.disk().filter(|disk| {
@@ -72,7 +75,8 @@ pub fn load(store: &Store, parts: &mut [Plain<'_>], threads: usize) -> Result<()
                 Ok(())
             })
         })
-    })
+    };
+    store.read_whole(work, || steady::print(&parts.borrow().iter().map(|part| &*part.out).collect::<Vec<_>>()))
 }
 
 struct Piece<'a> {

@@ -1,0 +1,115 @@
+"""Files on a web server, through fsspec, also after a fork."""
+
+import os
+import subprocess
+import sys
+
+import pytest
+import torch
+
+import torchhdf5 as h5
+
+pytest.importorskip("aiohttp")
+
+# A server that keeps its connections, and gives parts of the files in its folder.
+SERVER = """
+import re, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def do_HEAD(self):
+        self.do_GET(with_content=False)
+
+    def do_GET(self, with_content=True):
+        data = (Path(sys.argv[1]) / self.path[1:]).read_bytes()
+        part = re.fullmatch(r"bytes=(\\d+)-(\\d+)", self.headers.get("Range", ""))
+        start, end = (int(part[1]), min(int(part[2]) + 1, len(data))) if part else (0, len(data))
+        self.send_response(206 if part else 200)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start))
+        if part:
+            self.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(data)}")
+        self.end_headers()
+        if with_content:
+            self.wfile.write(data[start:end])
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+print(server.server_port, flush=True)
+server.serve_forever()
+"""
+
+# Each case is a process of its own, because it can hang.
+CASE = """
+import gc, os, sys
+import fsspec.implementations.http
+import torch, torchhdf5 as h5
+from torch.utils.data import DataLoader
+
+# After a fork, PyTorch hangs with more.
+torch.set_num_threads(1)
+
+def ask(work):
+    if child := os.fork():
+        return os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+    code = 1
+    try:
+        code = 0 if work() else 2
+    finally:
+        os._exit(code)
+
+def is_right(file):
+    return torch.equal(file["numbers"][...], torch.arange(300_000).reshape(300, 1000))
+
+address, case = sys.argv[1:]
+file = h5.File(address + "/a.h5")
+assert is_right(file)
+if case == "open again":
+    # Now only fsspec knows the connections, and it forgets them in the new process, which may collect them any time.
+    del file
+    for _ in range(5):
+        assert ask(lambda: gc.collect() >= 0 and is_right(h5.File(address + "/a.h5"))) == 0
+        assert is_right(h5.File(address + "/b.h5"))
+elif case == "go on":
+    for _ in range(5):
+        assert ask(lambda: is_right(file)) == 0
+        assert is_right(file) and is_right(h5.File(address + "/b.h5"))
+else:
+    loader = DataLoader(file["numbers"], batch_size=50, num_workers=3, multiprocessing_context=case)
+    for _ in range(2):
+        assert torch.equal(torch.cat(list(loader)), torch.arange(300_000).reshape(300, 1000))
+        assert is_right(file)
+print("done")
+"""
+
+
+@pytest.fixture(scope="module")
+def address(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("server")
+    for name in ("a.h5", "b.h5"):
+        h5.save(folder / name, {"numbers": torch.arange(300_000).reshape(300, 1000)}, chunks=(10, 1000))
+    with subprocess.Popen([sys.executable, "-c", SERVER, str(folder)], stdout=subprocess.PIPE, text=True) as server:
+        yield f"http://127.0.0.1:{server.stdout.readline().strip()}"
+        server.kill()
+
+
+@pytest.mark.parametrize("case", ["open again", "go on", "fork", "spawn"])
+def test_after_a_fork(address, case, tmp_path):
+    if case != "spawn" and not hasattr(os, "fork"):
+        pytest.skip("this system has no fork")
+    (tmp_path / "case.py").write_text(CASE)
+    if case == "spawn":
+        # New processes import the program again.
+        head, body = CASE.split("address, case =", 1)
+        body = "address, case =" + body
+        (tmp_path / "case.py").write_text(
+            f"{head}\nif __name__ == '__main__':\n" + "".join(f"    {line}\n" for line in body.splitlines())
+        )
+    command = [sys.executable, str(tmp_path / "case.py"), address, case]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=40, check=False)
+    assert done.stdout == "done\n", done.stderr[-2000:]

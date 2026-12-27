@@ -17,11 +17,11 @@ use crate::heap::{GlobalHeap, LocalHeap};
 use crate::join::{Joined, Piece};
 use crate::layout::Layout;
 use crate::object::{Header, kind};
-use crate::read::{Elements, Race, Storage, Where, first, read};
+use crate::read::{Elements, Race, Storage, Where, first, print, read};
 use crate::request::{Axis, Request};
 use crate::space::Space;
 use crate::store::Place;
-use crate::sure::{is_settled, read_again};
+use crate::sure::{is_settled, until_sure};
 use crate::virtuals::{Mapping, Selection, are_apart};
 
 /// What the header of a dataset says.
@@ -287,6 +287,19 @@ impl Segments {
         }
         Ok(Self(parts))
     }
+
+    /// The same as [`Store::read_whole`](crate::store::Store::read_whole) for these files.
+    fn read_whole(&self, mut work: impl FnMut() -> Result<()>, print: impl Fn() -> u64) -> Result<()> {
+        let is_quiet = || self.0.iter().all(|(_, raw, _)| raw.is_settled && raw.file.0.is_unchanged());
+        if is_quiet() {
+            let made = work();
+            if is_quiet() {
+                return made;
+            }
+        }
+        let files: Vec<_> = self.0.iter().map(|(_, raw, _)| &**raw.file.0.file()).collect();
+        until_sure(&files, work, print)
+    }
 }
 
 impl Source for Segments {
@@ -304,9 +317,6 @@ impl Source for Segments {
             let (now, later) = out.split_at_mut(here as usize);
             let start = offset.saturating_add(at - range.start);
             raw.file.read_at(now, start)?;
-            if !raw.is_settled || !raw.file.0.is_unchanged() {
-                read_again(&raw.file, now, start)?;
-            }
             (out, at) = (later, at + here);
         }
         Ok(())
@@ -495,7 +505,12 @@ impl Dataset {
         canvases: &[Canvas<'_>],
         threads: Option<usize>,
     ) -> Result<()> {
-        self.file.store.read_whole(|| self.read_once(requests, wants, canvases, threads))
+        let print = || print(self.about.shape(), requests, wants, canvases);
+        let work = || self.file.store.read_whole(|| self.read_once(requests, wants, canvases, threads), print);
+        match &self.about.outside {
+            Outside::Files(files) => files.read_whole(work, print),
+            _ => work(),
+        }
     }
 
     fn read_once(
