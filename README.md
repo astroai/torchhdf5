@@ -100,6 +100,15 @@ numbers are there. In the workers of a `DataLoader`, PyTorch does not allow GPUs
 To make floats of pictures, read whole numbers and convert them on the GPU: `images[0:64].float()`. That takes a quarter
 of the way.
 
+On an H100 (a part of one, with 47 GB) and with files that are in memory already, the best of several runs. The others work
+with one thread. With one thread, torchhdf5 takes 401 ms for the first model and 30 ms for the second:
+
+| | torchhdf5 | safetensors | h5py |
+| --- | --- | --- | --- |
+| a model of 2 GB | 130 ms | 377 ms | 894 ms |
+| 400 tensors, 94 MB | 22 ms | 28 ms | 99 ms |
+| one dataset of 1 GB, packed with gzip | 439 ms | | 4185 ms |
+
 ## Training data
 
 | in the files | how to go through it |

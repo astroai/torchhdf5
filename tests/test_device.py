@@ -1,8 +1,10 @@
 """Tensors on a GPU. On a computer without one, a stand-in takes its place that is as slow as it may be."""
 
 import contextlib
+import itertools
 import pickle
 import threading
+import time
 
 import pytest
 import torch
@@ -95,6 +97,10 @@ def gpu(monkeypatch):
     h5._native._give_back()
 
 
+def on_cpu(there):
+    return there.cpu() if torch.cuda.is_available() else there.as_subclass(torch.Tensor)
+
+
 def same(there, here):
     if isinstance(here, dict):
         assert list(there) == list(here)
@@ -102,7 +108,7 @@ def same(there, here):
             same(there[name], here[name])
     elif isinstance(here, torch.Tensor):
         assert there.device.type == "cuda" and here.device.type == "cpu"
-        there = there.cpu() if torch.cuda.is_available() else there.as_subclass(torch.Tensor)
+        there = on_cpu(there)
         assert there.dtype == here.dtype and torch.equal(there, here)
     elif isinstance(here, h5.Ragged):
         same(there.values, here.values)
@@ -212,3 +218,34 @@ def test_which_devices_there_are(path):
         h5.File(path, device="somewhere")
     assert h5.File(path, device="cpu")["flat"][0].device.type == "cpu"
     assert h5.File(path, device="meta")["small"][...].device.type == "meta"
+
+
+def test_a_file_that_changes_meanwhile(gpu, tmp_path):
+    path, versions = tmp_path / "now.h5", []
+    for number in (1, 2):
+        with h5.Writer(path, replace=True) as file:
+            file.write("flat", torch.full((3000, 1000), number, dtype=torch.float32))
+            file.write("chunks", torch.full((3000, 1000), number, dtype=torch.float32), chunks=(50, 1000))
+        versions.append(path.read_bytes())
+    is_done = threading.Event()
+
+    def write():
+        with open(path, "r+b", buffering=0) as file:
+            for i in itertools.cycle(range(8)):
+                file.seek(0)
+                file.write(versions[i % 2])
+                if is_done.wait(0.001 * i):
+                    return
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    try:
+        end, found = time.monotonic() + 2, set()
+        while time.monotonic() < end or len(found) < 2:
+            with h5.File(path, device="cuda") as file:
+                for name in ("flat", "chunks"):
+                    found.add(tuple(on_cpu(file[name][:]).unique().tolist()))
+    finally:
+        is_done.set()
+        writer.join()
+    assert found == {(1,), (2,)}
