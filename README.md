@@ -141,9 +141,9 @@ with one thread:
 | PBMC | 370 | 1,100 |
 | Fashion-MNIST | 230 | 382 |
 
-Once a process has read more than the memory can hold, large reads from a quick disk in the machine go past the page
-cache of the system. On a disk with 6 GB/s, one thread read 40 MB of plain numbers in 10 ms that way, and in 20 ms
-through the page cache.
+Large first reads from a quick disk in the machine go past the page cache of the system, if that turns out to be
+quicker. On a disk of that cluster, one thread read 188 MB of plain numbers in 39 ms that way, and in 60 to 90 ms the
+first time in a process. h5py took 110. What a program reads again and again comes through the page cache.
 
 ## Files
 
