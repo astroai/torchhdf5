@@ -394,7 +394,8 @@ impl Store {
     /// Reads bytes that may stay in memory.
     fn read_surely(&self, out: &mut [u8], at: u64) -> Result<()> {
         let source = self.source();
-        self.unless_changed(|| source.read_at(out, at)).unwrap_or_else(|| read_again(source, out, at))
+        self.unless_changed(|| source.read_at(out, at))
+            .unwrap_or_else(|| read_again(self.disk.as_deref().as_slice(), source, out, at))
     }
 
     /// Whether every read costs a wait at the moment, so that many threads should wait at the same time.
