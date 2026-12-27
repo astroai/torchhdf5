@@ -6,6 +6,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple, PyType};
 
+use super::dataset::PyDataset;
 use super::give::dtype_of;
 use crate::convert::swap;
 use crate::{Data, Field, Type};
@@ -25,6 +26,9 @@ pub fn kind_of(dtype: &Bound<'_, PyAny>) -> PyResult<Type> {
         }
         if name == "str" {
             return Ok(Type::LongText);
+        }
+        if name.starts_with('>') {
+            return kind_of(&py.import("numpy")?.call_method1("dtype", (name,))?);
         }
         return Ok(Type::Number(dtype_of(dtype)?));
     }
@@ -82,6 +86,13 @@ pub fn kind_of(dtype: &Bound<'_, PyAny>) -> PyResult<Type> {
         Ok("O") => {
             Err(PyTypeError::new_err("the type of any object says nothing to a file. str is text of any length"))
         }
+        // Somebody wants the large end of each number first.
+        Ok("i" | "u" | "f") if dtype.getattr("byteorder")?.extract::<String>()? == ">" => {
+            let kind = Type::Number(dtype_of(&dtype.call_method1("newbyteorder", ("=",))?)?);
+            let mut message = kind.message();
+            message[1] |= 1;
+            Ok(Type::Known(message, kind.size()))
+        }
         _ => Ok(Type::Number(dtype_of(dtype)?)),
     }
 }
@@ -100,6 +111,9 @@ fn table<'py>(parts: impl Iterator<Item = PyResult<(String, Vec<usize>, Bound<'p
 
 /// The type of an array of NumPy whose numbers have names, or that has lists or references in it, as h5py makes them.
 pub fn known_kind(object: &Bound<'_, PyAny>) -> PyResult<Option<Type>> {
+    if object.get_type().name()? == "Empty" {
+        return kind_of(&object.getattr("dtype")?).map(Some);
+    }
     match object.getattr("dtype").and_then(|dtype| Ok((dtype.getattr("metadata")?, dtype))) {
         Ok((metadata, dtype)) if metadata.is_instance_of::<PyMapping>() => kind_of(&dtype).map(Some),
         _ => Ok(None),
@@ -134,8 +148,12 @@ pub enum Value {
 
 impl Value {
     pub fn of(object: &Bound<'_, PyAny>) -> PyResult<Self> {
-        if object.is_none() {
+        if object.is_none() || object.get_type().name()? == "Empty" {
             return Ok(Value::Nothing);
+        }
+        if let Ok(dataset) = object.cast::<PyDataset>() {
+            let everything = PyTuple::empty(object.py());
+            return Self::of(PyDataset::read(dataset, Some(everything.as_any()), None, None, None)?.bind(object.py()));
         }
         let is_plain = object.is_instance_of::<PyString>()
             || object.is_instance_of::<PyBytes>()

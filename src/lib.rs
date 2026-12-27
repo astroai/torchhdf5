@@ -4,6 +4,7 @@ mod attribute;
 mod btree2;
 #[allow(unsafe_code)]
 mod canvas;
+mod change;
 mod columns;
 mod convert;
 mod cursor;

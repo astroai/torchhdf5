@@ -58,6 +58,7 @@ impl Flow {
         threads: Option<usize>,
     ) -> Result<Option<Flow>> {
         let store = &dataset.file.store;
+        dataset.settle()?;
         let version = store.version();
         let dataset = &store.look(|| Ok(dataset.now()?.into_owned()))?;
         if !dataset.is_current() && dataset.joined().is_none() {

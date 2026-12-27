@@ -96,6 +96,18 @@ impl Datatype {
         Self::next(&mut Cursor::new(message), 0)
     }
 
+    /// Where a part of the elements with this name begins, and what it is. Parts of parts have a slash in front of their name.
+    pub fn part(&self, name: &str) -> Option<(usize, &Datatype)> {
+        let Class::Compound(members) = &self.class else { return None };
+        members.iter().find_map(|member| {
+            if member.name == name {
+                return Some((member.at, &member.datatype));
+            }
+            let (at, datatype) = member.datatype.part(name.strip_prefix(&member.name)?.strip_prefix('/')?)?;
+            Some((member.at + at, datatype))
+        })
+    }
+
     fn next(cursor: &mut Cursor<'_>, level: usize) -> Result<Self> {
         if level > MOST_LEVELS {
             return damaged("a datatype never ends");

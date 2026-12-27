@@ -30,8 +30,11 @@ impl Packed {
 }
 
 impl Pipeline {
-    /// Applies the filters to a chunk. Those that do not make it smaller, and those that nobody can apply here, are left
-    /// out. `is_number` says that the elements are numbers.
+    /// Applies the filters to a chunk. `is_number` says that the elements are numbers.
+    ///
+    /// Only LZF is left out if it does not make a chunk smaller, as in h5py. If the others were, the HDF5 library could
+    /// read a wrong number later: when it writes new elements to a chunk that then has exactly as many bytes as before, it
+    /// keeps the old mask.
     pub fn apply(&self, plain: &[u8], is_number: bool, desk: &mut Desk, out: &mut Packed) -> Result<()> {
         let Desk { encoder, front, back } = desk;
         out.mask = 0;
@@ -49,30 +52,29 @@ impl Pipeline {
                         is_sorted = is_number;
                         Some(len)
                     }
-                    size => {
-                        is_sorted = is_number && size.is_some();
-                        None
+                    Some(_) => {
+                        is_sorted = is_number;
+                        continue;
                     }
+                    None => None,
                 },
                 id::DEFLATE => match filter.params.first().map_or(6, |&level| level as usize) {
-                    1..=QUICK if is_sorted => encoder.zlib_of_numbers(input, back)?,
-                    level => encoder.zlib(level.min(9) as u8, input, back)?,
+                    1..=QUICK if is_sorted => Some(encoder.zlib_of_numbers(input, back)?),
+                    level => Some(encoder.zlib(level.min(9) as u8, input, back)?),
                 },
-                id::ZSTD => encoder.zstd(filter.params.first().map_or(3, |&level| level as i32), input, back)?,
+                id::ZSTD => Some(encoder.zstd(filter.params.first().map_or(3, |&level| level as i32), input, back)?),
                 id::LZF => encoder.lzf(input, back)?,
                 id::LZ4 => {
                     // This filter puts the size of everything, that of a block, and that of each packed block in front.
-                    match encoder.lz4(input, &mut out.bytes)? {
-                        Some(packed) if packed + 16 < len => {
-                            let bytes = back.sized(16 + packed)?;
-                            bytes[..8].copy_from_slice(&(len as u64).to_be_bytes());
-                            bytes[8..12].copy_from_slice(&(len as u32).to_be_bytes());
-                            bytes[12..16].copy_from_slice(&(packed as u32).to_be_bytes());
-                            bytes[16..].copy_from_slice(&out.bytes.bytes()[..packed]);
-                            Some(16 + packed)
-                        }
-                        _ => None,
-                    }
+                    let packed = encoder.lz4(input, &mut out.bytes)?.map(|len| &out.bytes.bytes()[..len]);
+                    // A block with the same size is there as it is.
+                    let packed = packed.unwrap_or(input);
+                    let bytes = back.sized(16 + packed.len())?;
+                    bytes[..8].copy_from_slice(&(len as u64).to_be_bytes());
+                    bytes[8..12].copy_from_slice(&(len as u32).to_be_bytes());
+                    bytes[12..16].copy_from_slice(&(packed.len() as u32).to_be_bytes());
+                    bytes[16..].copy_from_slice(packed);
+                    Some(bytes.len())
                 }
                 id::FLETCHER32 => {
                     let sum = fletcher32(input).to_le_bytes();

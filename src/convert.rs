@@ -569,6 +569,15 @@ pub fn between(from: DType, bytes: &[u8], to: DType) -> Result<Cow<'_, [u8]>> {
     if from == to {
         return Ok(Cow::Borrowed(bytes));
     }
+    let is_whole = cast_between(from, DType::Int64).is_ok();
+    if to == DType::Bool && is_whole {
+        // 0 and 1 are often meant as false and true.
+        let is_bool = |number: &[u8]| number[0] <= 1 && number[1..].iter().all(|&byte| byte == 0);
+        if !bytes.chunks_exact(from.size()).all(is_bool) {
+            return argument("only 0 and 1 can become bool");
+        }
+        return Ok(Cow::Owned(bytes.iter().copied().step_by(from.size()).collect()));
+    }
     let mut out = vec![0; bytes.len() / from.size() * to.size()];
     if !cast_between(from, to)?(bytes, &mut out) {
         return argument(format!("some of these {} numbers do not fit into {}", from.name(), to.name()));

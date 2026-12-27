@@ -7,11 +7,12 @@ use std::ops::{Deref, Range};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 
-use bolide_base::lock::Lock;
+use bolide_base::lock::{self, Lock};
 use bolide_base::slow::{Timed, Together, is_slow, is_very_slow};
 use bolide_base::steady::{self, version_at_rest};
 use bolide_base::{Source, Version};
 
+use crate::change::{Changes, Hand};
 use crate::cursor::{Cursor, Sizes, is_right};
 use crate::error::{Error, Result, damaged, unsupported};
 use crate::look::{self, Again, Eye, Look, Within};
@@ -217,11 +218,30 @@ pub struct Head {
     extension: Option<u64>,
 }
 
+/// What a store has whose file this program changes.
+struct Ours {
+    /// The process that opened it. For a child, the file is one that another program changes.
+    process: u32,
+    changes: Lock<Changes>,
+    /// Objects that are no more, and in which version of the file they went away. Others can be at the same address.
+    gone: Lock<HashMap<u64, u64>>,
+}
+
 /// Before the superblock is read.
 impl Default for Head {
     fn default() -> Self {
         Self { base: 0, sizes: Sizes { offset: 8, length: 8 }, root: 0, extension: None }
     }
+}
+
+/// What a look at a file needs of that which may still wait in the memory of whoever changes it.
+#[derive(Clone, Copy)]
+pub enum Needs {
+    /// Groups, attributes and shapes never wait.
+    Structures,
+    /// The elements of the dataset at this address.
+    Elements(u64),
+    Everything,
 }
 
 pub struct Store {
@@ -253,6 +273,8 @@ pub struct Store {
     structures: Lock<Structures>,
     /// The parts of `REMOTE_BLOCK` bytes that came along with others. A question takes time even if the bytes are there.
     asked: Lock<HashSet<u64>>,
+    /// If this program changes the file, only one thread at a time looks at it or changes it.
+    changes_of_ours: Option<Ours>,
 }
 
 impl Store {
@@ -281,6 +303,7 @@ impl Store {
             careful: AtomicUsize::new(0),
             structures: Lock::default(),
             asked: Lock::default(),
+            changes_of_ours: None,
         };
         // Structures lead from one to the next, and many of them are where a file begins or ends.
         if let Place::Far(_) = store.place {
@@ -422,6 +445,11 @@ impl Store {
         self.disk.as_ref().filter(|_| self.careful.load(SeqCst) == 0)
     }
 
+    /// The file, if other programs can change it.
+    fn disk_of_others(&self) -> Option<&Arc<fs::File>> {
+        self.disk.as_ref().filter(|_| !self.can_change())
+    }
+
     /// Decoded chunks for a request that begins now. If the file changes, others take their place, and what the request
     /// may still add to these is for nobody. None if a change may go unnoticed.
     pub fn chunks(&self) -> Option<Arc<Chunks>> {
@@ -436,7 +464,7 @@ impl Store {
     /// Whether the file is still the one that was `seen` last. If not, or if somebody wrote to it so lately that another
     /// change may look like none, nothing of it stays in memory.
     fn is_unchanged(&self) -> bool {
-        let Some(disk) = &self.disk else { return true };
+        let Some(disk) = self.disk_of_others() else { return true };
         let now = Version::now(disk).ok();
         let mut seen = self.seen.lock();
         if seen.is_some() && *seen == now {
@@ -459,7 +487,7 @@ impl Store {
 
     /// Whether every change from now on will be seen.
     fn is_settled(&self) -> bool {
-        self.disk.is_none() || self.seen.lock().is_some()
+        self.disk_of_others().is_none() || self.seen.lock().is_some()
     }
 
     /// The answer of `work`, which reads something from the file, or None if somebody wrote to the file meanwhile.
@@ -473,34 +501,164 @@ impl Store {
     /// program writes to the file meanwhile, `work` is called again, until nobody does, or until its answer is the same for
     /// a while, see [`steady`]. A look within another one is a part of it.
     pub fn look<T: Hash>(&self, work: impl FnMut() -> Result<T>) -> Result<T> {
-        self.look_by(work, steady::print)
+        self.look_by(Needs::Structures, work, steady::print)
     }
 
     /// The same if `work` has filled memory of somebody else. `print` makes a number of its answer that two different ones
     /// hardly ever share.
-    pub fn look_by<T>(&self, mut work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> u64) -> Result<T> {
+    pub fn look_by<T>(
+        &self,
+        needs: Needs,
+        mut work: impl FnMut() -> Result<T>,
+        print: impl Fn(&T) -> u64,
+    ) -> Result<T> {
         if self.disk.is_none() || look::at(self.name()).is_some() {
             return work();
         }
-        Self::look_at(&[self], work, print)
+        Self::look_at(&[self], needs, work, print)
     }
 
-    /// The same for several files at once.
+    /// The same for everything in several files at once.
     pub fn look_at_all<T>(stores: &[&Store], work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> u64) -> Result<T> {
-        Self::look_at(&Self::new_ones(stores), work, print)
+        Self::look_at(&Self::new_ones(stores), Needs::Everything, work, print)
     }
 
     /// The same, but if a program writes to one of the files meanwhile, the answer is None.
     #[cfg_attr(not(feature = "python"), expect(dead_code, reason = "only Python has a GPU"))]
     pub fn look_once<T>(stores: &[&Store], work: impl FnMut() -> Result<T>) -> Option<Result<T>> {
-        Self::at_first(&Self::new_ones(stores), work)
+        let stores = Self::new_ones(stores);
+        Self::alone(&stores, Needs::Everything, |others| Self::at_first(others, work).transpose()).transpose()
     }
 
-    fn look_at<T>(stores: &[&Store], mut work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> u64) -> Result<T> {
-        if stores.is_empty() {
-            return work();
+    /// Calls `work` with the files that only others change. Nobody changes those of ours meanwhile.
+    fn alone<T>(stores: &[&Store], needs: Needs, work: impl FnOnce(&[&Store]) -> Result<T>) -> Result<T> {
+        let ours = stores.iter().filter_map(|store| Some((store, store.ours()?)));
+        // All threads lock them in the same order.
+        let mut locked: Vec<_> = ours.map(|(store, ours)| (store, ours.changes.lock())).collect();
+        if locked.is_empty() {
+            return work(stores);
         }
-        Self::at_first(stores, &mut work).unwrap_or_else(|| Self::look_again(stores, work, print))
+        if locked.iter().any(|(_, changes)| changes.is_closed()) {
+            return Err(Error::Argument("this file is closed".into()));
+        }
+        for (store, changes) in &mut locked {
+            store.settle_by(needs, changes)?;
+        }
+        let look = locked.iter().map(|(store, _)| (store.name(), Eye::First(store.version())));
+        let _within = Within::new(Some(Look::new(look.collect())));
+        let others: Vec<&Store> = stores.iter().copied().filter(|store| !store.can_change()).collect();
+        work(&others)
+    }
+
+    /// Lets this program change the file, which is on this `disk`.
+    pub fn allow_changes(&mut self, changes: Changes, disk: Arc<fs::File>) {
+        self.is_near = has_device(&disk);
+        self.disk = Some(disk);
+        let ours = Ours { process: lock::process(), changes: Lock::new(changes), gone: Lock::default() };
+        self.changes_of_ours = Some(ours);
+    }
+
+    fn ours(&self) -> Option<&Ours> {
+        self.changes_of_ours.as_ref().filter(|ours| ours.process == lock::process())
+    }
+
+    /// Whether this program can change the file, or could until it was closed.
+    pub fn can_change(&self) -> bool {
+        self.ours().is_some()
+    }
+
+    /// Says that there is no object at this address any more.
+    pub fn lose(&self, address: u64) {
+        if let Some(ours) = self.ours() {
+            ours.gone.lock().insert(address, self.version());
+        }
+    }
+
+    /// Whether an object that was at this address in some version of the file is there now. None if only its name tells.
+    pub fn is_there(&self, address: u64, version: Option<u64>) -> Option<bool> {
+        let ours = self.ours()?;
+        let gone = ours.gone.lock().get(&address).copied();
+        Some(gone.is_none_or(|gone| version.is_some_and(|version| version > gone)))
+    }
+
+    /// Writes what waits in memory, so that whoever reads the file next finds it. It is an error if the file is closed.
+    pub fn settle(&self, needs: Needs) -> Result<()> {
+        if !self.can_change() || look::at(self.name()).is_some() {
+            return Ok(());
+        }
+        self.change_all(|changes| self.settle_by(needs, changes))
+    }
+
+    fn settle_by(&self, needs: Needs, changes: &mut Changes) -> Result<()> {
+        let dataset = match needs {
+            Needs::Structures => return Ok(()),
+            Needs::Elements(address) => Some(address),
+            Needs::Everything => None,
+        };
+        let _within = Within::new(Some(Look::new(vec![(self.name(), Eye::First(self.version()))])));
+        changes.hand(self)?.settle(dataset)
+    }
+
+    /// Calls `work` with what changes the file. Nobody else looks at it meanwhile.
+    pub fn change<T>(&self, work: impl FnOnce(&mut Hand<'_>) -> Result<T>) -> Result<T> {
+        self.change_all(|changes| work(&mut changes.hand(self)?))
+    }
+
+    /// The same, also if the file is closed.
+    pub fn change_all<T>(&self, work: impl FnOnce(&mut Changes) -> Result<T>) -> Result<T> {
+        let Some(ours) = self.ours() else {
+            let text = match self.changes_of_ours {
+                Some(_) => "only the process that opened this file can change it",
+                None => "this file is open to read, and the mode \"r+\" is for changes",
+            };
+            return Err(Error::Argument(text.into()));
+        };
+        if look::at(self.name()).is_some() {
+            return Err(Error::Argument("nobody can change a file while it is read".into()));
+        }
+        let mut changes = ours.changes.lock();
+        let _within = Within::new(Some(Look::new(vec![(self.name(), Eye::First(self.version()))])));
+        work(&mut changes)
+    }
+
+    /// We have written to these places of the file, so what was read of them before is out of date.
+    pub fn wrote(&self, range: Range<u64>) {
+        self.size.fetch_max(range.end, SeqCst);
+        let (first, end) = (range.start / BLOCK, range.end.div_ceil(BLOCK));
+        let mut blocks = self.here.blocks.lock();
+        if end - first > blocks.map.len() as u64 {
+            blocks.map.retain(|number, _| !(first..end).contains(number));
+        } else {
+            (first..end).for_each(|number| _ = blocks.map.remove(&number));
+        }
+    }
+
+    /// We have given the file this length.
+    pub fn set_len(&self, len: u64) {
+        let old = self.size.swap(len, SeqCst);
+        // The block in which the file ended was a short one.
+        self.here.blocks.lock().map.retain(|number, _| (number + 1) * BLOCK <= old.min(len));
+    }
+
+    /// We have changed the structures of the file.
+    pub fn forget(&self) {
+        self.changes.fetch_add(1, SeqCst);
+        let chunks = std::mem::take(&mut *self.chunks.lock());
+        drop(chunks);
+    }
+
+    fn look_at<T>(
+        stores: &[&Store],
+        needs: Needs,
+        mut work: impl FnMut() -> Result<T>,
+        print: impl Fn(&T) -> u64,
+    ) -> Result<T> {
+        Self::alone(stores, needs, |stores| {
+            if stores.is_empty() {
+                return work();
+            }
+            Self::at_first(stores, &mut work).unwrap_or_else(|| Self::look_again(stores, work, print))
+        })
     }
 
     /// Those that can change, and at which this thread does not look already.
@@ -602,7 +760,7 @@ impl Store {
     /// Whether the file has so many bytes by now. Another program can have made it longer.
     fn has(&self, end: u64) -> bool {
         if end > self.size()
-            && let Some(Ok(about)) = self.disk.as_ref().map(|disk| disk.metadata())
+            && let Some(Ok(about)) = self.disk_of_others().map(|disk| disk.metadata())
         {
             self.size.fetch_max(about.len(), SeqCst);
         }
@@ -795,6 +953,10 @@ impl Store {
     }
 
     fn structure(&self, address: u64, len: u64, kind: Kind, read: impl FnOnce() -> Result<Bytes>) -> Result<Bytes> {
+        // Blocks are enough for a file that changes all the time.
+        if self.can_change() {
+            return read();
+        }
         let key = (address, len, kind);
         let again = self.again();
         let structures = again.as_ref().map_or(&self.structures, |again| &again.structures);

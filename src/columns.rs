@@ -71,6 +71,14 @@ impl Column {
         }
     }
 
+    /// How many numbers, texts or lists an element of this type has. Those with parts count as one.
+    pub fn each(datatype: &Datatype) -> Result<usize> {
+        Ok(match &Self::of(datatype)?[..] {
+            [column] if column.names.is_empty() => column.count(),
+            _ => 1,
+        })
+    }
+
     /// The axes that it has behind those of the dataset.
     pub fn shape(&self) -> impl Iterator<Item = usize> {
         self.axes.iter().map(|axis| axis.0)

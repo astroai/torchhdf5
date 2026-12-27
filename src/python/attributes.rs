@@ -1,0 +1,172 @@
+//! Attributes of groups and datasets, and references to them.
+
+use super::*;
+
+/// The attributes of a group or a dataset, as plain values of Python. It is used like a dict.
+#[pyclass(name = "Attributes", module = "torchhdf5", frozen, mapping)]
+pub struct PyAttributes {
+    pub home: Arc<Home>,
+    pub attributes: Attributes,
+}
+
+#[pymethods]
+impl PyAttributes {
+    fn keys(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        Ok(py.detach(|| self.attributes.names())?)
+    }
+
+    fn values(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        Ok(self.items(py)?.into_iter().map(|(_, value)| value).collect())
+    }
+
+    fn items(&self, py: Python<'_>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        let all = py.detach(|| self.attributes.load())?;
+        all.into_iter().map(|(name, parts)| Ok((name, self.value(py, parts)?))).collect()
+    }
+
+    fn __getitem__(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+        self.find(py, name)?.ok_or_else(|| PyKeyError::new_err(name.to_string()))
+    }
+
+    #[pyo3(signature = (name, default=None))]
+    fn get(&self, py: Python<'_>, name: &str, default: Option<Py<PyAny>>) -> PyResult<Option<Py<PyAny>>> {
+        Ok(self.find(py, name)?.or(default))
+    }
+
+    /// Gives a value to an attribute: a number, a text, a tensor, or a list of them. If there is one with this name, it
+    /// gets the new value.
+    fn __setitem__(&self, name: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.create(name, value, None, None)
+    }
+
+    /// The same with a type and a shape.
+    #[pyo3(signature = (name, data, shape=None, dtype=None))]
+    pub fn create(
+        &self,
+        name: &str,
+        data: &Bound<'_, PyAny>,
+        shape: Option<&Bound<'_, PyAny>>,
+        dtype: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let kind = dtype.map_or_else(|| known_kind(data), |dtype| kind_of(dtype).map(Some))?;
+        let value = kind.as_ref().map_or_else(|| Value::of(data), |kind| Value::like(data, kind))?;
+        let shape = shape.map(axes).transpose()?.unwrap_or_else(|| value.shape().to_vec());
+        let set = || value.with(|data, _| self.attributes.set(name, &data, &shape, kind.as_ref()));
+        Ok(data.py().detach(set)?)
+    }
+
+    /// The same as `attrs[name] = value`.
+    fn modify(&self, name: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.create(name, value, None, None)
+    }
+
+    /// The same for all of these.
+    pub fn update(&self, values: &Bound<'_, PyDict>) -> PyResult<()> {
+        values.iter().try_for_each(|(name, value)| self.create(&name.extract::<String>()?, &value, None, None))
+    }
+
+    fn __delitem__(&self, py: Python<'_>, name: &str) -> PyResult<()> {
+        if !self.__contains__(py, name)? {
+            return Err(PyKeyError::new_err(name.to_string()));
+        }
+        Ok(py.detach(|| self.attributes.remove(name))?)
+    }
+
+    /// Removes an attribute, and the answer is its value.
+    #[pyo3(signature = (name, *default))]
+    fn pop(&self, py: Python<'_>, name: &str, default: &Bound<'_, PyTuple>) -> PyResult<Py<PyAny>> {
+        match self.find(py, name)? {
+            Some(value) => {
+                self.__delitem__(py, name)?;
+                Ok(value)
+            }
+            None if default.len() == 1 => Ok(default.get_item(0)?.unbind()),
+            None => Err(PyKeyError::new_err(name.to_string())),
+        }
+    }
+
+    fn __contains__(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
+        Ok(self.keys(py)?.iter().any(|known| known == name))
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        Ok(self.keys(py)?.len())
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        PyList::new(py, self.keys(py)?)?.try_iter()
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let text = |(name, value): (String, Py<PyAny>)| Ok(format!("{name:?}: {}", value.bind(py).repr()?));
+        let items = self.items(py)?.into_iter().map(text).collect::<PyResult<Vec<_>>>()?;
+        Ok(format!("{{{}}}", items.join(", ")))
+    }
+}
+
+impl PyAttributes {
+    fn find(&self, py: Python<'_>, name: &str) -> PyResult<Option<Py<PyAny>>> {
+        let found = py.detach(|| self.attributes.get(name))?;
+        found.map(|parts| self.value(py, parts)).transpose()
+    }
+
+    fn value(&self, py: Python<'_>, parts: Vec<Part>) -> PyResult<Py<PyAny>> {
+        let refer = |pointer| Reference::new(&self.home, &self.attributes.file, pointer);
+        Ok(plain(py, parts, &refer)?.unbind())
+    }
+}
+
+/// The place of an object of a file, which some datasets and attributes have. `file[reference]` opens it.
+#[pyclass(name = "Reference", module = "torchhdf5", frozen)]
+pub struct Reference {
+    pub home: Arc<Home>,
+    pub file: Arc<File>,
+    pub pointer: Pointer,
+}
+
+impl Reference {
+    pub fn new(home: &Arc<Home>, file: &Arc<File>, pointer: Pointer) -> Self {
+        Self { home: home.clone(), file: file.clone(), pointer }
+    }
+}
+
+#[pymethods]
+impl Reference {
+    /// The object to which it leads.
+    pub fn open(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let object = py.detach(|| self.file.at(self.address()))?;
+        wrap(py, self.home.clone(), object, Way::Address(self.address()))
+    }
+
+    /// Where the object is in the file.
+    #[getter]
+    fn address(&self) -> u64 {
+        self.pointer.address
+    }
+
+    /// The part of the dataset that is meant, as a list of boxes. Each of them is an index for the dataset. None stands
+    /// for all of it.
+    #[getter]
+    fn region<'py>(&self, py: Python<'py>) -> PyResult<Option<Vec<Bound<'py, PyTuple>>>> {
+        let Some(region) = &self.pointer.region else { return Ok(None) };
+        let Some(boxes) = boxes(region)? else { return Ok(None) };
+        let slice = |side: std::ops::Range<u64>| PySlice::new(py, side.start as isize, side.end as isize, 1);
+        boxes.into_iter().map(|sides| PyTuple::new(py, sides.into_iter().map(slice))).collect::<PyResult<_>>().map(Some)
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        other.cast::<Reference>().is_ok_and(|other| {
+            let other = other.get();
+            other.pointer == self.pointer && Arc::ptr_eq(&other.file, &self.file)
+        })
+    }
+
+    fn __hash__(&self) -> u64 {
+        self.address()
+    }
+
+    fn __repr__(&self) -> String {
+        let part = if self.pointer.region.is_some() { "a part of " } else { "" };
+        format!("<Reference to {part}{:#x}>", self.address())
+    }
+}

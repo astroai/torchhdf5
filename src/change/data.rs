@@ -1,0 +1,723 @@
+//! Datasets that get other elements, or another shape.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+use bolide_base::pool;
+
+use super::Hand;
+use super::header::Draft;
+use super::index::{Entry, Tree};
+use crate::columns::Item;
+use crate::dataset::About;
+use crate::error::{Result, argument, damaged, unsupported};
+use crate::filters::{Desk, Packed, Pipeline, Room};
+use crate::index::{self, Cells};
+use crate::layout::{Chunks, Index, Layout};
+use crate::object::kind;
+use crate::patch::{Grid, Leg, Patch};
+use crate::request::{Axis, Request};
+use crate::space::Space;
+use crate::store::Store;
+use crate::write::dataset::unit;
+use crate::write::out::Out;
+use crate::write::pack;
+use crate::write::pen;
+use crate::write::tree::Place;
+
+/// So many bytes of chunks that have changed stay in memory.
+const WAITING: usize = 256 << 20;
+/// So many bytes of chunks are packed at once.
+const BATCH: usize = 64 << 20;
+/// So many bytes are read, changed and written back, if what changes has gaps.
+const BAND: usize = 4 << 20;
+
+/// The number of a chunk on each axis.
+type Cell = Vec<u64>;
+
+/// The chunks of a dataset that have changed.
+pub struct Tray {
+    form: Form,
+    /// Those that are not in the file yet, and when somebody wrote to them.
+    waiting: BTreeMap<Cell, (u64, Vec<u8>)>,
+    /// Those that are, although the dataset does not say so yet.
+    placed: BTreeMap<Cell, Place>,
+}
+
+/// What all chunks of a dataset have in common.
+#[derive(Clone)]
+struct Form {
+    chunk: Vec<u64>,
+    /// Bytes of an element, and of a chunk.
+    size: usize,
+    bytes: usize,
+    pipeline: Pipeline,
+    is_number: bool,
+    /// An element that nobody has written, or nothing for zeros.
+    fill: Vec<u8>,
+}
+
+/// What a thread needs for the next chunk.
+#[derive(Default)]
+struct Table {
+    room: Room,
+    desk: Desk,
+    plain: Vec<u8>,
+}
+
+thread_local! {
+    static TABLE: RefCell<Table> = RefCell::default();
+}
+
+/// Elements of a selection, as the file has them. The request says where each of them is.
+pub struct Elements<'a> {
+    pub request: &'a Request,
+    pub bytes: &'a [u8],
+    /// Which bytes of an element these are, and how many bytes a whole one has.
+    pub part: Range<usize>,
+    pub size: usize,
+}
+
+impl Tray {
+    /// How many chunks wait in memory.
+    pub fn count(&self) -> usize {
+        self.waiting.len()
+    }
+}
+
+impl Form {
+    fn new(about: &About, chunks: &Chunks) -> Result<Self> {
+        let size = about.datatype.size;
+        let bytes = chunks.shape.iter().try_fold(size, |bytes, &length| bytes.checked_mul(length as usize));
+        let Some(bytes) = bytes.filter(|&bytes| u32::try_from(bytes).is_ok()) else {
+            return unsupported("chunks of more than 4 GB cannot be written");
+        };
+        about.pipeline.check()?;
+        Ok(Self {
+            chunk: chunks.shape.clone(),
+            size,
+            bytes,
+            pipeline: about.pipeline.clone(),
+            is_number: matches!(&about.columns[..], [column] if matches!(column.item, Item::Number(_))),
+            fill: about.fill().to_vec(),
+        })
+    }
+
+    fn empty(&self) -> Vec<u8> {
+        if self.fill.is_empty() { vec![0; self.bytes] } else { self.fill.repeat(self.bytes / self.size) }
+    }
+
+    /// The numbers of a chunk that the file has.
+    fn load(&self, store: &Store, place: &index::Place, room: &mut Room) -> Result<Vec<u8>> {
+        let mut plain = vec![0; self.bytes];
+        if self.pipeline.is_empty() {
+            store.read_into(&mut plain, place.address)?;
+            return Ok(plain);
+        }
+        self.pipeline.fits(place.len, place.mask, self.bytes as u64)?;
+        let packed = store.source().read_range({
+            let start = store.position(place.address, place.len)?;
+            start..start + place.len
+        })?;
+        self.pipeline.undo(&packed, place.mask, &mut plain, room)?;
+        Ok(plain)
+    }
+
+    /// All filters as a mask, for a chunk without any.
+    fn no_filters(&self) -> u32 {
+        (0..self.pipeline.0.len().min(32)).fold(0, |mask, i| mask | 1 << i)
+    }
+}
+
+impl Elements<'_> {
+    /// Copies elements into a chunk.
+    fn put(&self, patch: &Patch<'_>, chunk: &mut [u8]) {
+        self.walk(&patch.legs, patch.from, patch.to, chunk);
+    }
+
+    fn walk(&self, legs: &[Leg<'_>], from: usize, to: usize, chunk: &mut [u8]) {
+        let Self { size, bytes, part, .. } = self;
+        let (own, at) = (part.len(), from * size + part.start);
+        let element = to * own;
+        match *legs {
+            [] => chunk[at..at + own].copy_from_slice(&bytes[element..element + own]),
+            [Leg::Even { count, from: 1, to: 1 }] if own == *size => {
+                let len = count * size;
+                chunk[at..at + len].copy_from_slice(&bytes[element..element + len]);
+            }
+            [Leg::Even { count, from: 1, to: 0 }] if own == *size => {
+                let element = &bytes[element..element + size];
+                chunk[at..at + count * size].chunks_exact_mut(*size).for_each(|out| out.copy_from_slice(element));
+            }
+            [Leg::Even { count, from: step, to: next }, ref rest @ ..] => {
+                (0..count).for_each(|i| self.walk(rest, from + i * step, to + i * next, chunk));
+            }
+            [Leg::List { list, start, from: step, to: next }, ref rest @ ..] => {
+                for &(element, place) in list {
+                    self.walk(rest, from + (element - start) as usize * step, to + place * next, chunk);
+                }
+            }
+        }
+    }
+
+    /// Whether a chunk gets all of its elements that belong to the dataset.
+    fn fill(&self, patch: &Patch<'_>, inside: usize) -> bool {
+        self.part.len() == self.size
+            && patch.legs.iter().all(|leg| matches!(leg, Leg::Even { .. }))
+            && patch.extent().0 == inside
+    }
+
+    /// The elements of a patch as the file has them, if they are one after the other there and here.
+    fn row(&self, patch: &Patch<'_>) -> Option<&[u8]> {
+        let row = patch.only_row().filter(|_| self.part.len() == self.size)?;
+        Some(&self.bytes[row.to * self.size..(row.to + row.count) * self.size])
+    }
+}
+
+impl Hand<'_> {
+    /// Writes elements to a dataset, which is as the file has it now.
+    pub fn write_elements(&mut self, about: &About, elements: &Elements<'_>) -> Result<()> {
+        if !about.is_here() {
+            return unsupported(
+                "the elements of this dataset are in other files or datasets, and have to be written there",
+            );
+        }
+        if !elements.request.is_inside(about.shape()) {
+            return argument("the selection leaves the dataset");
+        }
+        if elements.request.count() == 0 {
+            return Ok(());
+        }
+        // Elements that lead to texts and lists have to find them.
+        self.reach()?;
+        match about.layout() {
+            Layout::Compact(bytes) => {
+                let mut bytes = bytes.clone();
+                elements.put(&whole(elements.request, about.shape()), &mut bytes);
+                let mut draft = Draft::read(self.store, about.address)?;
+                draft.set(kind::LAYOUT, pen::compact(&bytes));
+                self.put(draft)
+            }
+            Layout::Contiguous(address) => self.flat(about, *address, elements),
+            Layout::Chunked(chunks) => {
+                let mut tray = match self.state.trays.remove(&about.address) {
+                    Some(tray) => tray,
+                    None => Tray { form: Form::new(about, chunks)?, waiting: BTreeMap::new(), placed: BTreeMap::new() },
+                };
+                let done = self.chunked(about, chunks, &mut tray, elements);
+                self.state.trays.insert(about.address, tray);
+                done?;
+                self.make_room()
+            }
+            Layout::Virtual(_) => unsupported("a virtual dataset has no elements of its own"),
+        }
+    }
+
+    /// Writes to a dataset in one piece.
+    fn flat(&mut self, about: &About, address: Option<u64>, elements: &Elements<'_>) -> Result<()> {
+        let size = about.datatype.size;
+        let shape = about.shape();
+        let patch = whole(elements.request, shape);
+        if let Some(address) = address {
+            return self.spread(address, &patch, elements);
+        }
+        let count = shape.iter().product::<u64>() as usize;
+        let bytes = (count * size) as u64;
+        let (address, is_clean) = self.take(bytes, unit(bytes));
+        if !(is_clean && about.fill().is_empty() || elements.fill(&patch, count)) {
+            self.fill(address, bytes, about.fill())?;
+        }
+        self.reach()?;
+        self.spread(address, &patch, elements)?;
+        let mut draft = Draft::read(self.store, about.address)?;
+        draft.set(kind::LAYOUT, pen::flat(address, bytes));
+        self.put(draft)
+    }
+
+    /// Writes the same element again and again.
+    fn fill(&mut self, address: u64, bytes: u64, element: &[u8]) -> Result<()> {
+        let element = if element.is_empty() { &[0] } else { element };
+        let band = element.repeat((BAND / element.len()).max(1));
+        let mut at = 0;
+        while at < bytes {
+            let len = (bytes - at).min(band.len() as u64);
+            self.write_at(&band[..len as usize], address + at)?;
+            at += len;
+        }
+        Ok(())
+    }
+
+    /// Writes elements to a part of the file in which they lie as in memory.
+    fn spread(&mut self, base: u64, patch: &Patch<'_>, elements: &Elements<'_>) -> Result<()> {
+        let size = elements.size;
+        let at = base + (patch.from * size) as u64;
+        if let Some(row) = elements.row(patch) {
+            return self.write_long(row, at, None);
+        }
+        let (_, last) = patch.extent();
+        let span = (last + 1 - patch.from) * size;
+        if let ([leg, rest @ ..], true) = (&patch.legs[..], span > BAND) {
+            // Each step of the first axis on its own.
+            let mut part = Patch { legs: rest.to_vec(), ..*patch };
+            let mut step = |from: usize, to: usize| {
+                (part.from, part.to) = (patch.from + from, patch.to + to);
+                self.spread(base, &part, elements)
+            };
+            return match *leg {
+                Leg::Even { count, from, to } => (0..count).try_for_each(|i| step(i * from, i * to)),
+                Leg::List { list, start, from, to } => {
+                    list.iter().try_for_each(|&(element, place)| step((element - start) as usize * from, place * to))
+                }
+            };
+        }
+        let mut band = vec![0; span];
+        self.store.read_into(&mut band, at)?;
+        elements.put(&Patch { from: 0, ..patch.clone() }, &mut band);
+        self.write_at(&band, at)
+    }
+
+    fn chunked(&mut self, about: &About, chunks: &Chunks, tray: &mut Tray, elements: &Elements<'_>) -> Result<()> {
+        let (store, shape) = (self.store, about.shape());
+        let form = tray.form.clone();
+        let grid = Grid::new(elements.request, &form.chunk);
+        let threads = self.threads();
+        let at_once = (BATCH / form.bytes).max(threads).min(1 << 12);
+        // Where the file has chunks of which only a part changes.
+        let mut known: Option<BTreeMap<usize, index::Place>> = None;
+        for first in (0..grid.count()).step_by(at_once) {
+            let (mut full, mut parts) = (vec![], vec![]);
+            for number in first..grid.count().min(first + at_once) {
+                let mut cell = vec![0; shape.len()];
+                let patch = grid.patch(number, |axis, i| cell[axis] = i);
+                let inside = cell
+                    .iter()
+                    .zip(&form.chunk)
+                    .zip(shape)
+                    .map(|((i, chunk), length)| (length - i * chunk).min(*chunk));
+                let inside = inside.product::<u64>() as usize;
+                if form.pipeline.is_empty() {
+                    let is_whole = elements.fill(&patch, inside);
+                    parts.push((cell, patch, number, is_whole));
+                } else if elements.fill(&patch, inside) {
+                    full.push((cell, patch, inside * form.size == form.bytes));
+                } else if let Some((_, plain)) = tray.waiting.get_mut(&cell) {
+                    elements.put(&patch, plain);
+                } else {
+                    parts.push((cell, patch, number, false));
+                }
+            }
+            let mut place = |tray: &Tray, cell: &Cell, number: usize| -> Result<Option<index::Place>> {
+                if let Some(place) = tray.placed.get(cell) {
+                    return Ok(Some(index::Place { address: place.address, len: place.len.into(), mask: place.mask }));
+                }
+                if known.is_none() {
+                    let mut found = BTreeMap::new();
+                    let cells = Cells { axes: &grid.cells };
+                    index::find(
+                        store,
+                        chunks,
+                        form.bytes as u64,
+                        !form.pipeline.is_empty(),
+                        &cells,
+                        &mut |i, place| {
+                            found.insert(i, place);
+                        },
+                    )?;
+                    known = Some(found);
+                }
+                Ok(known.as_ref().and_then(|known| known.get(&number).copied()))
+            };
+            if form.pipeline.is_empty() {
+                for (cell, patch, number, is_whole) in parts {
+                    let address = match place(tray, &cell, number)? {
+                        Some(place) => place.address,
+                        None => {
+                            let bytes = form.bytes as u64;
+                            let (address, is_clean) = self.take(bytes, 8);
+                            if !is_whole && !(is_clean && form.fill.is_empty())
+                                || is_whole && patch.extent().0 * form.size != form.bytes
+                            {
+                                self.fill(address, bytes, &form.fill)?;
+                            }
+                            self.reach()?;
+                            tray.placed.insert(cell, Place { address, len: bytes as u32, mask: 0 });
+                            address
+                        }
+                    };
+                    self.spread(address, &patch, elements)?;
+                }
+                continue;
+            }
+            self.pack_full(tray, &form, elements, full, threads)?;
+            // Chunks of which only a part changes come from the file, and stay in memory for the next part.
+            let parts: Vec<_> = parts
+                .into_iter()
+                .map(|(cell, patch, number, _)| Ok((place(tray, &cell, number)?, cell, patch)))
+                .collect::<Result<_>>()?;
+            let is_edge = |cell: &Cell| {
+                cell.iter().zip(&form.chunk).zip(shape).any(|((i, chunk), &length)| (i + 1) * chunk > length)
+            };
+            let form = &form;
+            let loaded = pool::map_each(parts, threads, |(place, cell, patch)| {
+                let mut plain = match place {
+                    None => form.empty(),
+                    Some(place) if chunks.is_edge_plain && is_edge(&cell) && !tray.placed.contains_key(&cell) => {
+                        let mut plain = vec![0; form.bytes];
+                        store.read_into(&mut plain, place.address)?;
+                        plain
+                    }
+                    Some(place) => TABLE.with_borrow_mut(|table| form.load(store, &place, &mut table.room))?,
+                };
+                elements.put(&patch, &mut plain);
+                Ok::<_, crate::error::Error>((cell, plain))
+            })?;
+            for (cell, plain) in loaded {
+                self.state.waiting += plain.len();
+                self.state.clock += 1;
+                tray.waiting.insert(cell, (self.state.clock, plain));
+            }
+            self.make_room_in(tray)?;
+        }
+        Ok(())
+    }
+
+    /// Packs chunks that change completely, and writes them. For each there is whether all of it is in the dataset.
+    fn pack_full(
+        &mut self,
+        tray: &mut Tray,
+        form: &Form,
+        elements: &Elements<'_>,
+        full: Vec<(Cell, Patch<'_>, bool)>,
+        threads: usize,
+    ) -> Result<()> {
+        let mut packed: Vec<Packed> = vec![];
+        packed.resize_with(full.len(), Packed::default);
+        let work: Vec<_> = full.iter().zip(&mut packed).collect();
+        pool::run_each(work, threads, |((_, patch, is_inside), out)| {
+            TABLE.with_borrow_mut(|table| {
+                let Table { desk, plain, .. } = table;
+                if let Some(row) = elements.row(patch).filter(|row| *is_inside && row.len() == form.bytes) {
+                    return form.pipeline.apply(row, form.is_number, desk, out);
+                }
+                if *is_inside {
+                    plain.resize(form.bytes, 0);
+                } else {
+                    *plain = form.empty();
+                }
+                elements.put(patch, plain);
+                form.pipeline.apply(plain, form.is_number, desk, out)
+            })
+        })?;
+        self.place(tray, full.into_iter().map(|(cell, ..)| cell).collect(), &packed)
+    }
+
+    /// Writes packed chunks to where there is room.
+    fn place(&mut self, tray: &mut Tray, cells: Vec<Cell>, packed: &[Packed]) -> Result<()> {
+        let mut places = vec![];
+        pack::write(self, packed, &mut places)?;
+        for (cell, place) in cells.into_iter().zip(places) {
+            if let Some((_, plain)) = tray.waiting.remove(&cell) {
+                self.state.waiting -= plain.len();
+            }
+            if let Some(old) = tray.placed.insert(cell, place) {
+                // The file has never said that it is there.
+                self.state.rooms.free(old.address..old.address + u64::from(old.len));
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes chunks that wait: all of them, or those to which nobody has written since then.
+    fn pack_waiting(&mut self, tray: &mut Tray, until: u64) -> Result<()> {
+        let form = tray.form.clone();
+        let threads = self.threads();
+        let at_once = (BATCH / form.bytes).max(threads);
+        let cells: Vec<Cell> =
+            tray.waiting.iter().filter(|(_, (time, _))| *time <= until).map(|(cell, _)| cell.clone()).collect();
+        for some in cells.chunks(at_once) {
+            let mut packed: Vec<Packed> = vec![];
+            packed.resize_with(some.len(), Packed::default);
+            let work: Vec<_> = some.iter().zip(&mut packed).collect();
+            pool::run_each(work, threads, |(cell, out)| {
+                TABLE.with_borrow_mut(|table| {
+                    form.pipeline.apply(&tray.waiting[cell].1, form.is_number, &mut table.desk, out)
+                })
+            })?;
+            self.place(tray, some.to_vec(), &packed)?;
+        }
+        Ok(())
+    }
+
+    /// Writes some chunks of a dataset if too many wait in memory.
+    fn make_room_in(&mut self, tray: &mut Tray) -> Result<()> {
+        let most = WAITING.max(2 * tray.form.bytes);
+        let own = tray.waiting.len() * tray.form.bytes;
+        if self.state.waiting <= most || own < most / 2 {
+            return Ok(());
+        }
+        let mut times: Vec<u64> = tray.waiting.values().map(|(time, _)| *time).collect();
+        times.sort_unstable();
+        self.pack_waiting(tray, times[times.len() / 2])
+    }
+
+    /// The same for all datasets together.
+    fn make_room(&mut self) -> Result<()> {
+        while self.state.waiting > WAITING {
+            let oldest = |tray: &Tray| tray.waiting.values().map(|(time, _)| *time).min();
+            let trays = self.state.trays.iter().filter_map(|(address, tray)| Some((oldest(tray)?, *address)));
+            // One chunk can have more bytes than all of them should have.
+            let (Some((_, address)), true) = (trays.min(), self.state.count_waiting() > 1) else { break };
+            let Some(mut tray) = self.state.trays.remove(&address) else { break };
+            let done = self.pack_waiting(&mut tray, u64::MAX);
+            self.state.trays.insert(address, tray);
+            done?;
+        }
+        Ok(())
+    }
+
+    /// Writes everything that waits, for one dataset, or for all.
+    pub fn settle(&mut self, dataset: Option<u64>) -> Result<()> {
+        let all: Vec<u64> = self.state.trays.keys().copied().collect();
+        for address in all.into_iter().filter(|&address| dataset.is_none_or(|dataset| dataset == address)) {
+            let Some(mut tray) = self.state.trays.remove(&address) else { continue };
+            let done = self.pack_waiting(&mut tray, u64::MAX).and_then(|()| self.tell(address, &mut tray));
+            if done.is_err() {
+                self.state.trays.insert(address, tray);
+            }
+            done?;
+        }
+        Ok(())
+    }
+
+    /// Writes an index that knows all chunks.
+    fn tell(&mut self, address: u64, tray: &mut Tray) -> Result<()> {
+        if tray.placed.is_empty() {
+            return Ok(());
+        }
+        let form = &tray.form;
+        let start = |cell: &Cell| cell.iter().zip(&form.chunk).map(|(i, chunk)| i * chunk).collect::<Vec<u64>>();
+        let new: Vec<Entry> = tray.placed.iter().map(|(cell, place)| (start(cell), *place)).collect();
+        let draft = Draft::read(self.store, address)?;
+        let (space, chunks) = self.chunks_of(&draft, form.size)?;
+        match chunks.index {
+            Index::OldTree(root) => self.change_index(draft, form, Some(root), &new, vec![])?,
+            Index::Nothing => self.change_index(draft, form, None, &new, vec![])?,
+            _ => {
+                // Trees of the first kind can change, and all programs can read them.
+                let old = self.entries(&chunks, form, &space.shape)?;
+                let mut all: BTreeMap<Vec<u64>, Place> = old.into_iter().collect();
+                let gone = new.iter().filter_map(|(start, _)| all.get(start).map(|old| (old.address, old.len.into())));
+                let gone = gone.collect();
+                all.extend(new);
+                self.change_index(draft, form, None, &all.into_iter().collect::<Vec<_>>(), gone)?;
+            }
+        }
+        tray.placed.clear();
+        Ok(())
+    }
+
+    /// Writes an index with these chunks, and makes the dataset have it. `gone` are parts of the file that nobody needs then.
+    fn change_index(
+        &mut self,
+        mut draft: Draft,
+        form: &Form,
+        root: Option<u64>,
+        new: &[Entry],
+        gone: Vec<(u64, u64)>,
+    ) -> Result<()> {
+        let store = self.store;
+        let tree = Tree { store, half: self.state.halves.chunks, chunk: &form.chunk, element: form.size as u64 };
+        let rooms = &mut self.state.rooms;
+        let (root, mut change) = tree.change(root, new, &mut |bytes| rooms.take(bytes, 8))?;
+        change.finish(&tree, &mut |bytes, address| self.write_at(bytes, address))?;
+        draft.set(kind::LAYOUT, pen::chunked(root, &form.chunk, form.size));
+        change.left.iter().chain(&gone).for_each(|&(address, bytes)| self.leave(address, bytes));
+        self.put(draft)?;
+        change.neighbours.iter().try_for_each(|(at, address)| self.write_here(&address.to_le_bytes(), *at))
+    }
+
+    /// The shape of a dataset, and what it says about its chunks.
+    fn chunks_of(&self, draft: &Draft, size: usize) -> Result<(Space, Chunks)> {
+        let sizes = self.store.sizes;
+        let space = match draft.find(kind::DATASPACE) {
+            Some(line) => Space::parse(&draft.body(self.store, line)?, sizes)?,
+            None => return damaged("a dataset has no shape"),
+        };
+        let layout = match draft.find(kind::LAYOUT) {
+            Some(line) => Layout::parse(&line.data, sizes, &space, size as u64)?,
+            None => return damaged("a dataset has no layout"),
+        };
+        match layout {
+            Layout::Chunked(chunks) => Ok((space, chunks)),
+            _ => argument("only a dataset with chunks can change its shape. Give it a maxshape when it is made"),
+        }
+    }
+
+    /// All chunks that the file has.
+    fn entries(&self, chunks: &Chunks, form: &Form, shape: &[u64]) -> Result<Vec<Entry>> {
+        let store = self.store;
+        if let Index::OldTree(root) = chunks.index {
+            let tree = Tree { store, half: self.state.halves.chunks, chunk: &form.chunk, element: form.size as u64 };
+            return tree.entries(root);
+        }
+        let axes: Vec<Vec<u64>> =
+            shape.iter().zip(&form.chunk).map(|(length, chunk)| (0..length.div_ceil(*chunk)).collect()).collect();
+        let mut found = vec![];
+        index::find(
+            store,
+            chunks,
+            form.bytes as u64,
+            !form.pipeline.is_empty(),
+            &Cells { axes: &axes },
+            &mut |i, place| {
+                found.push((i, place));
+            },
+        )?;
+        let entry = |(mut number, place): (usize, index::Place)| {
+            let mut start = vec![0; axes.len()];
+            for axis in (0..axes.len()).rev() {
+                start[axis] = (number % axes[axis].len()) as u64 * form.chunk[axis];
+                number /= axes[axis].len();
+            }
+            let is_edge =
+                start.iter().zip(&form.chunk).zip(shape).any(|((start, chunk), &length)| start + chunk > length);
+            let (len, mask) = if chunks.is_edge_plain && is_edge {
+                (form.bytes as u32, form.no_filters())
+            } else {
+                (place.len as u32, place.mask)
+            };
+            (start, Place { address: place.address, len, mask })
+        };
+        Ok(found.into_iter().map(entry).collect())
+    }
+
+    /// Gives a dataset another shape. Elements that it gets have the fill value, and those that it loses are gone.
+    pub fn resize(&mut self, about: &About, shape: &[u64]) -> Result<()> {
+        let old = about.shape().to_vec();
+        if shape.len() != old.len() {
+            return argument(format!("the dataset has {} axes, and {shape:?} has {}", old.len(), shape.len()));
+        }
+        let mut draft = Draft::read(self.store, about.address)?;
+        let (mut space, chunks) = self.chunks_of(&draft, about.datatype.size)?;
+        for (axis, (length, most)) in shape.iter().zip(&space.most).enumerate() {
+            if let Some(most) = most.filter(|most| length > most) {
+                return argument(format!("axis {axis} of the dataset cannot get longer than {most}"));
+            }
+        }
+        if old == shape {
+            return Ok(());
+        }
+        let is_shorter = shape.iter().zip(&old).any(|(new, old)| new < old);
+        if is_shorter {
+            self.settle(Some(about.address))?;
+            draft = Draft::read(self.store, about.address)?;
+        }
+        space.shape = shape.to_vec();
+        space.check(about.datatype.size as u64)?;
+        draft.set_shape(&space);
+        self.put(draft)?;
+        if is_shorter { self.cut(about, &chunks, &old, shape) } else { Ok(()) }
+    }
+
+    /// Takes the chunks out of a dataset that are outside of its new shape, and the elements of others that are.
+    fn cut(&mut self, about: &About, _: &Chunks, old: &[u64], shape: &[u64]) -> Result<()> {
+        let draft = Draft::read(self.store, about.address)?;
+        let (_, chunks) = self.chunks_of(&draft, about.datatype.size)?;
+        let form = Form::new(about, &chunks)?;
+        let (mut kept, mut gone, mut edges) = (vec![], vec![], vec![]);
+        let all = self.entries(&chunks, &form, old)?;
+        for (start, place) in all {
+            if start.iter().zip(shape).any(|(start, length)| start >= length) {
+                gone.push((place.address, place.len.into()));
+                continue;
+            }
+            let is_cut = |axis: usize| shape[axis] < old[axis] && start[axis] + form.chunk[axis] > shape[axis];
+            if (0..shape.len()).any(is_cut) {
+                edges.push((start.clone(), place));
+            }
+            kept.push((start, place));
+        }
+        if !gone.is_empty() {
+            if let Index::OldTree(root) = chunks.index {
+                let tree = Tree {
+                    store: self.store,
+                    half: self.state.halves.chunks,
+                    chunk: &form.chunk,
+                    element: form.size as u64,
+                };
+                tree.nodes(root, None, &mut gone)?;
+            }
+            self.change_index(draft, &form, None, &kept, gone)?;
+        }
+        let mut tray = Tray { form: form.clone(), waiting: BTreeMap::new(), placed: BTreeMap::new() };
+        for (start, place) in edges {
+            let place = index::Place { address: place.address, len: place.len.into(), mask: place.mask };
+            let plain = form.load(self.store, &place, &mut Room::default())?;
+            // What is still inside goes into an empty chunk.
+            let inside = |axis: usize| Axis::Range {
+                start: 0,
+                step: 1,
+                count: form.chunk[axis].min(shape[axis] - start[axis]) as usize,
+            };
+            let mut request = Request::new((0..shape.len()).map(inside).collect());
+            let mut step = 1;
+            for axis in (0..shape.len()).rev() {
+                request.steps[axis] = step;
+                step *= form.chunk[axis] as usize;
+            }
+            let mut chunk = form.empty();
+            let size = form.size;
+            Elements { request: &request, bytes: &plain, part: 0..size, size }
+                .put(&whole(&request, &form.chunk), &mut chunk);
+            if form.pipeline.is_empty() {
+                self.write_at(&chunk, place.address)?;
+                continue;
+            }
+            let cell = start.iter().zip(&form.chunk).map(|(start, chunk)| start / chunk).collect();
+            self.state.waiting += chunk.len();
+            self.state.clock += 1;
+            tray.waiting.insert(cell, (self.state.clock, chunk));
+            self.make_room_in(&mut tray)?;
+        }
+        self.state.trays.insert(about.address, tray);
+        self.settle(Some(about.address))
+    }
+
+    /// Lets others have the room of a dataset that nobody can reach any more.
+    pub fn leave_dataset(&mut self, draft: &Draft, address: u64) -> Result<()> {
+        if let Some(tray) = self.state.trays.remove(&address) {
+            self.state.waiting -= tray.waiting.values().map(|(_, plain)| plain.len()).sum::<usize>();
+            for place in tray.placed.values() {
+                self.leave(place.address, place.len.into());
+            }
+        }
+        let Some(datatype) = draft.find(kind::DATATYPE) else { return Ok(()) };
+        let size = crate::datatype::Datatype::parse(&draft.body(self.store, datatype)?)?.size;
+        let Some(line) = draft.find(kind::LAYOUT) else { return Ok(()) };
+        // How long a dataset in one piece is, is behind its address.
+        if let (Some([3 | 4, 1]), Some(rest)) = (line.data.get(..2), line.data.get(2..18)) {
+            let number = |at: usize| rest[at..].first_chunk().map_or(0, |bytes| u64::from_le_bytes(*bytes));
+            if number(0) != pen::NOWHERE && draft.find(kind::EXTERNAL_FILES).is_none() {
+                self.leave(number(0), number(8));
+            }
+            return Ok(());
+        }
+        let Ok((_, chunks)) = self.chunks_of(draft, size) else { return Ok(()) };
+        if let Index::OldTree(root) = chunks.index {
+            let tree =
+                Tree { store: self.store, half: self.state.halves.chunks, chunk: &chunks.shape, element: size as u64 };
+            let mut gone = vec![];
+            tree.nodes(root, None, &mut gone)?;
+            gone.extend(tree.entries(root)?.iter().map(|(_, place)| (place.address, place.len.into())));
+            gone.into_iter().for_each(|(address, bytes)| self.leave(address, bytes));
+        }
+        Ok(())
+    }
+}
+
+/// A selection of an array that is in one piece.
+fn whole<'a>(request: &'a Request, shape: &'a [u64]) -> Patch<'a> {
+    // An axis without elements has no chunks.
+    Grid::new(request, shape).patch(0, |_, _| ())
+}

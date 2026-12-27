@@ -1,0 +1,216 @@
+//! Files, which are groups with a place on a disk or elsewhere.
+
+use super::*;
+
+/// An HDF5 file.
+///
+/// `source` is a path, an address such as "s3://bucket/data.h5", the bytes of a file, or an object that is open for
+/// reading. `library` says what tensors are made: "torch", "jax", "numpy", or None for arrays that any library can take.
+/// `device` is where those of PyTorch are, such as "cuda".
+///
+/// With the `mode` "r", the file stays as it is. "r+" can change it, "w" makes an empty file, also if there is one with
+/// this name, "x" or "w-" makes one if there is none, and "a" makes one or changes the one that is there. Each change is
+/// a single step for the file: a program that ends too early leaves it as it was before a change or after it. Rows that
+/// share a chunk are in memory until `flush`, `close` or the end of the program. One program at a time can change a file,
+/// and `threads` says how many of its threads pack chunks.
+///
+/// With `cache`, decoded chunks stay in memory for whoever wants another part of them. `keep_unpacked` says how many bytes
+/// those of all files may take. `other_files` says which files this one may lead to:
+/// those in its "folder", those "anywhere", or "never" any. With `fill_missing`, data in files that are missing has the
+/// fill value, and otherwise it is an error. With `while_written`, a file that another program is writing can be read.
+/// h5py calls this `swmr`, which works as well. Its other choices, such as `rdcc_nbytes`, change nothing here.
+#[pyclass(name = "File", module = "torchhdf5", frozen, extends = PyGroup)]
+pub struct PyFile;
+
+impl PyFile {
+    pub fn of(group: PyGroup) -> PyClassInitializer<PyFile> {
+        PyClassInitializer::from(group).add_subclass(PyFile)
+    }
+}
+
+#[pymethods]
+impl PyFile {
+    #[new]
+    #[pyo3(signature = (source, mode="r", library=Library::PyTorch, *, device=None, cache=true, other_files="folder",
+                        fill_missing=false, while_written=false, threads=None, **options))]
+    #[expect(clippy::too_many_arguments)]
+    pub fn new(
+        source: Bound<'_, PyAny>,
+        mode: &str,
+        library: Library,
+        device: Option<Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = is_true)] cache: bool,
+        other_files: &str,
+        fill_missing: bool,
+        while_written: bool,
+        threads: Option<usize>,
+        options: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PyClassInitializer<PyFile>> {
+        let mode = Mode::of(mode)?;
+        let more = options.map_or_else(|| Ok(More::default()), More::of)?;
+        let while_written = while_written || more.while_written;
+        let goal = Goal::new(library, device)?;
+        let options = Options { cache, others: others_of(other_files)?, fill_missing, while_written };
+        let file = if mode == Mode::Read {
+            open_file(&source, &options)?
+        } else {
+            mode.open(&source, &more, &options, threads)?
+        };
+        let group = file.root();
+        let home = Arc::new(Home { source: source.unbind(), goal, options, file });
+        Ok(PyFile::of(PyGroup { home, group, way: Way::Name("/".into()) }))
+    }
+
+    /// The path, or None if the file is only in memory.
+    #[getter]
+    fn filename(this: PyRef<'_, Self>) -> Option<String> {
+        this.as_super().home.file.path().map(|path| path.to_string_lossy().into_owned())
+    }
+
+    /// "r" if the file is open to be read, and "r+" if it can change.
+    #[getter]
+    fn mode(this: PyRef<'_, Self>) -> &str {
+        if this.as_super().home.file.can_change() { "r+" } else { "r" }
+    }
+
+    /// Writes what is in memory to the file, so that other programs see it.
+    fn flush(slf: &Bound<'_, Self>) -> PyResult<()> {
+        let file = slf.as_super().get().home.file.clone();
+        Ok(slf.py().detach(|| file.flush())?)
+    }
+
+    /// Writes what is in memory to the file. After that, neither it nor its datasets can be used, and other programs can
+    /// change it. It does nothing for a file that is open to be read, which closes when nobody uses it any more.
+    fn close(slf: &Bound<'_, Self>) -> PyResult<()> {
+        let file = slf.as_super().get().home.file.clone();
+        Ok(slf.py().detach(|| file.close())?)
+    }
+
+    /// Whether it can be used, which it cannot after `close`.
+    fn __bool__(slf: &Bound<'_, Self>) -> bool {
+        let file = slf.as_super().get().home.file.clone();
+        slf.py().detach(|| !file.is_closed())
+    }
+
+    fn __enter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    fn __exit__(slf: &Bound<'_, Self>, _kind: Py<PyAny>, _error: Py<PyAny>, _trace: Py<PyAny>) -> PyResult<()> {
+        Self::close(slf)
+    }
+}
+
+/// What somebody wants to do with a file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Read,
+    Change,
+    /// Make one if there is none, or change the one that is there.
+    Add,
+    /// Make one, also if there is one.
+    New,
+    /// Make one, unless there is one.
+    First,
+}
+
+impl Mode {
+    fn of(name: &str) -> PyResult<Self> {
+        Ok(match name {
+            "r" => Mode::Read,
+            "r+" => Mode::Change,
+            "a" => Mode::Add,
+            "w" => Mode::New,
+            "w-" | "x" => Mode::First,
+            "torch" | "jax" | "numpy" => {
+                let text = format!("{name:?} is no mode. File(path, library={name:?}) makes such tensors");
+                return Err(PyValueError::new_err(text));
+            }
+            _ => {
+                let text = format!("mode is \"r\", \"r+\", \"a\", \"w\", \"w-\" or \"x\", not {name:?}");
+                return Err(PyValueError::new_err(text));
+            }
+        })
+    }
+
+    /// Opens a file to change it.
+    fn open(
+        self,
+        source: &Bound<'_, PyAny>,
+        more: &More,
+        options: &Options,
+        threads: Option<usize>,
+    ) -> PyResult<Arc<File>> {
+        let path = source.extract::<PathBuf>().ok().filter(|path| !path.to_string_lossy().contains("://"));
+        let Some(path) = path else {
+            return Err(PyTypeError::new_err("only a file with a path can be changed"));
+        };
+        let path = std::path::absolute(path)?;
+        let is_new = match self {
+            Mode::Add => !path.exists(),
+            mode => mode != Mode::Change,
+        };
+        if is_new && more.has_userblock {
+            return Err(Error::Unsupported("a new file with room for other bytes in front of it".into()).into());
+        }
+        if self == Mode::First {
+            check_new(&path)?;
+        }
+        let options = options.clone();
+        Ok(source.py().detach(|| match is_new {
+            true => File::create(&path, self == Mode::New, more.is_ordered, options, threads),
+            false => File::open_to_change(&path, options, threads),
+        })?)
+    }
+}
+
+/// It is an error if there is a file with this name.
+pub fn check_new(path: &Path) -> PyResult<()> {
+    if path.exists() {
+        return Err(PyFileExistsError::new_err(format!("{} exists already", path.display())));
+    }
+    Ok(())
+}
+
+/// The choices of h5py that mean something here.
+#[derive(Default)]
+struct More {
+    /// Another program may be writing the file.
+    while_written: bool,
+    /// A new file knows in which order its first links were made.
+    is_ordered: bool,
+    has_userblock: bool,
+}
+
+impl More {
+    /// The others say how h5py works, and not what comes out.
+    fn of(options: &Bound<'_, PyDict>) -> PyResult<Self> {
+        const TUNING: [&str; 13] = [
+            "libver",
+            "rdcc_nslots",
+            "rdcc_nbytes",
+            "rdcc_w0",
+            "locking",
+            "track_times",
+            "page_buf_size",
+            "min_meta_keep",
+            "min_raw_keep",
+            "alignment_threshold",
+            "alignment_interval",
+            "meta_block_size",
+            "driver",
+        ];
+        let mut more = Self::default();
+        for (name, value) in options {
+            let name: String = name.extract()?;
+            match &name[..] {
+                "swmr" => more.while_written = value.is_truthy()?,
+                "track_order" => more.is_ordered = value.is_truthy()?,
+                "userblock_size" => more.has_userblock = value.is_truthy()?,
+                name if TUNING.contains(&name) => {}
+                _ => return Err(PyTypeError::new_err(format!("File has no argument {name:?}"))),
+            }
+        }
+        Ok(more)
+    }
+}

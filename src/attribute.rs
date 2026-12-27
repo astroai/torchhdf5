@@ -52,27 +52,36 @@ fn all(store: &Store, header: &Header) -> Result<Vec<Raw>> {
         found.push(Raw { order: message.order.into(), name: name_of(&bytes)?, message: bytes });
     }
     if let Some(info) = header.find(kind::ATTRIBUTE_INFO) {
-        let mut cursor = Cursor::new(info.data());
-        let (version, flags) = (cursor.u8()?, cursor.u8()?);
-        if version != 0 {
-            return unsupported(format!("version {version} of the list of attributes is not known yet"));
-        }
-        cursor.skip(if flags & 1 != 0 { 2 } else { 0 })?;
-        if let (Some(heap), Some(names)) = (cursor.address(store.sizes)?, cursor.address(store.sizes)?) {
-            let heap = FractalHeap::open(store, heap)?;
-            Tree::open(store, names)?.search(&mut All(|record: &[u8]| {
-                let mut cursor = Cursor::new(record);
-                let (id, flags, order) = (cursor.take(8)?, cursor.u8()?, cursor.u32()?);
-                let bytes = if flags & 2 != 0 { in_shared_heap(store, id, kind::ATTRIBUTE)? } else { heap.get(id)? };
-                found.push(Raw { order, name: name_of(&bytes)?, message: bytes });
-                Ok(())
-            }))?;
+        for (order, message) in in_heap(store, info.data())? {
+            found.push(Raw { order, name: name_of(&message)?, message });
         }
     }
     if header.has_attribute_order {
         found.sort_by_key(|raw| raw.order);
     } else {
         found.sort_by(|one, other| one.name.cmp(&other.name));
+    }
+    Ok(found)
+}
+
+/// The messages of the attributes that are in a heap, with their order. `info` is the message that says where that is.
+pub fn in_heap(store: &Store, info: &[u8]) -> Result<Vec<(u32, Vec<u8>)>> {
+    let mut found = vec![];
+    let mut cursor = Cursor::new(info);
+    let (version, flags) = (cursor.u8()?, cursor.u8()?);
+    if version != 0 {
+        return unsupported(format!("version {version} of the list of attributes is not known yet"));
+    }
+    cursor.skip(if flags & 1 != 0 { 2 } else { 0 })?;
+    if let (Some(heap), Some(names)) = (cursor.address(store.sizes)?, cursor.address(store.sizes)?) {
+        let heap = FractalHeap::open(store, heap)?;
+        Tree::open(store, names)?.search(&mut All(|record: &[u8]| {
+            let mut cursor = Cursor::new(record);
+            let (id, flags, order) = (cursor.take(8)?, cursor.u8()?, cursor.u32()?);
+            let message = if flags & 2 != 0 { in_shared_heap(store, id, kind::ATTRIBUTE)? } else { heap.get(id)? };
+            found.push((order, message));
+            Ok(())
+        }))?;
     }
     Ok(found)
 }
@@ -96,7 +105,8 @@ fn head(message: &[u8]) -> Result<Head> {
     Ok(Head { version, flags: if version == 1 { 0 } else { flags }, lengths, start: cursor.at() })
 }
 
-fn name_of(message: &[u8]) -> Result<Vec<u8>> {
+/// The name of the attribute that a message is about.
+pub fn name_of(message: &[u8]) -> Result<Vec<u8>> {
     let head = head(message)?;
     let Some(name) = message.get(head.start..head.start + head.lengths[0]) else {
         return damaged("an attribute ends too early");

@@ -3,20 +3,20 @@
 //! The numbers go to the file at once, and what describes them at the end. The file only gets its name when it is
 //! complete, so nobody ever sees a part of it, and another file with this name stays until then.
 
-mod elements;
-mod out;
-mod pack;
-mod pen;
-mod sink;
-mod tree;
+pub mod dataset;
+pub mod elements;
+pub mod out;
+pub mod pack;
+pub mod pen;
+pub mod sink;
+pub mod tree;
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::datatype::Datatype;
 use crate::error::{Result, argument, unsupported};
 use crate::object::kind;
+use dataset::{New, attribute};
 pub use elements::{Data, Field};
 use out::Out;
 pub use pack::{Codec, Packing, Split};
@@ -53,7 +53,7 @@ enum Body {
         links: Vec<(String, Link)>,
         places: HashMap<String, usize>,
     },
-    Dataset(Box<Dataset>),
+    Dataset(Box<New>),
 }
 
 /// Where a name leads.
@@ -68,30 +68,9 @@ enum Link {
     },
 }
 
-struct Dataset {
-    /// The message about its type, and what that says.
-    kind: Vec<u8>,
-    datatype: Datatype,
-    /// None has no elements.
-    shape: Option<Vec<u64>>,
-    /// How long the axes can get, if one of them can grow.
-    most: Option<Vec<Option<u64>>>,
-    fill: Option<Vec<u8>>,
-    storage: Storage,
-}
-
-enum Storage {
-    Flat { address: u64, bytes: u64 },
-    Chunked(pack::Chunks),
-}
-
 impl Object {
     fn group() -> Self {
         Self { names: 1, attributes: vec![], body: Body::Group { links: vec![], places: HashMap::new() } }
-    }
-
-    fn dataset(dataset: Dataset) -> Self {
-        Self { names: 1, attributes: vec![], body: Body::Dataset(dataset.into()) }
     }
 }
 
@@ -113,7 +92,8 @@ impl Writer {
         self.free(path)?;
         let shape = shape_of(&data, shape)?;
         let kind = packing.kind.clone().map_or_else(|| data.kind(packing.most.is_some()), Ok)?;
-        self.put_dataset(path, kind, shape, Some(data), packing)
+        let new = New::store(&mut self.sink, &kind, shape, Some(&data), packing, self.threads)?;
+        self.put_dataset(path, new)
     }
 
     /// Makes a dataset without elements, or one in which nobody has written them. `packing` has to say what they are.
@@ -122,56 +102,15 @@ impl Writer {
         self.free(path)?;
         let Some(kind) = packing.kind.clone() else { return argument("a dataset without elements needs a type") };
         check_axes(shape.len())?;
-        self.put_dataset(path, kind, Some(shape.iter().map(|&length| length as u64).collect()), None, packing)
+        let shape = shape.iter().map(|&length| length as u64).collect();
+        let new = New::store(&mut self.sink, &kind, Some(shape), None, packing, self.threads)?;
+        self.put_dataset(path, new)
     }
 
-    fn put_dataset(
-        &mut self,
-        path: &str,
-        kind: Type,
-        shape: Option<Vec<u64>>,
-        data: Option<Data<'_>>,
-        packing: &Packing,
-    ) -> Result<()> {
-        let message = kind.message();
-        let datatype = Datatype::parse(&message)?;
-        let threads = self.threads;
-        if packing.fill.as_ref().is_some_and(|fill| fill.len() != datatype.size) {
-            return argument("the fill value has another type than the dataset");
-        }
-        let limits = packing.limits(shape.as_deref().unwrap_or(&[]))?;
-        let count = shape.as_ref().map_or(0, |shape| shape.iter().product::<u64>());
-        let bytes: Cow<'_, [u8]> = match &data {
-            Some(data) => elements::encode(data, &datatype, count as usize, &mut self.sink)?,
-            None => (&[][..]).into(),
-        };
-        let mut most = None;
-        let storage = match &shape {
-            Some(shape) if packing.is_chunked(shape, &limits) => {
-                let chunk = packing.chunk(shape, &limits, datatype.size)?;
-                let fill = packing.fill.as_deref().unwrap_or(&[]);
-                let mut chunks = pack::Chunks::new(&kind, &shape[1..], chunk, packing, fill);
-                if data.is_some() {
-                    chunks.add(&mut self.sink, &bytes, shape[0], threads)?;
-                }
-                most = Some(limits);
-                Storage::Chunked(chunks)
-            }
-            _ => {
-                let len = count * datatype.size as u64;
-                // Large ones begin at a page, so that others can map them.
-                let unit = if len >= 4096 { 4096 } else { 64 };
-                let address = if data.is_some() && len > 0 { self.sink.aligned(len, unit) } else { NOWHERE };
-                if address != NOWHERE {
-                    self.sink.write_long(&bytes, address, threads)?;
-                }
-                Storage::Flat { address, bytes: len }
-            }
-        };
-        let most = most.filter(|_| packing.most.is_some());
-        let dataset = Dataset { kind: message, datatype, shape, most, fill: packing.fill.clone(), storage };
+    fn put_dataset(&mut self, path: &str, new: New) -> Result<()> {
         let (group, name) = self.free(path)?;
-        self.put(group, name, Object::dataset(dataset));
+        let object = Object { names: 1, attributes: vec![], body: Body::Dataset(new.into()) };
+        self.put(group, name, object);
         Ok(())
     }
 
@@ -198,50 +137,17 @@ impl Writer {
         let Body::Dataset(dataset) = &mut self.objects[id].body else {
             return argument(format!("{path} is a group"));
         };
-        let (Storage::Chunked(chunks), Some(known), Some([most, ..])) =
-            (&mut dataset.storage, &mut dataset.shape, dataset.most.as_deref())
-        else {
-            return argument(format!("{path} was written at once, and cannot grow"));
-        };
-        if known[1..] != shape[1..] {
-            return argument(format!(
-                "rows with the shape {:?} do not fit {path}, which has {:?}",
-                &shape[1..],
-                &known[1..]
-            ));
-        }
-        if most.is_some_and(|most| known[0] + shape[0] > most) {
-            return argument(format!("{path} cannot get longer than {}", most.unwrap_or(0)));
-        }
-        let count = shape.iter().product::<u64>() as usize;
-        let bytes = elements::encode(&data, &dataset.datatype, count, &mut self.sink)?;
-        let added = chunks.add(&mut self.sink, &bytes, shape[0], self.threads);
-        // Some of the rows can be there already.
-        self.sink.is_broken |= added.is_err();
-        added?;
-        known[0] += shape[0];
-        Ok(())
+        dataset.append(&mut self.sink, path, &data, &shape, self.threads)
     }
 
     /// Gives an attribute to a group or to a dataset. The path of the root is empty.
     pub fn attribute(&mut self, path: &str, name: &str, data: Data<'_>, shape: &[usize]) -> Result<()> {
         let Some(id) = self.find(path)? else { return argument(format!("there is no {path} in this file")) };
-        if name.is_empty() || name.contains('\0') {
-            return argument("the name of an attribute is empty, or has a zero in it");
-        }
-        let shape = shape_of(&data, shape)?;
-        let kind = data.kind(true)?.message();
-        let count = shape.as_ref().map_or(0, |shape| shape.iter().product::<u64>());
-        let bytes = elements::encode(&data, &Datatype::parse(&kind)?, count as usize, &mut self.sink)?;
-        let space = pen::space(shape.as_deref(), None);
-        let len = 9 + name.len() + 1 + kind.len() + space.len() + bytes.len();
+        let message = attribute(&mut self.sink, name, &data, shape, None)?;
         let attributes = &mut self.objects[id].attributes;
-        if len > MOST_BYTES || attributes.len() >= MOST_BYTES {
-            return argument(format!("the attribute {name} has more than 64 KB. Make it a dataset"));
+        if attributes.len() >= MOST_BYTES {
+            return argument("an object has at most 65535 attributes");
         }
-        // The last number says that the name is UTF-8.
-        let pen = Pen(vec![3, 0]).u16(name.len() as u16 + 1).u16(kind.len() as u16).u16(space.len() as u16).put(&[1]);
-        let message = pen.put(name.as_bytes()).put(&[0]).put(&kind).put(&space).put(&bytes).0;
         match attributes.iter_mut().find(|(known, _)| known == name) {
             Some((_, known)) => *known = message,
             None => attributes.push((name.into(), message)),
@@ -286,7 +192,7 @@ impl Writer {
         for (id, object) in datasets.into_iter().chain(groups) {
             let mut messages = match object.body {
                 Body::Group { links, .. } => self.links(&links, &addresses)?,
-                Body::Dataset(dataset) => self.dataset(*dataset)?,
+                Body::Dataset(dataset) => dataset.messages(&mut self.sink, self.threads)?,
             };
             if object.names > 1 {
                 messages.push((kind::REFERENCE_COUNT, Pen(vec![0]).u32(object.names).0));
@@ -322,26 +228,6 @@ impl Writer {
                 Link::Other { file, path } => pen::Target::Other(file, path),
             };
             messages.push((kind::LINK, pen::link(name, &target, Some(order as u64))));
-        }
-        Ok(messages)
-    }
-
-    fn dataset(&mut self, dataset: Dataset) -> Result<Vec<(u16, Vec<u8>)>> {
-        let Dataset { kind, datatype, shape, most, fill, storage } = dataset;
-        let space = pen::space(shape.as_deref(), most.as_deref());
-        let mut messages = vec![(kind::DATASPACE, space), (kind::DATATYPE, kind)];
-        match storage {
-            Storage::Flat { address, bytes } => {
-                messages.push((kind::FILL, pen::fill(fill.as_deref(), false)));
-                messages.push((kind::LAYOUT, pen::flat(address, bytes)));
-            }
-            Storage::Chunked(chunks) => {
-                messages.push((kind::FILL, pen::fill(fill.as_deref(), true)));
-                let filters = chunks.filters();
-                let (index, shape) = chunks.finish(&mut self.sink, self.threads)?;
-                messages.push((kind::LAYOUT, pen::chunked(index, &shape, datatype.size)));
-                messages.extend(filters.map(|filters| (kind::FILTERS, filters)));
-            }
         }
         Ok(messages)
     }
@@ -414,30 +300,30 @@ impl Writer {
 /// Bytes at the start of the file, which say where everything else is.
 const SUPERBLOCK: u64 = 48;
 
-fn names(path: &str) -> impl Iterator<Item = &str> {
+pub fn names(path: &str) -> impl Iterator<Item = &str> {
     path.split('/').filter(|name| !name.is_empty())
 }
 
-fn check(name: &str) -> Result<&str> {
+pub fn check(name: &str) -> Result<&str> {
     if name.is_empty() || name == "." || name.contains('\0') || name.len() > 1 << 15 {
         return argument(format!("{name:?} is no name for a dataset or a group"));
     }
     Ok(name)
 }
 
-fn check_target(path: &str) -> Result<&str> {
+pub fn check_target(path: &str) -> Result<&str> {
     if path.is_empty() || path.contains('\0') || path.len() > MOST_BYTES / 2 {
         return argument(format!("a link cannot lead to {path:?}"));
     }
     Ok(path)
 }
 
-fn check_axes(axes: usize) -> Result<()> {
+pub fn check_axes(axes: usize) -> Result<()> {
     if axes > MOST_AXES { unsupported(format!("HDF5 has at most {MOST_AXES} axes")) } else { Ok(()) }
 }
 
 /// The shape for the file, or None if there is not even one element. The elements have to fill it.
-fn shape_of(data: &Data<'_>, shape: &[usize]) -> Result<Option<Vec<u64>>> {
+pub fn shape_of(data: &Data<'_>, shape: &[usize]) -> Result<Option<Vec<u64>>> {
     check_axes(shape.len())?;
     if let Data::Nothing = data {
         return Ok(None);

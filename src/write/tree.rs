@@ -9,6 +9,8 @@ const OF_CHUNKS: usize = 32;
 const OF_LISTS: usize = 16;
 /// The most links of a list.
 const LINKS: usize = 8;
+/// Half of the most links of a list, and of the most children of a node above the lists.
+pub const HALVES: (usize, usize) = (LINKS / 2, OF_LISTS);
 
 /// Where a chunk is.
 #[derive(Clone, Copy, Debug)]

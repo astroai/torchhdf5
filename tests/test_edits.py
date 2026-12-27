@@ -1,0 +1,381 @@
+"""Files that change. `edits.py` has the random ones."""
+
+import multiprocessing
+import os
+import pickle
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import h5py
+import hdf5plugin  # noqa: F401  so that h5py knows more filters
+import numpy as np
+import pytest
+import torch
+
+import edits
+import torchhdf5 as h5
+
+
+@pytest.fixture
+def path(tmp_path):
+    return tmp_path / "some.h5"
+
+
+def both(tmp_path, change, start=None):
+    """What h5py finds in two files, of which h5py and torchhdf5 have changed one each."""
+    found = []
+    for module in (h5py, h5):
+        path = tmp_path / f"{module.__name__}.h5"
+        with h5py.File(path, "w") as file:
+            if start:
+                start(file)
+        with module.File(path, "r+") as file:
+            change(file)
+        with h5py.File(path) as file:
+            found.append(edits.contents(file))
+    return found
+
+
+@pytest.mark.parametrize("part", range(4))
+def test_random_changes(part, tmp_path):
+    for seed in range(20 * part, 20 * part + 20):
+        edits.same_edits(seed, 25, tmp_path)
+
+
+@pytest.mark.skipif(sys.platform != "linux" or not shutil.which("cc"), reason="needs LD_PRELOAD and a compiler")
+@pytest.mark.parametrize("first", [0, 10])
+def test_killed_programs(first):
+    program = [sys.executable, edits.__file__, "kill", str(first), "10", "6"]
+    done = subprocess.run(program, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+
+
+def test_modes(path):
+    with pytest.raises(FileNotFoundError):
+        h5.File(path, "r+")
+    with h5.File(path, "a") as file:
+        assert file.mode == "r+" and file
+        file["x"] = torch.arange(3)
+    assert not file
+    with pytest.raises(FileExistsError):
+        h5.File(path, "x")
+    with pytest.raises(FileExistsError):
+        h5.File(path, "w-")
+    with h5.File(path, "a") as file:
+        assert list(file) == ["x"]
+    with h5.File(path, "w") as file:
+        assert list(file) == []
+    with h5.File(path, "r") as file:
+        assert file.mode == "r"
+        with pytest.raises(ValueError, match='"r\\+"'):
+            file["y"] = 1
+    with pytest.raises(ValueError):
+        h5.File(path, "rw")
+
+
+def test_nothing_changes_after_close(path):
+    file = h5.File(path, "w")
+    file["x"] = torch.arange(3)
+    x, group = file["x"], file.create_group("g")
+    file.close()
+    file.close()
+    changes = [
+        lambda: x[...],
+        lambda: x.__setitem__(0, 1),
+        lambda: file["x"],
+        lambda: group.create_group("h"),
+        lambda: x.attrs.__setitem__("a", 1),
+        lambda: list(file),
+    ]
+    for change in changes:
+        with pytest.raises(ValueError, match="closed"):
+            change()
+
+
+def test_elements(tmp_path):
+    def start(file):
+        file["x"] = np.arange(60, dtype="i4").reshape(6, 10)
+        file.create_dataset("packed", data=np.arange(600.0).reshape(20, 30), chunks=(7, 8), compression="gzip")
+        file.create_dataset("words", data=["a", "bb", "ccc"], dtype=h5py.string_dtype())
+        file["one"] = 1.5
+
+    def change(file):
+        x = file["x"]
+        x[0] = 7
+        x[1:3, ::2] = np.arange(5)
+        x[5, [1, 4, 8]] = [1, 2, 3]
+        x[4, 4] = -1
+        file["packed"][3:12, 5:20] = np.ones((9, 15), "f4")
+        file["packed"][..., 29] = 0
+        file["words"][1] = "something longer"
+        file["words"][2] = ""
+        file["one"][()] = 2.5
+        file["one"].attrs["unit"] = "m"
+
+    theirs, ours = both(tmp_path, change, start)
+    edits.compare(theirs, ours)
+
+
+def test_tensors(path):
+    with h5.File(path, "w") as file:
+        x = file.create_dataset("x", (4, 5), torch.float32, chunks=(2, 5))
+        x[1] = torch.arange(5)
+        x[2:, 1:3] = torch.tensor([[1.5, 2.5], [3.5, 4.5]], dtype=torch.float64)
+        assert x[1].tolist() == [0, 1, 2, 3, 4]
+        half = file.create_dataset("half", data=torch.ones(3, dtype=torch.bfloat16))
+        half[1] = 0.5
+        assert half[...].dtype == torch.bfloat16 and half[...].tolist() == [1, 0.5, 1]
+    with h5py.File(path) as file:
+        assert file["x"][2:, 1:3].tolist() == [[1.5, 2.5], [3.5, 4.5]]
+
+
+def test_numbers_that_do_not_fit(path):
+    with h5.File(path, "w") as file:
+        file["x"] = torch.zeros(3, dtype=torch.uint8)
+        for value in (300, -1, torch.tensor([1, 2, 256])):
+            with pytest.raises(ValueError):
+                file["x"][...] = value
+        for shape in ((2,), (4,), (3, 3)):
+            with pytest.raises(ValueError):
+                file["x"][...] = torch.zeros(shape, dtype=torch.uint8)
+        with pytest.raises((IndexError, ValueError)):
+            file["x"][5] = 1
+        with pytest.raises(ValueError):
+            file["x"].resize(5, 0)
+        assert file["x"][...].tolist() == [0, 0, 0]
+        flags = file.create_dataset("flags", (3,), bool, fillvalue=1)
+        flags[1] = 0
+        with pytest.raises(ValueError):
+            flags[1] = 2
+        assert flags[...].tolist() == [True, False, True]
+
+
+def test_rows_come_one_by_one(path):
+    with h5.File(path, "w") as file:
+        rows = file.create_dataset("rows", (0, 3), "f4", maxshape=(None, 3), chunks=(64, 3), compression="zstd")
+        for i in range(500):
+            rows.resize(i + 1, axis=0)
+            rows[i] = torch.full((3,), float(i))
+            if i % 100 == 0:
+                assert rows[i].tolist() == [i] * 3 and len(rows) == i + 1
+        rows.append(torch.full((4, 3), -1.0))
+    size = path.stat().st_size
+    with h5py.File(path) as file:
+        assert file["rows"][:500, 1].tolist() == list(range(500))
+        assert file["rows"][500:].tolist() == [[-1] * 3] * 4
+    # A chunk is written once, when it is full, and not once for each of its rows.
+    assert size < 30_000
+    with h5.File(path, "a") as file:
+        file.append("new", torch.arange(3), compression="lz4")
+        file.append("new", torch.arange(3))
+    with h5py.File(path) as file:
+        assert file["new"][...].tolist() == [0, 1, 2] * 2
+
+
+def test_tables(path):
+    rows = np.zeros(4, [("time", "f8"), ("place", "f4", (3,)), ("name", "S5")])
+    rows["time"] = range(4)
+    with h5.File(path, "w") as file:
+        table = file.create_dataset("table", data=rows, maxshape=(None,))
+        table["time"] = torch.arange(4) * 10.0
+        table[1:3, "place"] = torch.ones(2, 3)
+        table[0] = (5.5, [1, 2, 3], "abc")
+        table.append({"time": torch.tensor([9.0]), "place": torch.zeros(1, 3), "name": ["last"]})
+    with h5py.File(path) as file:
+        table = file["table"][...]
+    assert table["time"].tolist() == [5.5, 10, 20, 30, 9]
+    assert table["place"].tolist() == [[1, 2, 3], [1, 1, 1], [1, 1, 1], [0, 0, 0], [0, 0, 0]]
+    assert table["name"].tolist() == [b"abc", b"", b"", b"", b"last"]
+
+
+def test_groups(tmp_path):
+    def change(module):
+        def work(file):
+            group = file.create_group("a/b")
+            group["x"] = np.arange(3)
+            file["again"] = group["x"]
+            file["soft"] = module.SoftLink("/a/b/x")
+            file["far"] = module.ExternalLink("other.h5", "/y")
+            file.require_group("a").attrs["n"] = 1
+            file.require_dataset("a/b/x", (3,), group["x"].dtype)
+            file.move("a/b", "c/d")
+            file.create_group("gone/deeper")["y"] = 1.0
+            del file["gone"]
+            file["c/d"].attrs.update({"p": 1, "q": "text"})
+            del file["c/d"].attrs["p"]
+
+        return work
+
+    found = []
+    for module in (h5py, h5):
+        path = tmp_path / "file.h5"
+        with module.File(path, "w") as file:
+            change(module)(file)
+        with h5py.File(path) as file:
+            found.append(edits.contents(file))
+    edits.compare(*found)
+
+
+def test_order(path):
+    with h5.File(path, "w", track_order=True) as file:
+        for name in ("z", "a", "m/z", "m/a"):
+            file[name] = 1
+        plain = file.create_group("plain")
+        plain["z"], plain["a"] = 1, 2
+        for name in ("z", "a"):
+            file.attrs[name] = 1
+    with h5py.File(path) as file:
+        assert list(file) == ["z", "a", "m", "plain"]
+        assert (list(file["m"]), list(file["plain"]), list(file.attrs)) == (["z", "a"], ["a", "z"], ["z", "a"])
+
+
+def test_deleted_objects(path):
+    with h5.File(path, "w") as file:
+        file["x"], file["y"] = torch.arange(3), torch.arange(4)
+        x, y = file["x"], file["y"]
+        file["other name"] = y
+        del file["x"], file["y"]
+        assert y[...].tolist() == [0, 1, 2, 3]
+        with pytest.raises(OSError, match="deleted"):
+            x[...]
+        with pytest.raises(KeyError):
+            del file["x"]
+
+
+def test_room_is_used_again(path):
+    with h5.File(path, "w") as file:
+        for _ in range(50):
+            file["x"] = torch.rand(100_000)
+            del file["x"]
+        file["x"] = torch.rand(100_000)
+    assert path.stat().st_size < 1_500_000
+
+
+def test_an_error_in_the_middle(path):
+    """All that was changed before is in the file."""
+    with pytest.raises(ZeroDivisionError), h5.File(path, "w") as file:
+        file["x"] = torch.arange(3)
+        raise ZeroDivisionError
+    with h5py.File(path) as file:
+        assert file["x"][...].tolist() == [0, 1, 2]
+
+
+def test_a_program_that_never_closes(path):
+    program = f"import torchhdf5 as h5; file = h5.File({str(path)!r}, 'w'); file['x'] = [1, 2, 3]"
+    subprocess.run([sys.executable, "-c", program], check=True)
+    with h5py.File(path) as file:
+        assert file["x"][...].tolist() == [1, 2, 3]
+
+
+def test_flush_shows_it_to_others(path):
+    with h5.File(path, "w") as file:
+        file["x"] = torch.arange(3)
+        file.flush()
+        with h5.File(path) as other:
+            assert other["x"][...].tolist() == [0, 1, 2]
+
+
+def read_in_a_child(dataset, queue):
+    try:
+        dataset[0] = 1
+    except ValueError as error:
+        queue.put((dataset[...].tolist(), str(error)))
+
+
+@pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
+@pytest.mark.parametrize("way", ["fork", "spawn"])
+def test_other_processes_only_read(way, path):
+    context = multiprocessing.get_context(way)
+    queue = context.Queue()
+    with h5.File(path, "w") as file:
+        file.create_dataset("x", data=torch.arange(9), chunks=(4,), compression="gzip")
+        file["x"][5] = 50
+        child = context.Process(target=read_in_a_child, args=(file["x"], queue))
+        child.start()
+        values, error = queue.get(timeout=60)
+        child.join()
+        assert values == [0, 1, 2, 3, 4, 50, 6, 7, 8] and ("process" in error or "open to read" in error)
+        file["x"][0] = 7
+    with h5py.File(path) as file:
+        assert file["x"][...].tolist() == [7, 1, 2, 3, 4, 50, 6, 7, 8]
+
+
+def test_pickle(path):
+    with h5.File(path, "w") as file:
+        file["x"] = torch.arange(3)
+        copy = pickle.loads(pickle.dumps(file["x"]))
+        assert copy.file.mode == "r" and copy[...].tolist() == [0, 1, 2]
+
+
+def test_threads(path):
+    """Some threads change a file, and others read it. Nobody sees half a change."""
+    size = (64, 64)
+    with h5.File(path, "w") as file:
+        file.create_dataset("rows", (0, 8), "i8", maxshape=(None, 8), chunks=(16, 8), compression="gzip")
+        file.create_dataset("same", size, "i4", chunks=(16, 16), compression="lz4")
+        file.create_dataset("flat", (1000,), "i4")
+        errors = []
+
+        def add(i):
+            rows = file["rows"]
+            rows.append(torch.arange(len(rows), len(rows) + i % 7 + 1)[:, None].expand(-1, 8))
+
+        def fill(i):
+            file["same"][...] = torch.full(size, i, dtype=torch.int32)
+            file["flat"][...] = torch.full((1000,), i, dtype=torch.int32)
+
+        def names(i):
+            file[f"g{i % 5}/n{i % 13}"] = torch.arange(i)
+            del file[f"g{i % 5}/n{i % 13}"]
+
+        def look(_):
+            rows = file["rows"][...]
+            assert (rows == torch.arange(len(rows))[:, None]).all()
+
+        def look_at_all(_):
+            found = file.load(["same", "flat"])
+            assert len(found["same"].unique()) == 1 == len(found["flat"].unique())
+
+        def repeat(work):
+            try:
+                for i in range(100):
+                    if errors:
+                        break
+                    work(i)
+            except BaseException as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=repeat, args=(w,)) for w in (add, fill, names, look, look_at_all, look)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(120)
+            assert not thread.is_alive()
+        if errors:
+            raise errors[0]
+
+
+def test_files_of_others(path):
+    """A file that this library does not know well enough stays as it is."""
+    with h5py.File(path, "w", libver="latest", fs_strategy="page") as file:
+        file["x"] = np.arange(3)
+    before = path.read_bytes()
+    try:
+        with h5.File(path, "r+") as file:
+            file["y"] = 1
+    except (ValueError, NotImplementedError, OSError):
+        assert path.read_bytes() == before
+    with h5py.File(path) as file:
+        assert file["x"][...].tolist() == [0, 1, 2]
+
+
+def test_a_file_that_is_no_hdf5(path):
+    path.write_bytes(b"something else" * 100)
+    for mode in ("r+", "a"):
+        with pytest.raises((OSError, ValueError)):
+            h5.File(path, mode)
+    assert path.read_bytes() == b"something else" * 100
+    assert os.listdir(Path(path).parent) == ["some.h5"]

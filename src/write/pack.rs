@@ -65,11 +65,13 @@ impl Packing {
         Ok(most.clone())
     }
 
-    /// Whether a dataset gets chunks. One that cannot grow, and has one element or none, does not need them.
+    /// Whether a dataset gets chunks. One without limits that has one element or none does not need them.
     pub fn is_chunked(&self, shape: &[u64], most: &[Option<u64>]) -> bool {
-        let is_wanted = self.codec.is_some() || self.checksum || self.split != Split::IfNeeded;
+        let is_wanted =
+            self.codec.is_some() || self.checksum || self.shuffle == Some(true) || self.split != Split::IfNeeded;
         let can_grow = shape.iter().zip(most).any(|(&length, &most)| most != Some(length));
-        can_grow || !shape.is_empty() && !shape.contains(&0) && is_wanted
+        // Whoever gives limits may want to change the shape, which only chunks can.
+        can_grow || !shape.is_empty() && self.most.is_some() || !shape.is_empty() && !shape.contains(&0) && is_wanted
     }
 
     /// The shape of the chunks. `most` says how long each axis can get.
@@ -226,7 +228,6 @@ impl Chunks {
         let at_once = (BATCH / chunk_bytes).max(threads as u64).min(4096);
         let mut packed: Vec<Packed> = vec![];
         packed.resize_with(at_once.min(count) as usize, Packed::default);
-        let (mut run, mut start_of_run) = (vec![], 0);
         for start in (0..count).step_by(at_once as usize) {
             let some = at_once.min(count - start) as usize;
             // Small chunks go to a thread together.
@@ -241,22 +242,9 @@ impl Chunks {
                         .try_for_each(|(slot, i)| self.one(bytes, &shape, &grid, i, table, slot))
                 })
             })?;
-            for chunk in &packed[..some] {
-                let bytes = chunk.bytes();
-                let address = out.aligned(bytes.len() as u64, 1);
-                self.places.push(Place { address, len: bytes.len() as u32, mask: chunk.mask });
-                // Chunks that follow each other are written at once.
-                if run.len() >= AT_ONCE || address != start_of_run + run.len() as u64 {
-                    out.write_at(&run, start_of_run)?;
-                    run.clear();
-                }
-                if run.is_empty() {
-                    start_of_run = address;
-                }
-                run.extend_from_slice(bytes);
-            }
+            write(out, &packed[..some], &mut self.places)?;
         }
-        out.write_at(&run, start_of_run)
+        Ok(())
     }
 
     /// Packs one chunk.
@@ -296,6 +284,26 @@ impl Chunks {
         };
         self.pipeline.apply(plain, self.is_number, &mut table.desk, out)
     }
+}
+
+/// Writes packed chunks to where there is room, and adds their places.
+pub fn write(out: &mut dyn Out, packed: &[Packed], places: &mut Vec<Place>) -> Result<()> {
+    let (mut run, mut start_of_run) = (vec![], 0);
+    for chunk in packed {
+        let bytes = chunk.bytes();
+        let address = out.aligned(bytes.len() as u64, 1);
+        places.push(Place { address, len: bytes.len() as u32, mask: chunk.mask });
+        // Chunks that follow each other are written at once.
+        if run.len() >= AT_ONCE || address != start_of_run + run.len() as u64 {
+            out.write_at(&run, start_of_run)?;
+            run.clear();
+        }
+        if run.is_empty() {
+            start_of_run = address;
+        }
+        run.extend_from_slice(bytes);
+    }
+    out.write_at(&run, start_of_run)
 }
 
 /// How many chunks there are along each axis, if there are so many altogether.

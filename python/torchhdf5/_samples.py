@@ -226,6 +226,27 @@ def masked(dataset, mask, **options):
     return _picked(dataset.read(rows, **options), mask[rows])
 
 
+def write_masked(dataset, mask, values):
+    """Changes the elements where a mask for the first axes of the dataset is true, one after the other."""
+    shape = tuple(mask.shape)
+    if shape != dataset.shape[: len(shape)]:
+        raise IndexError(f"the mask has the shape {shape}, and the dataset has {dataset.shape}")
+    rows = mask.reshape(shape[0], prod(shape[1:])).any(1)
+    part, mask = dataset.read(rows), mask[rows]
+    if hasattr(part, "is_floating_point"):
+        import torch
+
+        values = torch.as_tensor(values)
+        if values.is_floating_point() and not (part.is_floating_point() or part.is_complex()):
+            raise TypeError(f"numbers of {values.dtype} would change in a dataset of {part.dtype}")
+        part[torch.as_tensor(mask)] = values.to(part)
+    elif hasattr(part, "at"):
+        part = part.at[mask].set(values)
+    else:
+        part[mask] = values
+    dataset[rows] = part
+
+
 def _picked(values, mask):
     if isinstance(values, dict):
         return {name: _picked(value, mask) for name, value in values.items()}

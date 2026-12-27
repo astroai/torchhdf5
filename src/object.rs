@@ -36,7 +36,9 @@ pub struct Message {
     pub kind: u16,
     /// When it was made, among the attributes of the object.
     pub order: u16,
-    is_shared: bool,
+    pub flags: u8,
+    /// In which block of the header it is.
+    pub part: usize,
     block: Bytes,
     start: usize,
     end: usize,
@@ -47,9 +49,13 @@ impl Message {
         &self.block[self.start..self.end]
     }
 
+    pub fn is_shared(&self) -> bool {
+        self.flags & 2 != 0
+    }
+
     /// The message itself, also if the header only says where it is.
     pub fn body(&self, store: &Store) -> Result<Vec<u8>> {
-        if self.is_shared { shared(store, self.data(), self.kind) } else { Ok(self.data().to_vec()) }
+        if self.is_shared() { shared(store, self.data(), self.kind) } else { Ok(self.data().to_vec()) }
     }
 }
 
@@ -57,13 +63,17 @@ pub struct Header {
     pub messages: Vec<Message>,
     /// Whether the object knows in which order its attributes were made.
     pub has_attribute_order: bool,
+    /// The bytes in front of the first message. An old header begins with a 1, and a new one with a signature.
+    pub prefix: Vec<u8>,
+    /// Where its blocks are, and how long they are. The first one of an old header begins behind the prefix.
+    pub blocks: Vec<(u64, u64)>,
 }
 
 impl Header {
     pub fn read(store: &Store, address: u64) -> Result<Self> {
         let known = store.len().saturating_sub(address);
         let start = store.bytes(address, known.min(16))?;
-        let mut header = Header { messages: vec![], has_attribute_order: false };
+        let mut header = Header { messages: vec![], has_attribute_order: false, prefix: vec![], blocks: vec![] };
         if start.starts_with(b"OHDR") {
             header.read_new(store, address, known)?;
         } else {
@@ -90,6 +100,7 @@ impl Header {
         // The number of messages, which some old programs have written wrong, and the number of links to this object.
         cursor.skip(7)?;
         let mut blocks = Blocks::new(address + 16, u64::from(cursor.u32()?));
+        self.prefix = prefix.to_vec();
         while let Some((address, len)) = blocks.next(self, store)? {
             let block = store.bytes(address, len)?;
             let mut cursor = Cursor::new(&block);
@@ -117,6 +128,7 @@ impl Header {
         cursor.skip(if flags & 0x10 != 0 { 4 } else { 0 })?;
         let len = cursor.uint(1 << (flags & 3))?;
         let mut skipped = cursor.at() as u64;
+        self.prefix = prefix[..cursor.at()].to_vec();
         let mut blocks = Blocks::new(address, len.saturating_add(skipped + 4));
         while let Some((address, len)) = blocks.next(self, store)? {
             let block = store.bytes(address, len)?;
@@ -152,8 +164,8 @@ impl Header {
                 "an object has a message of kind {kind}, which only newer programs understand"
             ));
         }
-        let (is_shared, block) = (flags & 2 != 0, block.clone());
-        self.messages.push(Message { kind, order, is_shared, block, start, end: start + len });
+        let (part, block) = (self.blocks.len() - 1, block.clone());
+        self.messages.push(Message { kind, order, flags, part, block, start, end: start + len });
         Ok(())
     }
 }
@@ -171,7 +183,7 @@ impl Blocks {
         Self { first: Some((address, len)), seen: HashSet::new(), looked_at: 0, bytes: 0 }
     }
 
-    fn next(&mut self, header: &Header, store: &Store) -> Result<Option<(u64, u64)>> {
+    fn next(&mut self, header: &mut Header, store: &Store) -> Result<Option<(u64, u64)>> {
         let mut next = self.first.take();
         while next.is_none() && self.looked_at < header.messages.len() {
             let message = &header.messages[self.looked_at];
@@ -186,6 +198,7 @@ impl Blocks {
             if !self.seen.insert(address) || self.bytes > MOST_BYTES {
                 return damaged("an object header never ends");
             }
+            header.blocks.push((address, len));
         }
         Ok(next)
     }
@@ -205,7 +218,7 @@ pub fn shared(store: &Store, data: &[u8], kind: u16) -> Result<Vec<u8>> {
     }
     let header = Header::read(store, cursor.place(store.sizes)?)?;
     match header.find(kind) {
-        Some(message) if !message.is_shared => Ok(message.data().to_vec()),
+        Some(message) if !message.is_shared() => Ok(message.data().to_vec()),
         _ => damaged("a shared message is not where it should be"),
     }
 }

@@ -25,7 +25,7 @@ use crate::object::{Header, kind};
 use crate::read::{Elements, Race, Storage, Where, first, print, read};
 use crate::request::{Axis, Request, apart};
 use crate::space::Space;
-use crate::store::{Place, Store};
+use crate::store::{Needs, Place, Store};
 use crate::sure::until_sure;
 use crate::values::Part;
 use crate::virtuals::{Mapping, Selection, are_apart};
@@ -180,6 +180,21 @@ impl About {
     /// How many bytes the elements take in the memory of whoever reads all of them.
     pub fn bytes(&self) -> u64 {
         self.space.count().saturating_mul(self.datatype.size as u64)
+    }
+
+    /// Where its elements are.
+    pub(crate) fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    /// The bytes of an element that nobody has written, or none for zeros.
+    pub(crate) fn fill(&self) -> &[u8] {
+        &self.fill
+    }
+
+    /// Whether all of its elements are in its own file.
+    pub(crate) fn is_here(&self) -> bool {
+        matches!(self.outside, Outside::Nothing | Outside::Memory(_)) && !matches!(self.layout, Layout::Virtual(_))
     }
 
     pub fn is_virtual(&self) -> bool {
@@ -517,7 +532,22 @@ impl Dataset {
     pub(crate) fn look_by<T>(&self, work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> u64) -> Result<T> {
         match self.joined() {
             Some(joined) => Store::look_at_all(&joined.stores(), work, print),
-            None => self.file.store.look_by(work, print),
+            None => self.file.store.look_by(self.needs(), work, print),
+        }
+    }
+
+    fn needs(&self) -> Needs {
+        match self.about.outside {
+            Outside::Nothing => Needs::Elements(self.about.address),
+            _ => Needs::Everything,
+        }
+    }
+
+    /// Writes what waits in memory of what this dataset reads.
+    pub(crate) fn settle(&self) -> Result<()> {
+        match self.joined() {
+            Some(joined) => joined.stores().iter().try_for_each(|store| store.settle(Needs::Everything)),
+            None => self.file.store.settle(self.needs()),
         }
     }
 

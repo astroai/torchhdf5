@@ -123,7 +123,25 @@ impl File {
         options: Options,
     ) -> Result<Arc<File>> {
         let (disk, seen) = disk.unzip();
-        let store = Store::open(place, disk, seen.flatten())?;
+        Self::over(Store::open(place, disk, seen.flatten())?, path, options, |_| Ok(()))
+    }
+
+    /// A file in this place, and `change` can add something to the store.
+    pub(crate) fn with(
+        place: Place,
+        path: Option<PathBuf>,
+        options: Options,
+        change: impl FnOnce(&mut Store) -> Result<()>,
+    ) -> Result<Arc<File>> {
+        Self::over(Store::open(place, None, None)?, path, options, change)
+    }
+
+    fn over(
+        mut store: Store,
+        path: Option<PathBuf>,
+        options: Options,
+        change: impl FnOnce(&mut Store) -> Result<()>,
+    ) -> Result<Arc<File>> {
         if store.is_open_elsewhere && !options.while_written {
             return Err(Error::File(
                 "another program has this file open to write, or has ended without closing it, so what is in it may be \
@@ -139,6 +157,7 @@ impl File {
                  when the HDF5 library opens the file to write and closes it",
             );
         }
+        change(&mut store)?;
         Ok(Arc::new(File { store, path, options, others: Lock::default(), known: Lock::default() }))
     }
 
@@ -213,6 +232,14 @@ impl File {
         way: Option<&Arc<str>>,
         version: Option<u64>,
     ) -> Result<u64> {
+        match self.store.is_there(address, version) {
+            Some(true) => return Ok(address),
+            Some(false) => {
+                let name = way.map_or("this object", |way| &**way);
+                return Err(Error::File(format!("{name} was deleted")));
+            }
+            None => {}
+        }
         let is_same = version.is_some() && version == self.store.lasting();
         let Some(way) = way.filter(|_| !is_same) else { return Ok(address) };
         match self.find(way, || self.root().find(way, 0))? {
@@ -328,7 +355,7 @@ impl Object {
 }
 
 impl Group {
-    fn address_now(&self) -> Result<u64> {
+    pub(crate) fn address_now(&self) -> Result<u64> {
         self.file.address_now(self.address, self.way.as_ref(), self.version)
     }
 

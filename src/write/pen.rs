@@ -205,6 +205,11 @@ pub fn link(name: &str, target: &Target<'_>, order: Option<u64>) -> Vec<u8> {
     .0
 }
 
+/// The elements themselves, which are few.
+pub fn compact(bytes: &[u8]) -> Vec<u8> {
+    Pen(vec![3, 0]).u16(bytes.len() as u16).put(bytes).0
+}
+
 /// Where the elements are if they are in one piece.
 pub fn flat(address: u64, bytes: u64) -> Vec<u8> {
     Pen(vec![3, 1]).u64(address).u64(bytes).0

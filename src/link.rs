@@ -87,6 +87,16 @@ fn is_group(header: &Header) -> Result<bool> {
     }
 }
 
+/// The link that a message is about.
+pub fn parse(store: &Store, message: &[u8]) -> Result<Link> {
+    Link::parse(store, message)
+}
+
+/// The name of the link that a message is about.
+pub fn name(message: &[u8]) -> Result<&[u8]> {
+    Link::head(&mut Cursor::new(message)).map(|(_, _, name)| name)
+}
+
 /// The link with this name, as the group has it or as [`text`] shows it.
 pub fn find(store: &Store, header: &Header, name: &[u8]) -> Result<Option<Target>> {
     let found = find_exactly(store, header, name)?;
@@ -137,7 +147,7 @@ fn find_exactly(store: &Store, header: &Header, name: &[u8]) -> Result<Option<Ta
 }
 
 /// Behind the hash of the name, a record has the identifier of the link.
-fn heap_id(record: &[u8]) -> Result<&[u8]> {
+pub fn heap_id(record: &[u8]) -> Result<&[u8]> {
     match record.get(4..) {
         Some(id) => Ok(id),
         None => damaged("the index of a group has impossible sizes"),
@@ -188,8 +198,8 @@ impl Info {
 }
 
 impl Link {
-    fn parse(store: &Store, message: &[u8]) -> Result<Self> {
-        let mut cursor = Cursor::new(message);
+    /// The kind of a link, when it was made, and its name.
+    fn head<'a>(cursor: &mut Cursor<'a>) -> Result<(u8, u64, &'a [u8])> {
         let (version, flags) = (cursor.u8()?, cursor.u8()?);
         if version != 1 {
             return unsupported(format!("version {version} of links is not known yet"));
@@ -198,7 +208,12 @@ impl Link {
         let order = if flags & 4 != 0 { cursor.u64()? } else { 0 };
         cursor.skip(if flags & 16 != 0 { 1 } else { 0 })?;
         let len = cursor.uint(1 << (flags & 3))?;
-        let name = cursor.take(usize::try_from(len).unwrap_or(usize::MAX))?.to_vec();
+        Ok((kind, order, cursor.take(usize::try_from(len).unwrap_or(usize::MAX))?))
+    }
+
+    fn parse(store: &Store, message: &[u8]) -> Result<Self> {
+        let mut cursor = Cursor::new(message);
+        let (kind, order, name) = Self::head(&mut cursor)?;
         let target = match kind {
             HARD => Target::Object(cursor.place(store.sizes)?),
             SOFT => {
@@ -213,7 +228,7 @@ impl Link {
             }
             kind => Target::Unknown(kind),
         };
-        Ok(Self { name, target, order })
+        Ok(Self { name: name.to_vec(), target, order })
     }
 }
 

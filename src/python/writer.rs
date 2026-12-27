@@ -3,12 +3,14 @@
 use std::path::PathBuf;
 
 use bolide_base::lock::Lock;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList};
+use pyo3::types::PyDict;
 
-use super::value::{Value, kind_of, known_kind};
-use crate::{Codec, Packing, Split, Type, Writer};
+use super::file::check_new;
+use super::how::{How, New, Place, axes, codec};
+use super::value::{Value, kind_of};
+use crate::Writer;
 
 /// A new HDF5 file. It gets its name when it is closed without an error. Until then, nobody sees anything of it, and a
 /// file that has this name already stays as it is.
@@ -35,6 +37,9 @@ impl PyWriter {
     #[pyo3(signature = (path, *, replace=false, threads=None))]
     fn new(path: PathBuf, replace: bool, threads: Option<usize>) -> PyResult<Self> {
         let path = std::path::absolute(path)?;
+        if !replace {
+            check_new(&path)?;
+        }
         let writer = Writer::create(&path, replace, threads)?;
         Ok(Self { path, writer: Lock::new(Some(writer)) })
     }
@@ -83,17 +88,9 @@ impl PyWriter {
             fill: fillvalue,
         };
         match (data, shape) {
-            (None, Some(shape)) => {
-                let Some(kind) = how.kind.clone() else {
-                    return Err(PyTypeError::new_err("a dataset without data needs a dtype"));
-                };
-                let packing = how.packing(kind, &shape)?;
-                self.with(py, |writer| writer.declare(name, &shape, &packing))?;
-            }
-            (data, shape) => {
-                let data = data.cloned().unwrap_or_else(|| py.None().into_bound(py));
-                self.put(name, &data, shape, &how, false)?;
-            }
+            (None, Some(shape)) => how.declare(self, py, name, &shape)?,
+            (Some(data), shape) => how.put(self, name, data, shape)?,
+            (None, None) => how.put(self, name, py.None().bind(py), None)?,
         }
         attrs.map_or(Ok(()), |attrs| self.set_attrs(name, attrs))
     }
@@ -117,12 +114,11 @@ impl PyWriter {
     ) -> PyResult<()> {
         let codec = codec(compression, level)?;
         let kind = dtype.map(kind_of).transpose()?;
-        let how = How { codec, chunks, shuffle, checksum, is_table: true, kind, most: None, fill: None };
-        self.put(name, data, None, &how, true)
+        How { codec, chunks, shuffle, checksum, is_table: true, kind, most: None, fill: None }.append(self, name, data)
     }
 
     fn __setitem__(&self, name: &str, data: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.put(name, data, None, &How::default(), false)
+        How::default().put(self, name, data, None)
     }
 
     /// Makes an empty group, unless there is one.
@@ -186,75 +182,6 @@ impl PyWriter {
     }
 }
 
-/// How somebody wants a dataset to be stored.
-#[derive(Default)]
-struct How<'py> {
-    codec: Option<Codec>,
-    chunks: Option<Bound<'py, PyAny>>,
-    shuffle: Option<bool>,
-    checksum: bool,
-    /// Whether a dict is a table, and not a group.
-    is_table: bool,
-    kind: Option<Type>,
-    most: Option<Vec<Option<usize>>>,
-    fill: Option<Bound<'py, PyAny>>,
-}
-
-impl How<'_> {
-    fn packing(&self, kind: Type, shape: &[usize]) -> PyResult<Packing> {
-        let split = match &self.chunks {
-            None => Split::IfNeeded,
-            Some(chunks) => match (chunks.cast::<PyBool>(), chunks.extract::<usize>()) {
-                (Ok(chunks), _) => {
-                    if chunks.is_true() {
-                        Split::Usual
-                    } else {
-                        Split::IfNeeded
-                    }
-                }
-                (_, Ok(rows)) => Split::Into(std::iter::once(rows).chain(shape.iter().skip(1).copied()).collect()),
-                _ => Split::Into(chunks.extract()?),
-            },
-        };
-        let fill = match &self.fill {
-            Some(fill) => Some(Value::like(fill, &kind)?.with(|data, _| kind.fill(data))?),
-            None => None,
-        };
-        let most = self.most.as_ref().map(|most| most.iter().map(|most| most.map(|most| most as u64)).collect());
-        let (codec, shuffle, checksum) = (self.codec, self.shuffle, self.checksum);
-        Ok(Packing { codec, split, shuffle, checksum, most, kind: Some(kind), fill })
-    }
-}
-
-/// A shape, which can be a single number. Its axes can be None where that means something.
-fn axes<T: for<'a, 'py> FromPyObject<'a, 'py, Error = PyErr>>(shape: &Bound<'_, PyAny>) -> PyResult<Vec<T>> {
-    match shape.extract::<T>() {
-        Ok(length) if !shape.is_none() => Ok(vec![length]),
-        _ => shape.try_iter()?.map(|length| length?.extract()).collect(),
-    }
-}
-
-fn codec(name: Option<&str>, level: Option<i32>) -> PyResult<Option<Codec>> {
-    let wrong = |most: i32| PyValueError::new_err(format!("the level goes from 0 to {most}"));
-    match name {
-        None if level.is_some() => Err(PyValueError::new_err("a level needs the name of a compression")),
-        None => Ok(None),
-        Some("gzip") => {
-            let level = u8::try_from(level.unwrap_or(4)).ok().filter(|&level| level <= 9);
-            Ok(Some(Codec::Gzip(level.ok_or_else(|| wrong(9))?)))
-        }
-        Some("zstd") => Ok(Some(Codec::Zstd(level.unwrap_or(3)))),
-        Some("lz4") if level.is_some() => Err(PyValueError::new_err("lz4 has no levels")),
-        Some("lz4") => Ok(Some(Codec::Lz4)),
-        Some("lzf") if level.is_some() => Err(PyValueError::new_err("lzf has no levels")),
-        Some("lzf") => Ok(Some(Codec::Lzf)),
-        Some(name) => {
-            let text = format!("there is no compression {name:?} for new files, only gzip, zstd, lz4 and lzf");
-            Err(PyValueError::new_err(text))
-        }
-    }
-}
-
 impl PyWriter {
     /// Python goes on while this works.
     fn with<T: Send>(&self, py: Python<'_>, work: impl FnOnce(&mut Writer) -> crate::Result<T> + Send) -> PyResult<T> {
@@ -262,44 +189,23 @@ impl PyWriter {
             .ok_or_else(|| PyValueError::new_err("this file is closed"))?
             .map_err(PyErr::from)
     }
+}
 
-    fn put(
-        &self,
-        name: &str,
-        data: &Bound<'_, PyAny>,
-        shape: Option<Vec<usize>>,
-        how: &How<'_>,
-        is_append: bool,
-    ) -> PyResult<()> {
-        let py = data.py();
-        if !how.is_table
-            && let Ok(parts) = data.cast::<PyDict>()
-        {
-            self.with(py, |writer| writer.group(name))?;
-            for (key, part) in parts {
-                let Ok(key) = key.extract::<String>() else {
-                    return Err(PyTypeError::new_err(format!("{key} is no name for a dataset")));
-                };
-                self.put(&format!("{name}/{key}"), &part, None, how, false)?;
-            }
-            return Ok(());
-        }
-        if is_append && data.cast::<PyList>().is_ok_and(|list| list.is_empty()) {
-            return Ok(());
-        }
-        let known = how.kind.clone().map_or_else(|| known_kind(data), |kind| Ok(Some(kind)))?;
-        let value = known.as_ref().map_or_else(|| Value::of(data), |kind| Value::like(data, kind))?;
-        let shape = shape.unwrap_or_else(|| value.shape().to_vec());
-        let kind = match known {
-            Some(kind) => kind,
-            None => value.with(|data, _| data.kind(is_append || how.most.is_some()))?,
-        };
-        let packing = how.packing(kind, &shape)?;
-        self.with(py, |writer| {
-            value.with(|data, _| match is_append {
-                true => writer.append(name, data, &shape, &packing),
-                false => writer.write(name, data, &shape, &packing),
-            })
+impl Place for PyWriter {
+    const HAS_LONG_TEXTS: bool = false;
+
+    fn group(&self, py: Python<'_>, name: &str) -> PyResult<()> {
+        self.with(py, |writer| writer.group(name))
+    }
+
+    fn dataset(&self, py: Python<'_>, name: &str, new: &New<'_>) -> PyResult<()> {
+        let New { value, shape, packing, is_append } = new;
+        self.with(py, |writer| match value {
+            Some(value) => value.with(|data, _| match is_append {
+                true => writer.append(name, data, shape, packing),
+                false => writer.write(name, data, shape, packing),
+            }),
+            None => writer.declare(name, shape, packing),
         })
     }
 }
