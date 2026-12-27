@@ -84,6 +84,19 @@ pub fn select<'py>(key: &Bound<'py, PyAny>, lengths: &[u64]) -> PyResult<Selecti
     Ok(Selection { requests: vec![Request::new(axes)], shape, fields })
 }
 
+/// Whether an index is a mask with several axes, such as `dataset[...] > 5` for an image.
+pub fn has_wide_mask(key: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let is_plain = key.is_exact_instance_of::<PyInt>()
+        || key.is_instance_of::<PySlice>()
+        || key.is_instance_of::<PyTuple>()
+        || key.is_instance_of::<PyList>()
+        || key.is_instance_of::<PyString>();
+    if is_plain || !key.getattr_opt("ndim")?.is_some_and(|axes| axes.extract::<usize>().is_ok_and(|axes| axes > 1)) {
+        return Ok(false);
+    }
+    Ok(super::give::dtype_of(&key.getattr("dtype")?).is_ok_and(|dtype| dtype == DType::Bool))
+}
+
 /// A whole number, or None if it is something else.
 fn whole(pick: &Bound<'_, PyAny>) -> PyResult<Option<i64>> {
     // Nearly all of them are plain numbers, and a list can have very many.

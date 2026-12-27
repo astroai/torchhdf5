@@ -41,13 +41,29 @@ pub fn dtype_of(object: &Bound<'_, PyAny>) -> PyResult<DType> {
     } else {
         object.str()?.extract()?
     };
-    let name = name.rsplit('.').next().unwrap_or_default();
-    let name = match name {
+    let name = match name.rsplit('.').next().unwrap_or_default() {
         "float" => "float64",
         "int" => "int64",
         "complex" => "complex128",
         "half" => "float16",
-        name => name,
+        // The short names of NumPy. The numbers in memory are always in the order of the machine.
+        name => match name.trim_start_matches(['<', '=', '|']) {
+            "?" | "b1" => "bool",
+            "i1" => "int8",
+            "u1" => "uint8",
+            "i2" => "int16",
+            "u2" => "uint16",
+            "i4" => "int32",
+            "u4" => "uint32",
+            "i8" => "int64",
+            "u8" => "uint64",
+            "e" | "f2" => "float16",
+            "f" | "f4" => "float32",
+            "d" | "f8" => "float64",
+            "c8" => "complex64",
+            "c16" => "complex128",
+            name => name,
+        },
     };
     DType::named(name).ok_or_else(|| PyTypeError::new_err(format!("there is no type of numbers {name:?}")))
 }

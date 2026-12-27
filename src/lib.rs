@@ -47,4 +47,4 @@ pub use space::Space;
 pub use store::{Place, Remote};
 pub use values::{Part, Pointer, Texts, Values, load_many, load_many_into};
 pub use virtuals::boxes;
-pub use write::{Codec, Data, Packing, Split, Writer};
+pub use write::{Codec, Data, Field, Packing, Split, Type, Writer};

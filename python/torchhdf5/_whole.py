@@ -22,7 +22,7 @@ def load(path, library="torch", *, group=None, threads=None, **options):
     dataset. `library` and `options` are those of `File`, such as `device="cuda"`.
     `file.load()` and `file["group"].load()` do the same for open files, without a look at what `save` has noted.
     """
-    with File(path, library, **options) as file:
+    with File(path, library=library, **options) as file:
         return read_all(file, (group or "").strip("/"), threads)
 
 

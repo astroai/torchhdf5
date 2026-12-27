@@ -278,13 +278,13 @@ def compare(path, seed=0, against=None, **options):
         theirs = h5py.File(against or path, "r")
     except Exception as error:
         try:
-            h5.File(path, "numpy", **options)
+            h5.File(path, library="numpy", **options)
         except Exception:
             return []
         return [f"h5py says {error}, and we open it"]
     with theirs:
         try:
-            ours = h5.File(path, "numpy", **options)
+            ours = h5.File(path, library="numpy", **options)
         except Exception as error:
             return [f"{type(error).__name__}: {error}, and h5py opens it"]
         try:

@@ -20,7 +20,10 @@ def read_all(source):
     """Reads whatever is there. Other exceptions than these are faults of the library."""
     expected = (OSError, ValueError, TypeError, NotImplementedError, MemoryError, KeyError, IndexError)
     try:
-        objects = [("/", file := h5.File(source, "numpy", other_files="never", while_written=True)), *file.walk()]
+        objects = [
+            ("/", file := h5.File(source, library="numpy", other_files="never", while_written=True)),
+            *file.walk(),
+        ]
     except expected:
         return 0
     count = 0

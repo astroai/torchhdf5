@@ -2,27 +2,32 @@
 
 mod give;
 mod goal;
+mod links;
 mod mix;
 mod select;
+mod value;
 mod windows;
 mod writer;
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use bolide_base::DType;
+use bolide_base::lock::Lock;
 use bolide_base::python::{Library, View};
 use bolide_base::{recent, steady};
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyIterator, PyList, PySlice, PyString, PyTuple};
+use pyo3::types::{IntoPyDict, PyBytes, PyDict, PyIterator, PyList, PySlice, PyString, PyTuple};
 
-use crate::columns::Item;
+use crate::columns::{Column, Item};
 use crate::error::Error;
-use crate::file::Found;
+use crate::file::{Again, Found};
+use crate::filters::Filter;
 use crate::join::{Piece, for_files};
 use crate::store::{Place, Remote, Store};
 use crate::values::{Part, Pointer, load_many_into};
@@ -30,7 +35,8 @@ use crate::virtuals::boxes;
 use crate::{Ask, Attributes, Dataset, File, Group, Object, Options, Others, Request, Target, load_many, whole};
 use give::{give, plain};
 use goal::{Delivery, Goal};
-use select::{Selection, crops, ranges, select};
+use links::{ExternalLink, HardLink, SoftLink};
+use select::{Selection, crops, has_wide_mask, ranges, select};
 
 /// Adds everything to a module.
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -40,6 +46,9 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyDataset>()?;
     module.add_class::<PyAttributes>()?;
     module.add_class::<Reference>()?;
+    module.add_class::<HardLink>()?;
+    module.add_class::<SoftLink>()?;
+    module.add_class::<ExternalLink>()?;
     module.add_class::<windows::Windows>()?;
     module.add_class::<writer::PyWriter>()?;
     module.add_function(wrap_pyfunction!(keep_unpacked, module)?)?;
@@ -49,7 +58,9 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_load_files, module)?)?;
     module.add_function(wrap_pyfunction!(_shuffle, module)?)?;
     module.add_function(wrap_pyfunction!(_steadily, module)?)?;
-    module.add_function(wrap_pyfunction!(_open, module)?)
+    module.add_function(wrap_pyfunction!(_open, module)?)?;
+    module.add_function(wrap_pyfunction!(_astype, module)?)?;
+    module.add_function(wrap_pyfunction!(is_hdf5, module)?)
 }
 
 /// How a file was opened, so that another process can open it again.
@@ -183,13 +194,14 @@ struct PyGroup {
 /// An HDF5 file that is open for reading.
 ///
 /// `source` is a path, an address such as "s3://bucket/data.h5", the bytes of a file, or an object that is open for
-/// reading. `library` says what tensors are made: "torch", "jax", "numpy", or None for arrays that any library can take.
+/// reading. `mode` is "r". `library` says what tensors are made: "torch", "jax", "numpy", or None for arrays that any library can take.
 /// `device` is where those of PyTorch are, such as "cuda".
 ///
 /// With `cache`, decoded chunks stay in memory for whoever wants another part of them. `keep_unpacked` says how many bytes
 /// those of all files may take. `other_files` says which files this one may lead to:
 /// those in its "folder", those "anywhere", or "never" any. With `fill_missing`, data in files that are missing has the
 /// fill value, and otherwise it is an error. With `while_written`, a file that another program is writing can be read.
+/// h5py calls this `swmr`, which works as well. Its other choices, such as `rdcc_nbytes`, change nothing here.
 #[pyclass(name = "File", module = "torchhdf5", frozen, extends = PyGroup)]
 struct PyFile;
 
@@ -202,17 +214,22 @@ impl PyFile {
 #[pymethods]
 impl PyFile {
     #[new]
-    #[pyo3(signature = (source, library=Library::PyTorch, *, device=None, cache=true, other_files="folder",
-                        fill_missing=false, while_written=false))]
+    #[pyo3(signature = (source, mode="r", library=Library::PyTorch, *, device=None, cache=true, other_files="folder",
+                        fill_missing=false, while_written=false, **options))]
+    #[expect(clippy::too_many_arguments)]
     fn new(
         source: Bound<'_, PyAny>,
+        mode: &str,
         library: Library,
         device: Option<Bound<'_, PyAny>>,
         #[pyo3(from_py_with = is_true)] cache: bool,
         other_files: &str,
         fill_missing: bool,
         while_written: bool,
+        options: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyClassInitializer<PyFile>> {
+        check_mode(mode)?;
+        let while_written = while_written || options.map_or(Ok(false), of_h5py)?;
         let goal = Goal::new(library, device)?;
         let options = Options { cache, others: others_of(other_files)?, fill_missing, while_written };
         let file = open_file(&source, &options)?;
@@ -220,6 +237,21 @@ impl PyFile {
         let home = Arc::new(Home { source: source.unbind(), goal, options, file });
         Ok(PyFile::of(PyGroup { home, group, way: Way::Name("/".into()) }))
     }
+
+    /// The path, or None if the file is only in memory.
+    #[getter]
+    fn filename(this: PyRef<'_, Self>) -> Option<String> {
+        this.as_super().home.file.path().map(|path| path.to_string_lossy().into_owned())
+    }
+
+    /// "r", because this file is open for reading.
+    #[getter]
+    fn mode(&self) -> &str {
+        "r"
+    }
+
+    /// Does nothing: a file that is open for reading has nothing to write.
+    fn flush(&self) {}
 
     /// Does nothing: a file has nothing to finish, and closes when neither it nor any of its datasets is used any more.
     fn close(&self) {}
@@ -229,6 +261,54 @@ impl PyFile {
     }
 
     fn __exit__(&self, _kind: Py<PyAny>, _error: Py<PyAny>, _trace: Py<PyAny>) {}
+}
+
+fn check_mode(mode: &str) -> PyResult<()> {
+    match mode {
+        "r" => Ok(()),
+        "torch" | "jax" | "numpy" => {
+            Err(PyValueError::new_err(format!("{mode:?} is no mode. File(path, library={mode:?}) makes such tensors")))
+        }
+        _ => Err(PyValueError::new_err(format!("mode is \"r\", not {mode:?}"))),
+    }
+}
+
+/// The choices of h5py that say how it works, and not what comes out. The answer is whether another program may be
+/// writing the file.
+fn of_h5py(options: &Bound<'_, PyDict>) -> PyResult<bool> {
+    const TUNING: [&str; 15] = [
+        "libver",
+        "rdcc_nslots",
+        "rdcc_nbytes",
+        "rdcc_w0",
+        "locking",
+        "track_order",
+        "track_times",
+        "page_buf_size",
+        "min_meta_keep",
+        "min_raw_keep",
+        "alignment_threshold",
+        "alignment_interval",
+        "meta_block_size",
+        "userblock_size",
+        "driver",
+    ];
+    let mut while_written = false;
+    for (name, value) in options {
+        let name: String = name.extract()?;
+        match &name[..] {
+            "swmr" => while_written = value.is_truthy()?,
+            name if TUNING.contains(&name) => {}
+            _ => return Err(PyTypeError::new_err(format!("File has no argument {name:?}"))),
+        }
+    }
+    Ok(while_written)
+}
+
+/// Whether there is an HDF5 file at a path. Nothing else about it is looked at.
+#[pyfunction]
+fn is_hdf5(py: Python<'_>, path: PathBuf) -> bool {
+    py.detach(|| crate::store::has_signature(&path))
 }
 
 /// Whether an object counts as true, as with `if` in Python.
@@ -261,11 +341,11 @@ fn _shuffle(py: Python<'_>, numbers: PyBuffer<i64>, seed: u64) -> PyResult<()> {
 /// another program writes to one of them meanwhile, `work` is called again.
 #[pyfunction]
 fn _steadily(py: Python<'_>, sources: Vec<Bound<'_, PyAny>>, work: Py<PyAny>) -> PyResult<Py<PyAny>> {
-    let mut stores = vec![];
+    let datasets: Vec<Dataset> =
+        sources.iter().filter_map(|source| Some(source.cast::<PyDataset>().ok()?.get().now())).collect();
+    let mut stores: Vec<&Store> = datasets.iter().flat_map(Dataset::stores).collect();
     for source in &sources {
-        if let Ok(dataset) = source.cast::<PyDataset>() {
-            stores.extend(dataset.get().dataset.stores());
-        } else if let Ok(group) = source.cast::<PyGroup>() {
+        if let Ok(group) = source.cast::<PyGroup>() {
             stores.push(&group.get().group.file.store);
         }
     }
@@ -345,9 +425,9 @@ fn _open(source: Bound<'_, PyAny>, aim: Aim<'_>, options: Choices, way: Bound<'_
 }
 
 /// What to call to get an object again in another process.
-type Again<'py> = (Bound<'py, PyAny>, Bound<'py, PyTuple>);
+type Reopen<'py> = (Bound<'py, PyAny>, Bound<'py, PyTuple>);
 
-fn reduce<'py>(py: Python<'py>, home: &Home, file: &Arc<File>, way: &Way) -> PyResult<Again<'py>> {
+fn reduce<'py>(py: Python<'py>, home: &Home, file: &Arc<File>, way: &Way) -> PyResult<Reopen<'py>> {
     let aim = home.goal.names(py)?;
     let module = py.import("torchhdf5._native")?;
     let choices = choices(&home.options);
@@ -364,10 +444,39 @@ fn reduce<'py>(py: Python<'py>, home: &Home, file: &Arc<File>, way: &Way) -> PyR
     Ok((module.getattr("_open")?, (home.source.clone_ref(py), aim, choices, way).into_pyobject(py)?))
 }
 
+impl Home {
+    /// The file itself.
+    fn open(self: &Arc<Self>, py: Python<'_>) -> PyResult<Py<PyFile>> {
+        let group = PyGroup { home: self.clone(), group: self.file.root(), way: Way::Name("/".into()) };
+        Py::new(py, PyFile::of(group))
+    }
+}
+
+/// The group of what a name has led to.
+fn parent(py: Python<'_>, home: &Arc<Home>, way: &Way) -> PyResult<Py<PyAny>> {
+    let Some(name) = way.name() else {
+        return Err(PyValueError::new_err("only what a name leads to is in a group"));
+    };
+    match name.trim_end_matches('/').rsplit_once('/') {
+        None | Some(("", _)) => Ok(home.open(py)?.into_any()),
+        Some((path, _)) => {
+            let object = py.detach(|| home.file.root().get(path))?;
+            let object = object.ok_or_else(|| PyKeyError::new_err(path.to_string()))?;
+            wrap(py, home.clone(), object, Way::Name(path.into()))
+        }
+    }
+}
+
+/// The same dataset with another type of its tensors, in another process.
+#[pyfunction]
+fn _astype(dataset: &Bound<'_, PyDataset>, dtype: &str) -> PyResult<PyDataset> {
+    dataset.get().astype(PyString::new(dataset.py(), dtype).as_any())
+}
+
 fn wrap(py: Python<'_>, home: Arc<Home>, object: Object, way: Way) -> PyResult<Py<PyAny>> {
     match object {
         Object::Group(group) => Ok(Py::new(py, PyGroup { home, group, way })?.into_any()),
-        Object::Dataset(dataset) => Ok(Py::new(py, PyDataset { home, dataset, way })?.into_any()),
+        Object::Dataset(dataset) => Ok(Py::new(py, PyDataset::new(home, dataset, way))?.into_any()),
         Object::Datatype => {
             Err(PyTypeError::new_err("this is a datatype with a name, which has no data. Datasets of this type have"))
         }
@@ -385,6 +494,18 @@ impl PyGroup {
     #[getter]
     fn attrs(&self) -> PyAttributes {
         PyAttributes { home: self.home.clone(), attributes: self.group.attributes() }
+    }
+
+    /// The file that it is in.
+    #[getter]
+    fn file(&self, py: Python<'_>) -> PyResult<Py<PyFile>> {
+        self.home.open(py)
+    }
+
+    /// The group that it is in. For the first group of a file, that is this one itself.
+    #[getter]
+    fn parent(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        parent(py, &self.home, &self.way)
     }
 
     /// The names of what is in it.
@@ -413,10 +534,21 @@ impl PyGroup {
         }
     }
 
-    #[pyo3(signature = (path, default=None))]
-    fn get(&self, py: Python<'_>, path: &str, default: Option<Py<PyAny>>) -> PyResult<Option<Py<PyAny>>> {
-        match py.detach(|| self.group.get(path))? {
-            Some(object) => Ok(Some(wrap(py, self.home.clone(), object, self.way.join(path))?)),
+    /// The same, or `default` if there is nothing. With `getclass`, it is the class of the object. With `getlink`, it is
+    /// how the name leads there: `HardLink`, `SoftLink` or `ExternalLink`.
+    #[pyo3(signature = (path, default=None, getclass=false, getlink=false))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        path: &str,
+        default: Option<Bound<'py, PyAny>>,
+        getclass: bool,
+        getlink: bool,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let found = if getlink { self.link(py, path)? } else { self.find(py, path)? };
+        match found {
+            Some(found) if getclass => Ok(Some(found.get_type().into_any())),
+            Some(found) => Ok(Some(found)),
             None => Ok(default),
         }
     }
@@ -431,6 +563,35 @@ impl PyGroup {
 
     fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
         PyList::new(py, self.keys(py)?)?.try_iter()
+    }
+
+    /// A group is something, also if there is nothing in it.
+    fn __bool__(&self) -> bool {
+        true
+    }
+
+    /// Calls a function with the path of everything below this group, until it returns something else than None, which is
+    /// the answer. A group comes before what is in it, and otherwise the names are in order. See `walk` for the rest.
+    fn visit<'py>(&self, py: Python<'py>, work: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        for (path, _) in self.in_order(py)? {
+            let answer = work.call1((path,))?;
+            if !answer.is_none() {
+                return Ok(Some(answer));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The same for a function that also gets the group or the dataset itself.
+    fn visititems<'py>(&self, py: Python<'py>, work: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        for (path, object) in self.in_order(py)? {
+            let way = self.way.join(&path);
+            let answer = work.call1((path, wrap(py, self.home.clone(), object, way)?))?;
+            if !answer.is_none() {
+                return Ok(Some(answer));
+            }
+        }
+        Ok(None)
     }
 
     /// Where the links that lead elsewhere lead: a path for each of their names, or a file and a path in it.
@@ -512,7 +673,7 @@ impl PyGroup {
         Ok(PyGroup { home: Arc::new(home), group: self.group.clone(), way: self.way.clone() })
     }
 
-    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Again<'py>> {
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Reopen<'py>> {
         reduce(py, &self.home, &self.group.file, &self.way)
     }
 
@@ -881,7 +1042,7 @@ fn join_all(
         match (source.cast::<PyDataset>(), &label) {
             (Ok(dataset), None) => {
                 home.get_or_insert_with(|| dataset.get().home.clone());
-                pieces.push(Piece::Open(dataset.get().dataset.clone()));
+                pieces.push(Piece::Open(dataset.get().now()));
             }
             (Err(_), Some(name)) => match source.extract::<PathBuf>() {
                 Ok(path) if !path.to_string_lossy().contains("://") => {
@@ -901,10 +1062,35 @@ fn join_all(
     let dataset = py.detach(|| Dataset::join(pieces))?;
     let home = home.unwrap_or_else(|| Arc::new(Home { source: py.None(), goal, options, file: dataset.file.clone() }));
     let sources = sources.iter().map(|source| source.clone().unbind()).collect();
-    Ok(PyDataset { home, dataset, way: Way::Joined(Arc::new((sources, name))) })
+    Ok(PyDataset::new(home, dataset, Way::Joined(Arc::new((sources, name)))))
 }
 
 impl PyGroup {
+    /// What is below this group: each group before what is in it, and otherwise by name.
+    fn in_order(&self, py: Python<'_>) -> PyResult<Vec<(String, Object)>> {
+        let (mut found, others) = py.detach(|| self.group.walk_all())?;
+        found.retain(|(_, object)| !matches!(object, Object::Datatype));
+        // A dataset with several names comes with the first one of them in this order.
+        let mut first: HashMap<u64, String> = HashMap::new();
+        for Again { path, address, .. } in others {
+            match first.entry(address) {
+                Entry::Occupied(mut known) if path.split('/').lt(known.get().split('/')) => _ = known.insert(path),
+                Entry::Occupied(_) => {}
+                Entry::Vacant(place) => _ = place.insert(path),
+            }
+        }
+        for (path, object) in &mut found {
+            if let Object::Dataset(dataset) = object
+                && let Some(other) = first.remove(&dataset.about.address)
+                && other.split('/').lt(path.split('/'))
+            {
+                *path = other;
+            }
+        }
+        found.sort_by(|(one, _), (other, _)| one.split('/').cmp(other.split('/')));
+        Ok(found.into_iter().map(|(path, object)| (path.clone(), self.group.named(&path, object))).collect())
+    }
+
     fn want(&self, path: Option<String>) -> Wanted {
         Wanted { home: self.home.clone(), group: self.group.clone(), path, place: None }
     }
@@ -957,7 +1143,24 @@ impl PyGroup {
     }
 
     fn item(&self, py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
-        self.get(py, path, None)?.ok_or_else(|| PyKeyError::new_err(path.to_string()))
+        Ok(self.find(py, path)?.ok_or_else(|| PyKeyError::new_err(path.to_string()))?.unbind())
+    }
+
+    fn find<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let object = py.detach(|| self.group.get(path))?;
+        object.map(|object| Ok(wrap(py, self.home.clone(), object, self.way.join(path))?.into_bound(py))).transpose()
+    }
+
+    /// The link with this path. The names in front of the last one lead to its group.
+    fn link<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
+        match py.detach(|| self.group.target(path))? {
+            None => Ok(None),
+            Some(Target::Object(_) | Target::Unknown(_)) => Ok(Some(Bound::new(py, HardLink)?.into_any())),
+            Some(Target::Path(path)) => Ok(Some(Bound::new(py, SoftLink { path })?.into_any())),
+            Some(Target::Other { file: filename, path }) => {
+                Ok(Some(Bound::new(py, ExternalLink { filename, path })?.into_any()))
+            }
+        }
     }
 }
 
@@ -1085,8 +1288,13 @@ impl Reference {
 #[pyclass(name = "Dataset", module = "torchhdf5", frozen)]
 struct PyDataset {
     home: Arc<Home>,
-    dataset: crate::Dataset,
+    /// As it was when somebody opened it.
+    dataset: Dataset,
+    /// As it was at the last `refresh`.
+    newer: Lock<Option<Dataset>>,
     way: Way,
+    /// The type of its tensors, if somebody has asked for another one than that of the file.
+    dtype: Option<DType>,
 }
 
 #[pymethods]
@@ -1099,46 +1307,61 @@ impl PyDataset {
 
     #[getter]
     fn attrs(&self) -> PyAttributes {
-        PyAttributes { home: self.home.clone(), attributes: self.dataset.attributes() }
+        PyAttributes { home: self.home.clone(), attributes: self.now().attributes() }
     }
 
     /// The length of each axis. It is None if the file says that the dataset has no elements at all, not even one.
     #[getter]
     fn shape<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
-        let space = &self.dataset.about.space;
+        let about = self.now().about;
+        let space = &about.space;
         if space.is_null { Ok(None) } else { PyTuple::new(py, &space.shape).map(Some) }
     }
 
     /// How long each axis can get, or None if there is no limit.
     #[getter]
     fn maxshape<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
-        let space = &self.dataset.about.space;
+        let about = self.now().about;
+        let space = &about.space;
         if space.is_null { Ok(None) } else { PyTuple::new(py, &space.most).map(Some) }
+    }
+
+    /// The file that it is in.
+    #[getter]
+    fn file(&self, py: Python<'_>) -> PyResult<Py<PyFile>> {
+        self.home.open(py)
+    }
+
+    /// The group that it is in.
+    #[getter]
+    fn parent(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        parent(py, &self.home, &self.way)
     }
 
     #[getter]
     fn ndim(&self) -> usize {
-        self.dataset.about.shape().len()
+        self.now().about.shape().len()
     }
 
     /// How many elements it has.
     #[getter]
     fn size(&self) -> u64 {
-        self.dataset.about.space.count()
+        self.now().about.space.count()
     }
 
     /// How many bytes the elements take in memory.
     #[getter]
     fn nbytes(&self) -> u64 {
-        self.size() * self.dataset.about.datatype.size as u64
+        self.size() * self.now().about.datatype.size as u64
     }
 
     /// The type of the tensors that it makes, as their library has it. For elements with several parts, it is a dict.
     #[getter]
     fn dtype<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let columns = &self.dataset.about.columns;
+        let about = self.now().about;
+        let columns = &about.columns;
         let one = |item: &Item| match item {
-            Item::Number(number) => match number.dtype() {
+            Item::Number(number) => match self.dtype.map_or_else(|| number.dtype(), Ok) {
                 Ok(dtype) => give::dtype(py, dtype, self.home.goal.library),
                 Err(_) => Ok(PyString::new(py, &format!("{} bytes", number.bytes())).into_any()),
             },
@@ -1152,44 +1375,75 @@ impl PyDataset {
     /// The shape of the pieces in which the file has it, or None if it is in one piece.
     #[getter]
     fn chunks<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
-        self.dataset.about.chunks().map(|shape| PyTuple::new(py, shape)).transpose()
+        self.now().about.chunks().map(|shape| PyTuple::new(py, shape)).transpose()
     }
 
     /// How many rows it has of each dataset, if `join` has made it of several. Otherwise it is None.
     #[getter]
     fn parts(&self) -> Option<Vec<u64>> {
-        self.dataset.lengths()
+        self.now().lengths()
     }
 
     /// All rows in pieces of about so many, which begin and end where chunks do.
     fn _spans(&self, rows: u64) -> Vec<(u64, u64)> {
-        self.dataset.spans(rows).into_iter().map(|span| (span.start, span.end)).collect()
+        self.now().spans(rows).into_iter().map(|span| (span.start, span.end)).collect()
     }
 
     /// The filters of the chunks, each with its parameters.
     #[getter]
     fn filters(&self) -> Vec<(String, Vec<u32>)> {
-        self.dataset.about.pipeline.0.iter().map(|filter| (filter.title(), filter.params.clone())).collect()
+        self.now().about.pipeline.0.iter().map(|filter| (filter.title(), filter.params.clone())).collect()
+    }
+
+    /// The name of the filter that makes the chunks smaller, such as "gzip", or None.
+    #[getter]
+    fn compression(&self) -> Option<String> {
+        self.codec().map(|filter| filter.title())
+    }
+
+    /// The level of "gzip", or the parameters of another filter that makes the chunks smaller. None if it has none.
+    #[getter]
+    fn compression_opts<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let Some(filter) = self.codec() else { return Ok(None) };
+        Ok(match (&filter.title()[..], &filter.params[..]) {
+            ("lzf", _) | (_, []) => None,
+            (_, [one]) => Some(one.into_pyobject(py)?.into_any()),
+            (_, all) => Some(PyTuple::new(py, all)?.into_any()),
+        })
+    }
+
+    /// Whether the bytes of the numbers are sorted before they are compressed.
+    #[getter]
+    fn shuffle(&self) -> bool {
+        self.has_filter("shuffle")
+    }
+
+    /// Whether each chunk has a checksum.
+    #[getter]
+    fn fletcher32(&self) -> bool {
+        self.has_filter("fletcher32")
+    }
+
+    /// The value of elements that nobody has written, as a plain value of Python.
+    #[getter]
+    fn fillvalue(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let dataset = self.now();
+        let parts = py.detach(|| dataset.fill_value())?;
+        let refer = |pointer| Reference::new(&self.home, &dataset.file, pointer);
+        Ok(plain(py, parts, &refer)?.unbind())
     }
 
     /// The names of the parts of an element. It is empty if an element is one number, text or list.
     #[getter]
     fn fields(&self) -> Vec<String> {
-        let mut fields: Vec<String> = vec![];
-        for column in &self.dataset.about.columns {
-            if let Some(first) = column.names.first()
-                && fields.last() != Some(first)
-            {
-                fields.push(first.clone());
-            }
-        }
-        fields
+        names_of(&self.now().about.columns)
     }
 
     /// What the numbers mean, if they have names in the file.
     #[getter]
     fn labels<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let columns = &self.dataset.about.columns;
+        let about = self.now().about;
+        let columns = &about.columns;
         let one = |labels: &[(String, i64)]| {
             let dict = PyDict::new(py);
             labels.iter().try_for_each(|(name, number)| dict.set_item(name, number))?;
@@ -1201,25 +1455,102 @@ impl PyDataset {
     /// Whether its elements are in other datasets.
     #[getter]
     fn is_virtual(&self) -> bool {
-        self.dataset.about.is_virtual()
+        self.now().about.is_virtual()
     }
 
     fn __len__(&self) -> PyResult<usize> {
-        match self.dataset.about.shape().first() {
+        match self.now().about.shape().first() {
             Some(&length) => Ok(length as usize),
             None => Err(PyTypeError::new_err("a dataset without axes has no length")),
         }
     }
 
-    fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let selection = select(key, self.dataset.about.shape())?;
-        self.load(py, selection, None, None, None)
+    /// The same as `len(dataset)`.
+    fn len(&self) -> PyResult<usize> {
+        self.__len__()
+    }
+
+    /// A dataset is something, also if it has no elements.
+    fn __bool__(&self) -> bool {
+        true
+    }
+
+    /// The same dataset, but its tensors have this type. `read` says what happens to the numbers.
+    fn astype(&self, dtype: &Bound<'_, PyAny>) -> PyResult<PyDataset> {
+        let dtype = Some(give::dtype_of(dtype)?);
+        Ok(PyDataset { dtype, ..PyDataset::new(self.home.clone(), self.now(), self.way.clone()) })
+    }
+
+    /// The dataset itself, because text always comes as `str`. Bytes that are no UTF-8 are in it as Python's
+    /// "surrogateescape" has them.
+    #[pyo3(signature = (encoding=None, errors="strict"))]
+    fn asstr<'py>(slf: Bound<'py, Self>, encoding: Option<&str>, errors: &str) -> PyResult<Bound<'py, Self>> {
+        let _ = errors;
+        let is_text = |column: &Column| matches!(column.item, Item::Text(_) | Item::LongText);
+        if !slf.get().now().about.columns.iter().all(is_text) {
+            return Err(PyTypeError::new_err("this dataset has no text"));
+        }
+        if let Some(encoding) = encoding
+            && !matches!(&encoding.to_ascii_lowercase()[..], "utf-8" | "utf8" | "ascii")
+        {
+            return Err(PyValueError::new_err(format!("text comes as UTF-8, not as {encoding}")));
+        }
+        Ok(slf)
+    }
+
+    /// Looks at the file again. If another program has made the dataset longer meanwhile, `shape` says so from now on.
+    fn refresh(&self, py: Python<'_>) -> PyResult<()> {
+        let new = py.detach(|| self.now().refreshed())?;
+        *self.newer.lock() = Some(new);
+        Ok(())
+    }
+
+    /// Does nothing: a file that is open for reading has nothing to write.
+    fn flush(&self) {}
+
+    /// Reads into an array or a tensor. `source_sel` is an index for the dataset, and `dest_sel` one for `dest`.
+    #[pyo3(signature = (dest, source_sel=None, dest_sel=None))]
+    fn read_direct(
+        slf: &Bound<'_, Self>,
+        dest: &Bound<'_, PyAny>,
+        source_sel: Option<&Bound<'_, PyAny>>,
+        dest_sel: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let part = dest_sel.map(|part| dest.get_item(part)).transpose()?;
+        Self::read(slf, source_sel, None, Some(part.as_ref().unwrap_or(dest)), None).map(|_| ())
+    }
+
+    /// The parts of the dataset that are packed together: an index for each chunk, or for each one that `sel` touches.
+    #[pyo3(signature = (sel=None))]
+    fn iter_chunks<'py>(slf: &Bound<'py, Self>, sel: Option<&Bound<'py, PyAny>>) -> PyResult<Bound<'py, PyAny>> {
+        slf.py().import("torchhdf5._samples")?.call_method1("chunks", (slf, sel))
+    }
+
+    /// The names of the axes, and the datasets that say what is where along them. See `Axes`.
+    #[getter]
+    fn dims<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        slf.py().import("torchhdf5._axes")?.getattr("Axes")?.call1((slf,))
+    }
+
+    /// For `torch.from_dlpack` and others: all of it, as a tensor.
+    #[pyo3(signature = (**options))]
+    fn __dlpack__(slf: &Bound<'_, Self>, options: Option<&Bound<'_, PyDict>>) -> PyResult<Py<PyAny>> {
+        let whole = Self::read(slf, None, None, None, None)?;
+        Ok(whole.bind(slf.py()).call_method("__dlpack__", (), options)?.unbind())
+    }
+
+    fn __dlpack_device__(&self, py: Python<'_>) -> PyResult<(i32, i32)> {
+        self.home.goal.dlpack_device(py)
+    }
+
+    fn __getitem__(slf: &Bound<'_, Self>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        Self::read(slf, Some(key), None, None, None)
     }
 
     /// A sample for each of these numbers, for a `DataLoader` of PyTorch. All of them are read at once.
-    fn __getitems__(&self, py: Python<'_>, numbers: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let batch = self.__getitem__(py, numbers)?;
-        Ok(py.import("torchhdf5._samples")?.call_method1("split", (batch,))?.unbind())
+    fn __getitems__(slf: &Bound<'_, Self>, numbers: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let batch = Self::__getitem__(slf, numbers)?;
+        Ok(slf.py().import("torchhdf5._samples")?.call_method1("split", (batch,))?.unbind())
     }
 
     fn __iter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
@@ -1233,18 +1564,25 @@ impl PyDataset {
     /// many as there are processors.
     #[pyo3(signature = (key=None, *, dtype=None, out=None, threads=None))]
     fn read(
-        &self,
-        py: Python<'_>,
+        slf: &Bound<'_, Self>,
         key: Option<&Bound<'_, PyAny>>,
         dtype: Option<&Bound<'_, PyAny>>,
         out: Option<&Bound<'_, PyAny>>,
         threads: Option<usize>,
     ) -> PyResult<Py<PyAny>> {
-        let selection = match key {
-            Some(key) => select(key, self.dataset.about.shape())?,
-            None => select(PyTuple::empty(py).as_any(), self.dataset.about.shape())?,
-        };
-        self.load(py, selection, dtype.map(give::dtype_of).transpose()?, out, threads)
+        let (py, dataset) = (slf.py(), slf.get().now());
+        let everything = PyTuple::empty(py);
+        let key = key.unwrap_or(everything.as_any());
+        if has_wide_mask(key)? {
+            if out.is_some() {
+                return Err(PyTypeError::new_err("a mask for several axes cannot read into a tensor"));
+            }
+            let choices = [("dtype", dtype.cloned().into_pyobject(py)?), ("threads", threads.into_pyobject(py)?)];
+            let choices = choices.into_py_dict(py)?;
+            return Ok(py.import("torchhdf5._samples")?.call_method("masked", (slf, key), Some(&choices))?.unbind());
+        }
+        let selection = select(key, dataset.about.shape())?;
+        slf.get().load(py, &dataset, selection, dtype.map(give::dtype_of).transpose()?, out, threads)
     }
 
     /// Many boxes of the same shape, for example random crops of images, as one tensor with a new first axis.
@@ -1268,9 +1606,10 @@ impl PyDataset {
         out: Option<&Bound<'_, PyAny>>,
         threads: Option<usize>,
     ) -> PyResult<Py<PyAny>> {
-        let mut selection = crops(starts, &shape, self.dataset.about.shape())?;
+        let dataset = self.now();
+        let mut selection = crops(starts, &shape, dataset.about.shape())?;
         selection.fields.extend(field);
-        self.load(py, selection, dtype.map(give::dtype_of).transpose()?, out, threads)
+        self.load(py, &dataset, selection, dtype.map(give::dtype_of).transpose()?, out, threads)
     }
 
     /// Pieces of different lengths along the first axis, as `Ragged`: all `values` in one tensor, and the `offsets` between
@@ -1295,9 +1634,10 @@ impl PyDataset {
         out: Option<&Bound<'_, PyAny>>,
         threads: Option<usize>,
     ) -> PyResult<Py<PyAny>> {
-        let (mut selection, offsets) = ranges(starts, stops, self.dataset.about.shape())?;
+        let dataset = self.now();
+        let (mut selection, offsets) = ranges(starts, stops, dataset.about.shape())?;
         selection.fields.extend(field);
-        let values = self.load(py, selection, dtype.map(give::dtype_of).transpose()?, out, threads)?;
+        let values = self.load(py, &dataset, selection, dtype.map(give::dtype_of).transpose()?, out, threads)?;
         let shape = vec![offsets.len() - 1];
         Ok(give::ragged(&self.home.goal.begin(py), values.into_bound(py), &offsets, shape)?.unbind())
     }
@@ -1306,18 +1646,19 @@ impl PyDataset {
     #[pyo3(signature = (dtype=None, copy=None))]
     fn __array__(&self, py: Python<'_>, dtype: Option<&Bound<'_, PyAny>>, copy: Option<bool>) -> PyResult<Py<PyAny>> {
         let _ = copy;
-        let home = Home {
-            source: py.None(),
-            goal: Library::NumPy.into(),
-            options: self.home.options.clone(),
-            file: self.home.file.clone(),
-        };
-        let this = PyDataset { home: Arc::new(home), dataset: self.dataset.clone(), way: self.way.clone() };
-        this.read(py, None, dtype, None, None)
+        let Home { options, file, .. } = &*self.home;
+        let home =
+            Home { source: py.None(), goal: Library::NumPy.into(), options: options.clone(), file: file.clone() };
+        let this = PyDataset { dtype: self.dtype, ..PyDataset::new(Arc::new(home), self.now(), self.way.clone()) };
+        Self::read(&Bound::new(py, this)?, None, dtype, None, None)
     }
 
-    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Again<'py>> {
-        reduce(py, &self.home, &self.dataset.file, &self.way)
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Reopen<'py>> {
+        let again = reduce(py, &self.home, &self.now().file, &self.way)?;
+        let Some(dtype) = self.dtype else { return Ok(again) };
+        let own = PyDataset { dtype: None, ..PyDataset::new(self.home.clone(), self.now(), self.way.clone()) };
+        let function = py.import("torchhdf5._native")?.getattr("_astype")?;
+        Ok((function, (own, dtype.name()).into_pyobject(py)?))
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
@@ -1331,10 +1672,34 @@ impl PyDataset {
     }
 }
 
+/// The names of the parts of an element.
+fn names_of(columns: &[Column]) -> Vec<String> {
+    let mut names: Vec<String> = columns.iter().filter_map(|column| column.names.first().cloned()).collect();
+    names.dedup();
+    names
+}
+
 impl PyDataset {
+    fn new(home: Arc<Home>, dataset: Dataset, way: Way) -> Self {
+        Self { home, dataset, newer: Lock::default(), way, dtype: None }
+    }
+
+    fn codec(&self) -> Option<Filter> {
+        let about = self.now().about;
+        about.pipeline.0.iter().find(|filter| !matches!(&filter.title()[..], "shuffle" | "fletcher32")).cloned()
+    }
+
+    fn has_filter(&self, name: &str) -> bool {
+        self.now().about.pipeline.0.iter().any(|filter| filter.title() == name)
+    }
+
+    /// The dataset as it was when somebody asked for it last.
+    fn now(&self) -> Dataset {
+        self.newer.lock().clone().unwrap_or_else(|| self.dataset.clone())
+    }
+
     /// The columns that somebody wants, and whether that is one part with a name, which then comes without the dict.
-    fn asks(&self, fields: &[String], dtype: Option<DType>) -> PyResult<(Vec<Ask>, usize)> {
-        let columns = &self.dataset.about.columns;
+    fn asks(columns: &[Column], fields: &[String], dtype: Option<DType>) -> PyResult<(Vec<Ask>, usize)> {
         let all = |column| Ask { column, dtype };
         if fields.is_empty() {
             return Ok(((0..columns.len()).map(all).collect(), 0));
@@ -1353,10 +1718,8 @@ impl PyDataset {
                     .map(all),
             );
             if asks.len() == before {
-                return Err(PyKeyError::new_err(format!(
-                    "the elements have no part {field:?}, but {:?}",
-                    self.fields()
-                )));
+                let text = format!("the elements have no part {field:?}, but {:?}", names_of(columns));
+                return Err(PyKeyError::new_err(text));
             }
         }
         let depth = match fields {
@@ -1370,13 +1733,15 @@ impl PyDataset {
     fn load(
         &self,
         py: Python<'_>,
+        dataset: &Dataset,
         selection: Selection,
         dtype: Option<DType>,
         out: Option<&Bound<'_, PyAny>>,
         threads: Option<usize>,
     ) -> PyResult<Py<PyAny>> {
         let Selection { requests, shape, fields } = selection;
-        let about = &self.dataset.about;
+        let dtype = dtype.or(self.dtype);
+        let about = &dataset.about;
         if about.space.is_null {
             return Ok(py.None());
         }
@@ -1388,23 +1753,23 @@ impl PyDataset {
         let complex = complex.filter(|_| fields.is_empty() && about.is_pair());
         let (asks, depth) = match (complex, dtype) {
             (Some(_), _) => (vec![], 0),
-            (None, dtype) => self.asks(&fields, dtype)?,
+            (None, dtype) => Self::asks(&about.columns, &fields, dtype)?,
         };
         if let Some(out) = out {
-            return self.fill(py, &requests, &shape, &asks, complex, out, threads);
+            return Self::fill(py, dataset, &requests, &shape, &asks, complex, out, threads);
         }
         let to = self.home.goal.begin(py);
         let found = if let Some(dtype) = complex {
-            to.give(py.detach(|| self.dataset.load_pairs(&requests, &shape, dtype, threads))?)?
+            to.give(py.detach(|| dataset.load_pairs(&requests, &shape, dtype, threads))?)?
         } else if let [ask] = asks[..]
             && about.columns[ask.column].names.len() == depth
-            && let Some(there) = to.bring(&self.dataset, &requests, &shape, &asks, threads)?
+            && let Some(there) = to.bring(dataset, &requests, &shape, &asks, threads)?
         {
             there
         } else {
-            let mut parts = py.detach(|| self.dataset.load(&requests, &shape, &asks, threads))?;
+            let mut parts = py.detach(|| dataset.load(&requests, &shape, &asks, threads))?;
             parts.iter_mut().for_each(|part| drop(part.names.drain(..depth)));
-            let refer = |pointer| Reference::new(&self.home, &self.dataset.file, pointer);
+            let refer = |pointer| Reference::new(&self.home, &dataset.file, pointer);
             give(&to, parts, shape.is_empty(), &refer)?
         };
         to.finish()?;
@@ -1413,8 +1778,8 @@ impl PyDataset {
 
     #[allow(clippy::too_many_arguments)]
     fn fill(
-        &self,
         py: Python<'_>,
+        dataset: &Dataset,
         requests: &[Request],
         shape: &[usize],
         asks: &[Ask],
@@ -1425,7 +1790,7 @@ impl PyDataset {
         let mut view = View::of(out)?;
         let mut whole = shape.to_vec();
         if let [ask] = asks {
-            whole.extend(self.dataset.about.columns[ask.column].shape());
+            whole.extend(dataset.about.columns[ask.column].shape());
         } else if complex.is_none() {
             return Err(PyValueError::new_err(
                 "the elements have several parts. Name one of them to read into a tensor",
@@ -1441,8 +1806,8 @@ impl PyDataset {
         }
         let dtype = view.dtype();
         py.detach(|| match asks {
-            [ask] => self.dataset.load_into(view.bytes_mut()?, requests, Ask { dtype: Some(dtype), ..*ask }, threads),
-            _ => self.dataset.load_pairs_into(view.bytes_mut()?, requests, dtype, threads),
+            [ask] => dataset.load_into(view.bytes_mut()?, requests, Ask { dtype: Some(dtype), ..*ask }, threads),
+            _ => dataset.load_pairs_into(view.bytes_mut()?, requests, dtype, threads),
         })?;
         Ok(out.clone().unbind())
     }

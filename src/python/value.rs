@@ -1,0 +1,413 @@
+//! Things from Python, in a form that a file can have.
+
+use bolide_base::DType;
+use bolide_base::python::View;
+use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple, PyType};
+
+use super::give::dtype_of;
+use crate::convert::swap;
+use crate::{Data, Field, Type};
+
+/// What a type means for a file. It is one of PyTorch, of JAX or of NumPy, with parts or without, or its name. `str` is text of
+/// any length, `"S8"` is text in 8 bytes, `list[torch.uint8]` are lists of any length, and pairs of names and types are a table.
+/// The types that h5py makes for lists, for text and for numbers with names are known as well.
+pub fn kind_of(dtype: &Bound<'_, PyAny>) -> PyResult<Type> {
+    let py = dtype.py();
+    if dtype.is(py.get_type::<PyString>()) {
+        return Ok(Type::LongText);
+    }
+    if let Ok(name) = dtype.extract::<String>() {
+        let name = name.trim_start_matches('|');
+        if let Some(Ok(size @ 1..)) = name.strip_prefix('S').map(str::parse) {
+            return Ok(Type::Text(size));
+        }
+        if name == "str" {
+            return Ok(Type::LongText);
+        }
+        return Ok(Type::Number(dtype_of(dtype)?));
+    }
+    if let Ok(parts) = dtype.cast::<PyDict>() {
+        return table(parts.iter().map(|(name, kind)| Ok((name.extract()?, vec![], kind))));
+    }
+    if let Ok(parts) = dtype.cast::<PyList>() {
+        return table(parts.iter().map(|part| {
+            let shape = if part.len()? > 2 { part.get_item(2)? } else { PyTuple::empty(py).into_any() };
+            let shape = shape.extract::<usize>().map(|length| vec![length]).or_else(|_| shape.extract())?;
+            Ok((part.get_item(0)?.extract()?, shape, part.get_item(1)?))
+        }));
+    }
+    if !dtype.is_instance_of::<PyType>()
+        && let Ok(origin) = dtype.getattr("__origin__")
+        && origin.is(py.get_type::<PyList>())
+    {
+        return Ok(Type::List(kind_of(&dtype.getattr("__args__")?.get_item(0)?)?.into()));
+    }
+    let known = |name: &str| match dtype.getattr("metadata") {
+        Ok(metadata) if !metadata.is_none() => metadata.call_method1("get", (name,)),
+        _ => Ok(py.None().into_bound(py)),
+    };
+    let lists = known("vlen")?;
+    if !lists.is_none() {
+        let is_text = lists.is(py.get_type::<PyString>()) || lists.is(py.get_type::<PyBytes>());
+        return if is_text { Ok(Type::LongText) } else { Ok(Type::List(kind_of(&lists)?.into())) };
+    }
+    let labels = known("enum")?;
+    if !labels.is_none() {
+        let labels = labels.cast::<PyMapping>()?.items()?.extract()?;
+        return Ok(Type::Labels(dtype_of(dtype)?, labels));
+    }
+    let reference = known("ref")?;
+    if !reference.is_none() {
+        let name = reference.getattr("__name__")?.extract::<String>()?;
+        if name == "Reference" {
+            return Ok(Type::Reference);
+        }
+        return Err(PyTypeError::new_err(format!("{name} cannot be written")));
+    }
+    if let Ok(names) = dtype.getattr("names")
+        && !names.is_none()
+    {
+        let fields = dtype.getattr("fields")?;
+        return table(names.try_iter()?.map(|name| {
+            let name = name?;
+            let part = fields.get_item(&name)?.get_item(0)?;
+            Ok((name.extract()?, part.getattr("shape")?.extract()?, part.getattr("base")?))
+        }));
+    }
+    match dtype.getattr("kind").and_then(|kind| kind.extract::<String>()).as_deref() {
+        Ok("S") => Ok(Type::Text(dtype.getattr("itemsize")?.extract::<u32>()?.max(1))),
+        Ok("U" | "T") => Ok(Type::LongText),
+        Ok("O") => {
+            Err(PyTypeError::new_err("the type of any object says nothing to a file. str is text of any length"))
+        }
+        _ => Ok(Type::Number(dtype_of(dtype)?)),
+    }
+}
+
+/// `parts` has the name, the axes and the type of each.
+fn table<'py>(parts: impl Iterator<Item = PyResult<(String, Vec<usize>, Bound<'py, PyAny>)>>) -> PyResult<Type> {
+    let part = |part: PyResult<(String, Vec<usize>, Bound<'py, PyAny>)>| {
+        let (name, shape, kind) = part?;
+        Ok((name, shape, kind_of(&kind)?))
+    };
+    match parts.map(part).collect::<PyResult<Vec<_>>>()? {
+        parts if parts.is_empty() => Err(PyTypeError::new_err("a table needs a column")),
+        parts => Ok(Type::Table(parts)),
+    }
+}
+
+/// The type of an array of NumPy whose numbers have names, or that has lists or references in it, as h5py makes them.
+pub fn known_kind(object: &Bound<'_, PyAny>) -> PyResult<Option<Type>> {
+    match object.getattr("dtype").and_then(|dtype| Ok((dtype.getattr("metadata")?, dtype))) {
+        Ok((metadata, dtype)) if metadata.is_instance_of::<PyMapping>() => kind_of(&dtype).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// Something from Python, in a form that a file can have.
+pub enum Value {
+    /// The memory of a tensor.
+    View(View),
+    Numbers {
+        dtype: DType,
+        shape: Vec<usize>,
+        bytes: Vec<u8>,
+    },
+    Texts {
+        shape: Vec<usize>,
+        texts: Vec<String>,
+    },
+    Lists {
+        shape: Vec<usize>,
+        offsets: Vec<i64>,
+        values: Box<Value>,
+    },
+    /// A part for each name, with the axes that it has in an element.
+    Table {
+        shape: Vec<usize>,
+        parts: Vec<(String, Vec<usize>, Value)>,
+    },
+    Nothing,
+}
+
+impl Value {
+    pub fn of(object: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if object.is_none() {
+            return Ok(Value::Nothing);
+        }
+        let is_plain = object.is_instance_of::<PyString>()
+            || object.is_instance_of::<PyBytes>()
+            || object.is_exact_instance_of::<PyBool>()
+            || object.is_exact_instance_of::<PyInt>()
+            || object.is_exact_instance_of::<PyFloat>()
+            || object.is_exact_instance_of::<PyComplex>()
+            || object.is_instance_of::<PyList>()
+            || object.is_instance_of::<PyTuple>();
+        if is_plain {
+            return Self::of_plain(object);
+        }
+        if let Ok(parts) = object.cast::<PyDict>() {
+            let parts = parts.iter().map(|(name, part)| Ok((name.extract()?, Self::of(&part)?)));
+            let parts = parts.collect::<PyResult<Vec<(String, Value)>>>()?;
+            // The rows are what all parts have. An element of a single row has numbers without axes.
+            let rows = if parts.iter().any(|(_, part)| part.shape().is_empty()) { 0 } else { 1 };
+            let Some(shape) = parts.first().map(|(_, part)| part.shape()[..rows].to_vec()) else {
+                return Err(PyValueError::new_err("a table needs a column"));
+            };
+            return Self::table(shape, parts);
+        }
+        if let Ok(names) = object.getattr("dtype").and_then(|dtype| dtype.getattr("names"))
+            && !names.is_none()
+        {
+            let part = |name: PyResult<Bound<'_, PyAny>>| {
+                let name = name?;
+                Ok((name.extract()?, Self::of(&object.get_item(name)?)?))
+            };
+            let parts = names.try_iter()?.map(part).collect::<PyResult<_>>()?;
+            return Self::table(object.getattr("shape")?.extract()?, parts);
+        }
+        if object.get_type().name()? == "Ragged" {
+            let offsets = Self::of(&object.getattr("offsets")?)?;
+            let shape = object.getattr("shape")?.extract()?;
+            let values = Self::of(&object.getattr("values")?)?.into();
+            return Ok(Value::Lists { shape, offsets: offsets.whole()?, values });
+        }
+        // Tensors of PyTorch that take part in gradients, or are on a GPU, cannot hand over their memory.
+        let object = &if object.hasattr("detach")? {
+            object.call_method0("detach")?.call_method0("cpu")?
+        } else {
+            object.clone()
+        };
+        let view = match View::of(object) {
+            Ok(view) => view,
+            // Arrays of texts have no memory that others understand.
+            Err(error) => match object.getattr("dtype").and_then(|dtype| dtype.getattr("kind")?.extract::<String>()) {
+                Ok(kind) if matches!(&kind[..], "U" | "S" | "O" | "T") => {
+                    return Self::of_plain(&object.call_method0("tolist")?);
+                }
+                _ => return Err(error),
+            },
+        };
+        if view.is_contiguous() && !view.is_swapped() {
+            return Ok(Value::View(view));
+        }
+        let dtype = view.dtype();
+        let mut bytes = vec![0; view.shape().iter().product::<usize>() * dtype.size()];
+        view.copy_to(&mut bytes);
+        if view.is_swapped() {
+            swap(dtype.unit(), &mut bytes);
+        }
+        Ok(Value::Numbers { dtype, shape: view.shape().to_vec(), bytes })
+    }
+
+    /// The same for a dataset that has a type already, which says what a list of lists is.
+    pub fn like(object: &Bound<'_, PyAny>, kind: &Type) -> PyResult<Self> {
+        if !matches!(kind, Type::List(_)) || object.is_none() || object.get_type().name()? == "Ragged" {
+            return Self::of(object);
+        }
+        let of = object.py().import("torchhdf5")?.getattr("Ragged")?.getattr("of")?;
+        if !object.hasattr("dtype")? {
+            return Self::of(&of.call1((object,))?);
+        }
+        let shape: Vec<usize> = object.getattr("shape")?.extract()?;
+        let mut value = Self::of(&of.call1((object.call_method1("reshape", (-1,))?.call_method0("tolist")?,))?)?;
+        if let Value::Lists { shape: known, .. } = &mut value {
+            *known = shape;
+        }
+        Ok(value)
+    }
+
+    /// Parts that all have these axes in front of their own.
+    fn table(shape: Vec<usize>, parts: Vec<(String, Value)>) -> PyResult<Self> {
+        let part = |(name, part): (String, Value)| match part.shape().strip_prefix(&shape[..]) {
+            Some(own) => Ok((name, own.to_vec(), part)),
+            None => {
+                let text = format!("the column {name} has the shape {:?}, and the table has {shape:?}", part.shape());
+                Err(PyValueError::new_err(text))
+            }
+        };
+        let parts = parts.into_iter().map(part).collect::<PyResult<_>>()?;
+        Ok(Value::Table { shape, parts })
+    }
+
+    /// Numbers and texts of Python, and lists of them.
+    fn of_plain(object: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let (mut shape, mut leaves) = (vec![], vec![]);
+        flatten(object, 0, &mut shape, &mut leaves)?;
+        let py = object.py();
+        let numbers =
+            |dtype: DType, bytes: Vec<Vec<u8>>| Value::Numbers { dtype, shape: shape.clone(), bytes: bytes.concat() };
+        let all = |is: fn(&Bound<'_, PyAny>) -> bool| leaves.iter().all(is);
+        if !leaves.is_empty() && all(|leaf| leaf.is_instance_of::<PyString>() || leaf.is_instance_of::<PyBytes>()) {
+            let text = |leaf: &Bound<'_, PyAny>| match leaf.cast::<PyBytes>() {
+                Ok(bytes) => match std::str::from_utf8(bytes.as_bytes()) {
+                    Ok(text) => Ok(text.to_owned()),
+                    Err(_) => {
+                        let text = "these bytes are no text. torchhdf5.Ragged.of has room for lists of bytes";
+                        Err(PyValueError::new_err(text))
+                    }
+                },
+                Err(_) => leaf.extract(),
+            };
+            return Ok(Value::Texts { texts: leaves.iter().map(text).collect::<PyResult<_>>()?, shape });
+        }
+        if !leaves.is_empty() && all(|leaf| leaf.is_instance_of::<PyBool>()) {
+            let bytes = leaves.iter().map(|leaf| Ok(vec![leaf.is_truthy()?.into()]));
+            return Ok(numbers(DType::Bool, bytes.collect::<PyResult<_>>()?));
+        }
+        if !leaves.is_empty() && all(|leaf| leaf.is_instance_of::<PyInt>() && !leaf.is_instance_of::<PyBool>()) {
+            let small = leaves.iter().map(|leaf| Ok(leaf.extract::<i64>()?.to_le_bytes().to_vec()));
+            return match small.collect::<PyResult<_>>() {
+                Ok(bytes) => Ok(numbers(DType::Int64, bytes)),
+                // From 2^63 on, there is still a type for them if none is negative.
+                Err(error) if error.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) => {
+                    let large = leaves.iter().map(|leaf| Ok(leaf.extract::<u64>()?.to_le_bytes().to_vec()));
+                    Ok(numbers(DType::UInt64, large.collect::<PyResult<_>>()?))
+                }
+                Err(error) => Err(error),
+            };
+        }
+        if all(|leaf| {
+            (leaf.is_instance_of::<PyInt>() || leaf.is_instance_of::<PyFloat>()) && !leaf.is_instance_of::<PyBool>()
+        }) {
+            let bytes = leaves.iter().map(|leaf| Ok(leaf.extract::<f64>()?.to_le_bytes().to_vec()));
+            return Ok(numbers(DType::Float64, bytes.collect::<PyResult<_>>()?));
+        }
+        if all(|leaf| leaf.is_instance_of::<PyComplex>()) {
+            let bytes = leaves.iter().map(|leaf| {
+                let number = leaf.cast::<PyComplex>()?;
+                Ok([number.real().to_le_bytes(), number.imag().to_le_bytes()].concat())
+            });
+            return Ok(numbers(DType::Complex128, bytes.collect::<PyResult<_>>()?));
+        }
+        if !leaves.is_empty() && all(|leaf| leaf.hasattr("dtype").unwrap_or(false)) {
+            return Self::stacked(shape, &leaves);
+        }
+        let kind =
+            leaves.iter().map(|leaf| leaf.get_type().name()?.extract::<String>()).collect::<PyResult<Vec<_>>>()?;
+        let kinds: std::collections::BTreeSet<_> = kind.into_iter().collect();
+        let kinds = kinds.into_iter().collect::<Vec<_>>().join(" and ");
+        Err(PyTypeError::new_err(format!("HDF5 has no place for a list of {kinds}")))
+    }
+
+    /// Tensors with the same shape, one after the other.
+    fn stacked(mut shape: Vec<usize>, tensors: &[Bound<'_, PyAny>]) -> PyResult<Self> {
+        let (mut bytes, mut first) = (vec![], None);
+        for tensor in tensors {
+            let value = Self::of(tensor)?;
+            let Some((dtype, part)) = value.numbers() else {
+                return Err(PyTypeError::new_err("only tensors with numbers can be in a list"));
+            };
+            let (known, form) = first.get_or_insert_with(|| {
+                bytes.reserve_exact(part.len() * tensors.len());
+                (dtype, value.shape().to_vec())
+            });
+            if form[..] != *value.shape() {
+                let text = "these tensors have different shapes. torchhdf5.Ragged.of has room for lists of any length";
+                return Err(PyValueError::new_err(text));
+            }
+            if *known != dtype {
+                return Err(PyTypeError::new_err("these tensors have different types"));
+            }
+            bytes.extend_from_slice(part);
+        }
+        let Some((dtype, form)) = first else { return Err(PyValueError::new_err("there is no tensor")) };
+        shape.extend(form);
+        Ok(Value::Numbers { dtype, shape, bytes })
+    }
+
+    pub fn shape(&self) -> &[usize] {
+        match self {
+            Value::View(view) => view.shape(),
+            Value::Numbers { shape, .. }
+            | Value::Texts { shape, .. }
+            | Value::Lists { shape, .. }
+            | Value::Table { shape, .. } => shape,
+            Value::Nothing => &[],
+        }
+    }
+
+    /// The bytes of numbers, if it has some.
+    fn numbers(&self) -> Option<(DType, &[u8])> {
+        match self {
+            Value::View(view) => Some((view.dtype(), view.bytes().ok()?)),
+            Value::Numbers { dtype, bytes, .. } => Some((*dtype, bytes)),
+            _ => None,
+        }
+    }
+
+    /// Offsets, which JAX has with 32 bits.
+    fn whole(&self) -> PyResult<Vec<i64>> {
+        match self.numbers() {
+            Some((DType::Int64, bytes)) => {
+                Ok(bytes.as_chunks().0.iter().map(|number| i64::from_le_bytes(*number)).collect())
+            }
+            Some((DType::Int32, bytes)) => {
+                Ok(bytes.as_chunks().0.iter().map(|number| i32::from_le_bytes(*number).into()).collect())
+            }
+            _ => Err(PyTypeError::new_err("the offsets of lists have to be int64 or int32")),
+        }
+    }
+
+    pub fn with<T>(&self, work: impl FnOnce(Data<'_>, &[usize]) -> T) -> T {
+        let (mut work, mut done) = (Some(work), None);
+        self.data(&mut |data| done = work.take().map(|work| work(data, self.shape())));
+        done.expect("data calls this once")
+    }
+
+    fn data(&self, work: &mut dyn FnMut(Data<'_>)) {
+        if let Some((dtype, bytes)) = self.numbers() {
+            return work(Data::Numbers(dtype, bytes));
+        }
+        match self {
+            Value::Texts { texts, .. } => {
+                work(Data::Texts(&texts.iter().map(String::as_str).collect::<Vec<_>>()));
+            }
+            Value::Lists { offsets, values, .. } => {
+                values.data(&mut |values| work(Data::Lists { offsets, values: &values }));
+            }
+            Value::Table { parts, .. } => fields(parts, &[], &mut |fields| work(Data::Table(fields))),
+            _ => work(Data::Nothing),
+        }
+    }
+}
+
+/// Calls `work` with the fields that are there already, and one for each of these parts.
+fn fields(parts: &[(String, Vec<usize>, Value)], done: &[Field<'_>], work: &mut dyn FnMut(&[Field<'_>])) {
+    let Some(((name, shape, value), rest)) = parts.split_first() else { return work(done) };
+    value.data(&mut |data| {
+        let mut done = done.to_vec();
+        done.push(Field { name, shape, data });
+        fields(rest, &done, work);
+    });
+}
+
+/// Collects what is in lists of lists, which all have the same length on each level.
+fn flatten<'py>(
+    object: &Bound<'py, PyAny>,
+    level: usize,
+    shape: &mut Vec<usize>,
+    leaves: &mut Vec<Bound<'py, PyAny>>,
+) -> PyResult<()> {
+    let uneven = || PyValueError::new_err("these lists have different lengths. torchhdf5.Ragged.of has room for them");
+    let is_list = object.is_instance_of::<PyList>() || object.is_instance_of::<PyTuple>();
+    if !is_list {
+        if level < shape.len() {
+            return Err(uneven());
+        }
+        // Numbers of NumPy, and tensors with one number.
+        let is_number = object.hasattr("item")? && object.getattr("shape")?.len()? == 0;
+        leaves.push(if is_number { object.call_method0("item")? } else { object.clone() });
+        return Ok(());
+    }
+    let length = object.len()?;
+    match shape.get(level) {
+        Some(&known) if known != length => return Err(uneven()),
+        Some(_) => {}
+        None if level > 32 || !leaves.is_empty() => return Err(uneven()),
+        None => shape.push(length),
+    }
+    object.try_iter()?.try_for_each(|part| flatten(&part?, level + 1, shape, leaves))
+}

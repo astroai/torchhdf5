@@ -40,6 +40,19 @@ impl Goal {
         self.device.is_some()
     }
 
+    /// The kind and the number of the device, as DLPack has them.
+    pub fn dlpack_device(&self, py: Python<'_>) -> PyResult<(i32, i32)> {
+        let Some(device) = &self.device else { return Ok((1, 0)) };
+        let device = device.bind(py);
+        let kind = match &device.getattr("type")?.extract::<String>()?[..] {
+            "cuda" => 2,
+            "mps" => 8,
+            "xpu" => 14,
+            other => return Err(PyTypeError::new_err(format!("DLPack does not know the device {other}"))),
+        };
+        Ok((kind, device.getattr("index")?.extract::<Option<i32>>()?.unwrap_or(0)))
+    }
+
     pub fn begin<'py>(&self, py: Python<'py>) -> Delivery<'py> {
         let device = self.device.as_ref().map(|device| device.bind(py).clone());
         Delivery { py, library: self.library, device, gpu: RefCell::new(None) }

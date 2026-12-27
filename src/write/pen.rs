@@ -2,6 +2,7 @@
 
 use bolide_base::DType;
 
+use crate::btree2::bytes_for;
 use crate::cursor::lookup3;
 use crate::object::kind;
 
@@ -46,13 +47,20 @@ impl Pen {
     }
 }
 
-/// How long the axes are, or None for no elements at all. If the first axis can grow, there is no limit for it.
-pub fn space(shape: Option<&[u64]>, can_grow: bool) -> Vec<u8> {
+/// How long the axes are, or None for no elements at all. `most` says how long each of them can get, if one can grow.
+pub fn space(shape: Option<&[u64]>, most: Option<&[Option<u64>]>) -> Vec<u8> {
     let Some(shape) = shape else { return vec![2, 0, 0, 2] };
-    let pen = Pen(vec![2, shape.len() as u8, can_grow.into(), (!shape.is_empty()).into()]).all(shape);
-    match shape {
-        [_, rest @ ..] if can_grow => pen.u64(u64::MAX).all(rest).0,
-        _ => pen.0,
+    let pen = Pen(vec![2, shape.len() as u8, most.is_some().into(), (!shape.is_empty()).into()]).all(shape);
+    most.into_iter().flatten().fold(pen, |pen, length| pen.u64(length.unwrap_or(u64::MAX))).0
+}
+
+/// The value of elements that nobody has written, or none for zeros. `is_early` says that there is room for all of them.
+pub fn fill(value: Option<&[u8]>, has_chunks: bool) -> Vec<u8> {
+    // Room is made late, or for one chunk after the other. The value is only written if there is one.
+    let flags = if has_chunks { 0x0b } else { 0x0a };
+    match value {
+        None => vec![3, flags],
+        Some(value) => Pen(vec![3, flags | 0x20]).u32(value.len() as u32).put(value).0,
     }
 }
 
@@ -65,7 +73,15 @@ pub enum Type {
     /// UTF-8 of any length, which is in the heap of the file.
     LongText,
     /// Lists of any length, which are there too.
-    List(DType),
+    List(Box<Type>),
+    /// Several parts for each element: their names, the axes that they have in it, and what they are.
+    Table(Vec<(String, Vec<usize>, Type)>),
+    /// The place of another object.
+    Reference,
+    /// Whole numbers with names.
+    Labels(DType, Vec<(String, i64)>),
+    /// A type that is in a file already.
+    Known(Vec<u8>, usize),
 }
 
 impl Type {
@@ -75,7 +91,17 @@ impl Type {
             Type::Number(dtype) => dtype.size(),
             Type::Text(size) => *size as usize,
             Type::LongText | Type::List(_) => 16,
+            Type::Table(parts) => {
+                parts.iter().map(|(_, shape, kind)| shape.iter().product::<usize>() * kind.size()).sum()
+            }
+            Type::Reference => 8,
+            Type::Labels(dtype, _) => dtype.size(),
+            Type::Known(_, size) => *size,
         }
+    }
+
+    pub fn is_number(&self) -> bool {
+        matches!(self, Type::Number(_) | Type::Labels(..))
     }
 
     pub fn message(&self) -> Vec<u8> {
@@ -83,7 +109,34 @@ impl Type {
             Type::Number(dtype) => number(*dtype),
             Type::Text(size) => Pen(vec![0x13, 0x11, 0, 0]).u32(*size).0,
             Type::LongText => Pen(vec![0x19, 1, 1, 0]).u32(16).put(&number(DType::UInt8)).0,
-            Type::List(dtype) => Pen(vec![0x19, 0, 0, 0]).u32(16).put(&number(*dtype)).0,
+            Type::List(kind) => Pen(vec![0x19, 0, 0, 0]).u32(16).put(&kind.message()).0,
+            Type::Table(parts) => {
+                let size = self.size();
+                let count = (parts.len() as u16).to_le_bytes();
+                let mut pen = Pen(vec![0x36, count[0], count[1], 0]).u32(size as u32);
+                let mut at = 0u64;
+                for (name, shape, kind) in parts {
+                    // Places in the element have as many bytes as its size needs.
+                    let place = at.to_le_bytes();
+                    pen = pen.put(name.as_bytes()).put(&[0]).put(&place[..bytes_for(size as u64)]);
+                    let size = shape.iter().product::<usize>() * kind.size();
+                    if !shape.is_empty() {
+                        pen = pen.put(&[0x3a, 0, 0, 0]).u32(size as u32).put(&[shape.len() as u8]);
+                        pen = shape.iter().fold(pen, |pen, &length| pen.u32(length as u32));
+                    }
+                    pen = pen.put(&kind.message());
+                    at += size as u64;
+                }
+                pen.0
+            }
+            Type::Reference => Pen(vec![0x17, 0, 0, 0]).u32(8).0,
+            Type::Labels(dtype, labels) => {
+                let count = (labels.len() as u16).to_le_bytes();
+                let pen = Pen(vec![0x38, count[0], count[1], 0]).u32(dtype.size() as u32).put(&number(*dtype));
+                let pen = labels.iter().fold(pen, |pen, (name, _)| pen.put(name.as_bytes()).put(&[0]));
+                labels.iter().fold(pen, |pen, (_, value)| pen.put(&value.to_le_bytes()[..dtype.size()])).0
+            }
+            Type::Known(message, _) => message.clone(),
         }
     }
 }
@@ -120,6 +173,47 @@ fn number(dtype: DType) -> Vec<u8> {
         DType::Complex64 => complex(float(4, 8, 23), 4),
         DType::Complex128 => complex(float(8, 11, 52), 8),
     }
+}
+
+/// Where a link leads.
+pub enum Target<'a> {
+    Object(u64),
+    Path(&'a str),
+    /// A file, and a path in it.
+    Other(&'a str, &'a str),
+}
+
+/// The message about a link. `order` is its number, if the group counts them.
+pub fn link(name: &str, target: &Target<'_>, order: Option<u64>) -> Vec<u8> {
+    // The name has UTF-8 in it, and two bytes for its length.
+    let flags = 0b1_0001 | if order.is_some() { 0b100 } else { 0 };
+    let pen = match target {
+        Target::Object(_) => Pen(vec![1, flags]),
+        Target::Path(_) => Pen(vec![1, flags | 8, 1]),
+        Target::Other(..) => Pen(vec![1, flags | 8, 64]),
+    };
+    let pen = order.into_iter().fold(pen, Pen::u64).put(&[1]).u16(name.len() as u16).put(name.as_bytes());
+    match target {
+        Target::Object(address) => pen.u64(*address),
+        Target::Path(path) => pen.u16(path.len() as u16).put(path.as_bytes()),
+        Target::Other(file, path) => {
+            // The first byte is a version, and both have a zero at the end.
+            let len = 1 + file.len() + 1 + path.len() + 1;
+            pen.u16(len as u16).put(&[0]).put(file.as_bytes()).put(&[0]).put(path.as_bytes()).put(&[0])
+        }
+    }
+    .0
+}
+
+/// Where the elements are if they are in one piece.
+pub fn flat(address: u64, bytes: u64) -> Vec<u8> {
+    Pen(vec![3, 1]).u64(address).u64(bytes).0
+}
+
+/// The same for chunks, which an old B-tree at `index` finds.
+pub fn chunked(index: u64, shape: &[u64], size: usize) -> Vec<u8> {
+    let pen = Pen(vec![3, 2, shape.len() as u8 + 1]).u64(index);
+    shape.iter().fold(pen, |pen, &length| pen.u32(length as u32)).u32(size as u32).0
 }
 
 /// An object with its messages. They get numbers, so that attributes and links stay in the order in which they came.

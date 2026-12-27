@@ -9,6 +9,7 @@ use std::sync::Arc;
 use bolide_base::slow::{Timed, WINDOW, is_slow, wait_for_all};
 use bolide_base::{DType, Error, Source, pool};
 
+use crate::attribute::Attribute;
 use crate::canvas::Canvas;
 use crate::columns::{Column, Item, Want, pairs};
 use crate::cursor::Cursor;
@@ -26,6 +27,7 @@ use crate::request::{Axis, Request, apart};
 use crate::space::Space;
 use crate::store::{Place, Store};
 use crate::sure::until_sure;
+use crate::values::Part;
 use crate::virtuals::{Mapping, Selection, are_apart};
 
 /// What the header of a dataset says.
@@ -460,6 +462,21 @@ impl Dataset {
             }
         }
         spans
+    }
+
+    /// The value of an element that nobody has written: one part, or one for each column.
+    pub fn fill_value(&self) -> Result<Vec<Part>> {
+        let About { datatype, fill, .. } = &*self.about;
+        let data = if fill.is_empty() { vec![0; datatype.size] } else { fill.clone() };
+        let space = Space { shape: vec![], most: vec![], is_null: false };
+        self.file.store.look(|| {
+            Attribute { space: space.clone(), datatype: datatype.clone(), data: data.clone() }.load(&self.file.store)
+        })
+    }
+
+    /// The same dataset as the file has it now, which can be longer.
+    pub fn refreshed(&self) -> Result<Dataset> {
+        self.file.store.look(|| Ok(self.now()?.into_owned()))
     }
 
     pub fn attributes(&self) -> Attributes {

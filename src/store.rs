@@ -71,6 +71,18 @@ fn has_device(_: &fs::File) -> bool {
 
 const SIGNATURE: &[u8; 8] = b"\x89HDF\r\n\x1a\n";
 
+/// Whether an HDF5 file is at this path. Other bytes can be in front of it.
+#[cfg_attr(not(feature = "python"), expect(dead_code, reason = "Rust opens the file and gets an error"))]
+pub fn has_signature(path: &std::path::Path) -> bool {
+    let Ok(source) = bolide_base::File::open(path) else { return false };
+    let is_here = |start: u64| {
+        let mut found = [0; 8];
+        source.read_at(&mut found, start).is_ok() && found == *SIGNATURE
+    };
+    let starts = std::iter::successors(Some(0), |&start| Some(if start == 0 { 512 } else { start * 2 }));
+    starts.take_while(|start| start + 8 <= source.size()).any(is_here)
+}
+
 /// A piece of a block, or bytes of its own.
 #[derive(Clone)]
 pub struct Bytes {

@@ -1,6 +1,7 @@
 //! Makes numbers of a tensor out of the bytes of a file. Numbers never change without being asked to: whole numbers
 //! that do not fit into the type that somebody wants are an error.
 
+use std::borrow::Cow;
 use std::marker::PhantomData;
 
 use bolide_base::DType;
@@ -112,6 +113,16 @@ impl Number {
             Kind::Integer { order, .. } | Kind::Float(Float { order, .. }) => order,
             Kind::Bool => Order::Little,
         }
+    }
+
+    /// Whether the bytes are numbers as memory has them, apart from their order.
+    pub fn is_plain(&self) -> bool {
+        self.natural().is_ok_and(|natural| natural.1)
+    }
+
+    /// Whether the highest byte comes first.
+    pub fn is_swapped(&self) -> bool {
+        self.order() == Order::Big
     }
 
     /// Bytes in the file, of both parts of a complex number.
@@ -551,6 +562,18 @@ fn cast<S: Real + To<D>, D: Real>(from: &[u8], to: &mut [u8]) -> bool {
     let mut is_fine = true;
     run(Cast::<S, D> { from, to, is_fine: &mut is_fine, types: PhantomData });
     is_fine
+}
+
+/// Numbers in memory as numbers of another type. Floats are rounded, and whole numbers that do not fit are an error.
+pub fn between(from: DType, bytes: &[u8], to: DType) -> Result<Cow<'_, [u8]>> {
+    if from == to {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    let mut out = vec![0; bytes.len() / from.size() * to.size()];
+    if !cast_between(from, to)?(bytes, &mut out) {
+        return argument(format!("some of these {} numbers do not fit into {}", from.name(), to.name()));
+    }
+    Ok(Cow::Owned(out))
 }
 
 fn cast_between(from: DType, to: DType) -> Result<Function> {

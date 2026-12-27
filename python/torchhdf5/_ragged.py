@@ -1,6 +1,7 @@
 """Lists of different lengths, as tensors that lie next to each other."""
 
-from itertools import pairwise
+from array import array
+from itertools import accumulate, chain, pairwise
 
 
 class Ragged:
@@ -17,6 +18,39 @@ class Ragged:
         self.offsets = offsets
         self.shape = (len(offsets) - 1,) if shape is None else tuple(shape)
 
+    @classmethod
+    def of(cls, parts):
+        """Puts lists of different lengths together: tensors with one axis, `bytes`, or lists of Python.
+
+        >>> h5.save("photos.h5", {"jpeg": h5.Ragged.of([path.read_bytes() for path in paths])})
+        """
+        parts = list(parts)
+        offsets = array("q", accumulate(map(len, parts), initial=0))
+        kinds = {type(part) for part in parts}
+        if kinds <= {bytes, bytearray, memoryview}:
+            return cls(memoryview(b"".join(parts)), offsets)
+        if kinds <= {list, tuple}:
+            return cls(list(chain.from_iterable(parts)), offsets)
+        if len(kinds) > 1:
+            raise TypeError(f"these lists have different types: {sorted(kind.__name__ for kind in kinds)}")
+        shape = next((part.shape for part in parts if len(part.shape) != 1), None)
+        if shape is not None:
+            raise ValueError(f"each list needs exactly one axis, and one of them has the shape {tuple(shape)}")
+        if len({part.dtype for part in parts}) > 1:
+            raise TypeError("the numbers in these lists have different types")
+        kind = kinds.pop()
+        if hasattr(parts[0], "new_tensor"):
+            import torch
+
+            return cls(torch.cat(parts), torch.tensor(offsets, dtype=torch.int64))
+        if kind.__module__.startswith("numpy"):
+            import numpy
+
+            return cls(numpy.concatenate(parts), numpy.array(offsets))
+        import jax
+
+        return cls(jax.numpy.concatenate(parts), offsets)
+
     def __len__(self):
         return len(self.offsets) - 1
 
@@ -27,7 +61,9 @@ class Ragged:
                 raise IndexError("only lists that follow each other can be taken out, one or some at a time")
             offsets = self.offsets[start : max(start, stop) + 1]
             part = slice(int(offsets[0]), int(offsets[-1]))
-            return Ragged(_part(self.values, part, True), offsets - offsets[0], (len(offsets) - 1,))
+            first = offsets[0]
+            offsets = array("q", (at - first for at in offsets)) if isinstance(offsets, array) else offsets - first
+            return Ragged(_part(self.values, part, True), offsets, (len(offsets) - 1,))
         if not -len(self) <= i < len(self):
             raise IndexError(f"list {i} of {len(self)}")
         i %= len(self)

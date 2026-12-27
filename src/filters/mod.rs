@@ -1,5 +1,6 @@
 //! Filters, which HDF5 applies to each chunk before it writes it, one after the other. Here they are undone.
 
+mod apply;
 mod bits;
 mod blocks;
 mod lossy;
@@ -8,13 +9,14 @@ mod szip;
 
 use std::ops::Range;
 
+pub use apply::{Desk, Packed};
 use torchhdf5_codecs::{Buffer, Decoder, Vbz, fletcher32, jpegls, lzf, unshuffle};
 
 use crate::cursor::{Cursor, text};
 use crate::error::{Result, damaged, unsupported};
 
 /// Numbers that the HDF Group has given to filters.
-mod id {
+pub mod id {
     pub const DEFLATE: u16 = 1;
     pub const SHUFFLE: u16 = 2;
     pub const FLETCHER32: u16 = 3;
@@ -41,6 +43,10 @@ pub struct Filter {
 }
 
 impl Filter {
+    pub fn new(id: u16, params: Vec<u32>) -> Self {
+        Self { id, name: String::new(), params }
+    }
+
     fn param(&self, i: usize) -> Result<usize> {
         match self.params.get(i) {
             Some(&param) => Ok(param as usize),

@@ -35,7 +35,42 @@ pub struct Column {
     pub labels: Vec<(String, i64)>,
 }
 
+impl Item {
+    /// What it is, for a message.
+    pub fn title(&self) -> &'static str {
+        match self {
+            Item::Number(_) => "numbers",
+            Item::Text(_) | Item::LongText => "text",
+            Item::List(_) => "lists",
+            Item::Reference(_) => "references",
+        }
+    }
+}
+
 impl Column {
+    /// Whether its items, one after the other, are all bytes of an element of this size.
+    pub fn is_whole(&self, size: usize) -> bool {
+        self.at == 0 && self.count() * self.size == size
+    }
+
+    /// Puts its items into elements of so many bytes.
+    pub fn put(&self, items: &[u8], size: usize, elements: &mut [u8]) {
+        fn walk(axes: &[(usize, usize)], place: usize, work: &mut dyn FnMut(usize)) {
+            match axes.split_first() {
+                None => work(place),
+                Some((&(length, step), rest)) => (0..length).for_each(|i| walk(rest, place + i * step, work)),
+            }
+        }
+        let mut places = vec![];
+        walk(&self.axes, self.at, &mut |place| places.push(place));
+        let mut items = items.chunks_exact(self.size);
+        for element in elements.chunks_exact_mut(size) {
+            for (place, item) in places.iter().zip(&mut items) {
+                element[*place..*place + self.size].copy_from_slice(item);
+            }
+        }
+    }
+
     /// The axes that it has behind those of the dataset.
     pub fn shape(&self) -> impl Iterator<Item = usize> {
         self.axes.iter().map(|axis| axis.0)

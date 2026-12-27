@@ -213,7 +213,7 @@ def test_other_processes_get_the_same_device(path):
 
 def test_which_devices_there_are(path):
     with pytest.raises(TypeError, match="jax.device_put"):
-        h5.File(path, "jax", device="cuda")
+        h5.File(path, library="jax", device="cuda")
     with pytest.raises(RuntimeError):
         h5.File(path, device="somewhere")
     assert h5.File(path, device="cpu")["flat"][0].device.type == "cpu"

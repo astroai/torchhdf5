@@ -440,6 +440,24 @@ impl Group {
         })
     }
 
+    /// Where the last link of a path leads, without going there. None if there is none.
+    pub fn target(&self, path: &str) -> Result<Option<Target>> {
+        let end = path.trim_end_matches('/');
+        let (group, name) = match end.rsplit_once('/') {
+            Some(("", name)) => ("/", name),
+            Some((group, name)) => (group, name),
+            None => ("", end),
+        };
+        if name.is_empty() {
+            return Ok(None);
+        }
+        self.file.store.look(|| {
+            let start = if path.starts_with('/') { &self.file.root() } else { self };
+            let Some((file, address)) = self.file.group(start.address_now()?).find(group, 0)? else { return Ok(None) };
+            file.group(address).link(name)
+        })
+    }
+
     fn find(&self, path: &str, links: usize) -> Result<Somewhere> {
         if links > MOST_LINKS {
             return damaged(format!("the links of {path} lead to each other"));

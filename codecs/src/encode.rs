@@ -15,6 +15,7 @@ pub struct Encoder {
     deflate: Option<(u8, Compressor)>,
     numbers: Packer,
     zstd: Option<zstd_safe::CCtx<'static>>,
+    seen: Vec<u32>,
 }
 
 impl Encoder {
@@ -52,6 +53,67 @@ impl Encoder {
         let len = lz4_flex::block::compress_into(bytes, out.sized(most)?);
         Ok(len.ok().filter(|&len| len < bytes.len()))
     }
+
+    /// The codec that h5py brings along.
+    pub fn lzf(&mut self, bytes: &[u8], out: &mut Buffer) -> Result<Option<usize>> {
+        self.seen.clear();
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        // What an earlier chunk left there must not change the bytes of this one.
+        self.seen.clear();
+        self.seen.resize(1 << SEEN, 0);
+        Ok(lzf_into(bytes, out.sized(bytes.len().saturating_sub(1))?, &mut self.seen))
+    }
+}
+
+/// So many bits say where three bytes were seen last.
+const SEEN: u32 = 14;
+
+/// None if `out` is too short.
+fn lzf_into(bytes: &[u8], out: &mut [u8], seen: &mut [u32]) -> Option<usize> {
+    // The most bytes that are written as they are, the most that are repeated, and how far away those can be.
+    const PLAIN: usize = 32;
+    const AGAIN: usize = 264;
+    const FAR: usize = 1 << 13;
+    let mut to = 0;
+    let mut put = |piece: &[u8]| {
+        out.get_mut(to..to + piece.len())?.copy_from_slice(piece);
+        to += piece.len();
+        Some(())
+    };
+    let plain = |piece: &[u8], put: &mut dyn FnMut(&[u8]) -> Option<()>| {
+        piece.chunks(PLAIN).try_for_each(|piece| {
+            put(&[piece.len() as u8 - 1])?;
+            put(piece)
+        })
+    };
+    let (mut at, mut start) = (0, 0);
+    while let Some(&[a, b, c]) = bytes.get(at..).and_then(<[u8]>::first_chunk) {
+        let three = u32::from_le_bytes([a, b, c, 0]);
+        let slot = &mut seen[(three.wrapping_mul(0x9E37_79B1) >> (32 - SEEN)) as usize];
+        // 0 stands for nowhere.
+        let before = (*slot as usize).wrapping_sub(1);
+        *slot = at as u32 + 1;
+        if before < at && at - before <= FAR && bytes[before..before + 3] == [a, b, c] {
+            let most = AGAIN.min(bytes.len() - at);
+            let same = bytes[at..at + most].iter().zip(&bytes[before..]).take_while(|(one, other)| one == other);
+            let len = same.count();
+            plain(&bytes[start..at], &mut put)?;
+            let (distance, code) = (at - before - 1, len - 2);
+            if code < 7 {
+                put(&[(code << 5 | distance >> 8) as u8, distance as u8])?;
+            } else {
+                put(&[(7 << 5 | distance >> 8) as u8, (code - 7) as u8, distance as u8])?;
+            }
+            at += len;
+            start = at;
+        } else {
+            at += 1;
+        }
+    }
+    plain(&bytes[start..], &mut put)?;
+    Some(to)
 }
 
 fn argument<T>(text: impl Into<String>) -> Result<T> {
@@ -108,7 +170,7 @@ impl<const N: usize> Work for Planes<'_, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Decoder, lz4, unshuffle};
+    use crate::{Decoder, lz4, lzf, unshuffle};
 
     #[test]
     fn there_and_back() {
@@ -141,11 +203,20 @@ mod tests {
         let len = encoder.lz4(&numbers, &mut packed).unwrap().unwrap();
         assert_eq!(lz4(&packed.bytes()[..len], &mut back).unwrap(), numbers.len());
         assert_eq!(back, numbers);
+        // Zeros, few and many of them, are the longest repeats.
+        for bytes in [&numbers[..], &[0; 100_000], &[7; 5], &[1, 2, 3].repeat(9_000), &numbers[..700]] {
+            let len = encoder.lzf(bytes, &mut packed).unwrap().unwrap();
+            let mut back = vec![9; bytes.len()];
+            assert_eq!(lzf(&packed.bytes()[..len], &mut back).unwrap(), bytes.len());
+            assert_eq!(back, bytes);
+        }
         let noise: Vec<u8> = (0..999u64).map(|i| (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as u8).collect();
         assert_eq!(encoder.zlib(4, &noise[..20], &mut packed).unwrap(), None);
         assert_eq!(encoder.zlib_of_numbers(&noise[..20], &mut packed).unwrap(), None);
         assert_eq!(encoder.zlib_of_numbers(&[], &mut packed).unwrap(), None);
         assert_eq!(encoder.lz4(&noise[..20], &mut packed).unwrap(), None);
+        assert_eq!(encoder.lzf(&noise[..20], &mut packed).unwrap(), None);
+        assert_eq!(encoder.lzf(&[], &mut packed).unwrap(), None);
         assert!(encoder.zlib(13, &noise, &mut packed).is_err());
     }
 }

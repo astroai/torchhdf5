@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bolide_base::{direct, pool};
 
+use super::out::Out;
 use crate::error::{Error, Result};
 
 /// Bytes on their way to a file. It has another name until [`Sink::finish`], and goes away without it.
@@ -55,39 +56,6 @@ impl Sink {
         Ok(())
     }
 
-    /// Room for so many bytes, at a multiple of 8.
-    pub fn room(&mut self, bytes: u64) -> u64 {
-        self.aligned(bytes, 8)
-    }
-
-    pub fn aligned(&mut self, bytes: u64, unit: u64) -> u64 {
-        let start = self.end.next_multiple_of(unit);
-        self.end = start + bytes;
-        start
-    }
-
-    pub fn write_at(&mut self, bytes: &[u8], at: u64) -> Result<()> {
-        let file = &mut self.file;
-        let done = file.seek(SeekFrom::Start(at)).and_then(|_| file.write_all(bytes));
-        self.is_broken |= done.is_err();
-        done.map_err(|error| Error::io(&self.path, &error))
-    }
-
-    /// The same for the numbers of a dataset. Many of them go past the page cache, if a disk takes them faster that way.
-    pub fn write_long(&mut self, bytes: &[u8], at: u64, threads: Option<usize>) -> Result<()> {
-        let threads = threads.unwrap_or_else(pool::available).max(1);
-        let done = direct::write_new_bytes(&self.file, at, bytes, threads);
-        self.is_broken |= done.is_err();
-        done.map_err(|error| Error::io(&self.path, &error))
-    }
-
-    /// Writes a structure at the end, and says where it is.
-    pub fn add(&mut self, bytes: &[u8]) -> Result<u64> {
-        let start = self.room(bytes.len() as u64);
-        self.write_at(bytes, start)?;
-        Ok(start)
-    }
-
     /// The length of the file.
     pub fn len(&self) -> u64 {
         self.end
@@ -117,6 +85,29 @@ impl Sink {
             // Some disks know no second names.
             Err(_) => fs::rename(&self.part, &self.path),
         }
+    }
+}
+
+impl Out for Sink {
+    fn aligned(&mut self, bytes: u64, unit: u64) -> u64 {
+        let start = self.end.next_multiple_of(unit);
+        self.end = start + bytes;
+        start
+    }
+
+    fn write_at(&mut self, bytes: &[u8], at: u64) -> Result<()> {
+        let file = &mut self.file;
+        let done = file.seek(SeekFrom::Start(at)).and_then(|_| file.write_all(bytes));
+        self.is_broken |= done.is_err();
+        done.map_err(|error| Error::io(&self.path, &error))
+    }
+
+    /// Many bytes go past the page cache, if a disk takes them faster that way.
+    fn write_long(&mut self, bytes: &[u8], at: u64, threads: Option<usize>) -> Result<()> {
+        let threads = threads.unwrap_or_else(pool::available).max(1);
+        let done = direct::write_new_bytes(&self.file, at, bytes, threads);
+        self.is_broken |= done.is_err();
+        done.map_err(|error| Error::io(&self.path, &error))
     }
 }
 

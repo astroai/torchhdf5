@@ -2,7 +2,8 @@
 
 import os
 from collections.abc import Mapping
-from itertools import accumulate
+from itertools import accumulate, product
+from math import prod
 
 from ._native import Dataset, Group, _load_files, _steadily, _Windows, join
 from ._ragged import Ragged
@@ -213,3 +214,53 @@ def each(dataset):
     # Whole chunks, so that none is decoded twice.
     for start, end in dataset._spans(max(1, PIECE // max(1, dataset.nbytes // max(1, len(dataset))))):
         yield from split(dataset[start:end])
+
+
+def masked(dataset, mask, **options):
+    """The elements where a mask for the first axes of the dataset is true, one after the other."""
+    shape = tuple(mask.shape)
+    if shape != dataset.shape[: len(shape)]:
+        raise IndexError(f"the mask has the shape {shape}, and the dataset has {dataset.shape}")
+    # Only rows in which something is wanted are read.
+    rows = mask.reshape(shape[0], prod(shape[1:])).any(1)
+    return _picked(dataset.read(rows, **options), mask[rows])
+
+
+def _picked(values, mask):
+    if isinstance(values, dict):
+        return {name: _picked(value, mask) for name, value in values.items()}
+    if isinstance(values, Ragged):
+        mask = mask.reshape(-1).tolist()
+        return [one for one, is_wanted in zip(values, mask, strict=True) if is_wanted]
+    if isinstance(values, list):
+        return list(_picked_of_lists(values, mask.tolist()))
+    if hasattr(values, "is_floating_point"):
+        import torch
+
+        return values[torch.as_tensor(mask)]
+    return values[mask.numpy() if hasattr(mask, "numpy") else mask]
+
+
+def _picked_of_lists(values, mask):
+    for value, wanted in zip(values, mask, strict=True):
+        if isinstance(wanted, list):
+            yield from _picked_of_lists(value, wanted)
+        elif wanted:
+            yield value
+
+
+def chunks(dataset, sel=None):
+    """An index for each chunk of a dataset, or for the part of each chunk that is in `sel`."""
+    if dataset.chunks is None:
+        raise TypeError("this dataset has no chunks")
+    sel = sel if isinstance(sel, tuple) else () if sel is None or sel is Ellipsis else (sel,)
+    if not all(isinstance(side, slice) for side in sel) or len(sel) > dataset.ndim:
+        raise TypeError("iter_chunks takes slices, one for each axis")
+    sides = []
+    for axis, (length, chunk) in enumerate(zip(dataset.shape, dataset.chunks, strict=True)):
+        start, stop, step = (sel[axis] if axis < len(sel) else slice(None)).indices(length)
+        if step != 1:
+            raise ValueError("iter_chunks takes slices with every element")
+        ends = [*range(start - start % chunk + chunk, stop, chunk), stop] if start < stop else []
+        sides.append([slice(max(start, (end - 1) // chunk * chunk), end, 1) for end in ends])
+    return product(*sides)

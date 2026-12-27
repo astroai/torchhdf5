@@ -71,7 +71,7 @@ def plain(thing):
 @pytest.mark.parametrize("library", ["torch", "jax"])
 def test_types(tmp_path, library):
     path = write(tmp_path / "file.h5", "types", "latest")
-    with h5py.File(path) as truth, h5.File(path, library) as file:
+    with h5py.File(path) as truth, h5.File(path, library=library) as file:
         for name, dataset in file["chunked"].items():
             wanted = truth["chunked"][name][...]
             narrow = {"int64": "int32", "uint64": "uint32", "float64": "float32", "complex128": "complex64"}
@@ -339,7 +339,7 @@ def test_ranges(path):
     same(out, images[[9, 10, 0, 1, 2]])
     name = file["table"].fields[0]
     same(file["table"].ranges([2], [4], field=name)[0], truth["table"][name][2:4])
-    rows = h5.File(path, "jax")["images"].ranges([1, 4], [2, 6])
+    rows = h5.File(path, library="jax")["images"].ranges([1, 4], [2, 6])
     assert isinstance(rows.values, jnp.ndarray) and [row.shape[0] for row in rows] == [1, 2]
     for starts, stops, error in (([3], [2], IndexError), ([-1], [2], IndexError), ([0], [len(cube) + 1], IndexError)):
         with pytest.raises(error):
@@ -485,7 +485,7 @@ truth = h5py.File(path)[name]
 for key in [slice(None), slice(100, -100), slice(None, None, 7)]:
     with open(path, "rb") as file:
         os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-    found = h5.File(path, "numpy")[name].read(key, threads=threads)
+    found = h5.File(path, library="numpy")[name].read(key, threads=threads)
     expected = truth[key]
     assert found.dtype == expected.dtype.newbyteorder("=") and np.array_equal(found, expected), key
 """
@@ -627,7 +627,7 @@ def test_wrong_files(tmp_path, path):
     with pytest.raises(OSError, match="missing"):
         h5.File(tmp_path / "half.h5")
     with pytest.raises(ValueError, match="tensorflow"):
-        h5.File(path, "tensorflow")
+        h5.File(path, library="tensorflow")
 
 
 def test_a_file_that_is_being_written(tmp_path):
@@ -676,7 +676,7 @@ assert file["names"][:2] == ["name 0", "name 1"] and file.attrs["unit"] == "m"
 out = torch.zeros(300, 7, dtype=torch.float64)
 file["flat"].read(out=out)
 assert len(h5.Samples(a=file["images"])[3]) == 1
-assert h5.File(sys.argv[1], None)["cube"][0].shape == (50, 60)
+assert h5.File(sys.argv[1], library=None)["cube"][0].shape == (50, 60)
 """
     subprocess.run([sys.executable, "-W", "ignore", "-c", code, str(path)], check=True)
 

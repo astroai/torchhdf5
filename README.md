@@ -6,7 +6,7 @@ of the format, and needs neither the HDF5 library nor NumPy.
 ```python
 import torchhdf5 as h5
 
-file = h5.File("data.h5")  # or h5.File("data.h5", "jax")
+file = h5.File("data.h5")  # or h5.File("data.h5", library="jax")
 file.keys()  # ['images', 'labels']
 images = file["images"]  # nothing is read yet
 images.shape, images.dtype  # (60000, 28, 28), torch.uint8
@@ -265,7 +265,7 @@ first time in a process. h5py took 110. What a program reads again and again com
 
 ## Files
 
-`h5.File(source, library="torch", *, device=None, cache=True, other_files="folder", fill_missing=False,
+`h5.File(source, mode="r", library="torch", *, device=None, cache=True, other_files="folder", fill_missing=False,
 while_written=False)`
 
 - `source` is a path, an open file, or an address for fsspec such as `s3://bucket/data.h5`.
