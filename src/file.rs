@@ -1,5 +1,6 @@
 //! Files, and the objects in them.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -9,12 +10,13 @@ use bolide_base::lock::Lock;
 use bolide_base::slow::wait_for_all;
 use bolide_base::{Error, Version, steady};
 
-use crate::attribute;
+use crate::attribute::{self, Attribute, Pieces};
 use crate::dataset::{About, Dataset};
 use crate::error::{Result, damaged, unsupported};
 use crate::link::{self, Link, Target};
 use crate::look::share;
 use crate::object::{Header, kind};
+use crate::raw::RawAttribute;
 use crate::store::{Needs, Place, Store};
 use crate::values::Part;
 
@@ -71,6 +73,8 @@ struct Known {
     paths: HashMap<String, u64>,
     datasets: HashMap<u64, Arc<About>>,
     links: HashMap<u64, Links>,
+    /// Which path leads to each object, if somebody has asked that.
+    names: Option<Arc<HashMap<u64, String>>>,
 }
 
 /// Objects by their paths, and more paths of the same objects with their addresses.
@@ -99,7 +103,32 @@ type Links = Option<Arc<HashMap<Vec<u8>, Target>>>;
 pub enum Object {
     Group(Group),
     Dataset(Dataset),
-    Datatype,
+    Datatype(NamedType),
+}
+
+/// A type with a name of its own, for all datasets that have it.
+#[derive(Clone)]
+pub struct NamedType {
+    pub file: Arc<File>,
+    /// Where it was when the file had this version.
+    pub address: u64,
+    version: Option<u64>,
+    way: Option<Arc<str>>,
+    /// What the file says about it, see [`Datatype::parse`](crate::Datatype::parse).
+    pub message: Arc<[u8]>,
+}
+
+impl Hash for NamedType {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.address.hash(state);
+    }
+}
+
+impl NamedType {
+    pub fn attributes(&self) -> Attributes {
+        let NamedType { file, address, version, way, .. } = self.clone();
+        Attributes { file, address, version, way }
+    }
 }
 
 impl File {
@@ -196,10 +225,37 @@ impl File {
             if [kind::SYMBOL_TABLE, kind::LINK_INFO, kind::LINK, kind::GROUP_INFO].into_iter().any(has) {
                 return Ok(Object::Group(self.group(address)));
             }
-            if has(kind::DATATYPE) {
-                return Ok(Object::Datatype);
+            if let Some(message) = header.find(kind::DATATYPE) {
+                let message = message.body(&self.store)?.into();
+                return Ok(Object::Datatype(NamedType { file: self.clone(), address, version, way: None, message }));
             }
             damaged(format!("the object at {address} is neither a group nor a dataset"))
+        })
+    }
+
+    /// A path that leads to the object at this address, or None if there is none. If there are several, it is the first one,
+    /// in the order of the names.
+    pub fn name_of(self: &Arc<Self>, address: u64) -> Result<Option<String>> {
+        self.store.look(|| {
+            if let Some(names) = self.known(|known| known.names.clone()).flatten() {
+                return Ok(names.get(&address).cloned());
+            }
+            let version = self.store.lasting();
+            let root = self.root();
+            let mut names = HashMap::from([(root.address_now()?, "/".to_string())]);
+            let (found, others) = root.walk_all()?;
+            let found = found.into_iter().map(|(path, object)| (object.address(), path));
+            for (address, path) in found.chain(others.into_iter().map(|again| (again.address, again.path))) {
+                let path = format!("/{path}");
+                match names.entry(address) {
+                    Entry::Vacant(place) => _ = place.insert(path),
+                    Entry::Occupied(mut known) if path.split('/').lt(known.get().split('/')) => _ = known.insert(path),
+                    Entry::Occupied(_) => {}
+                }
+            }
+            let answer = names.get(&address).cloned();
+            self.keep(version, |known| known.names = Some(Arc::new(names)));
+            Ok(answer)
         })
     }
 
@@ -344,11 +400,20 @@ impl Hash for Group {
 }
 
 impl Object {
+    fn address(&self) -> u64 {
+        match self {
+            Object::Group(group) => group.address,
+            Object::Dataset(dataset) => dataset.about.address,
+            Object::Datatype(named) => named.address,
+        }
+    }
+
     /// The same object, to which this path from the root has led.
     fn with_way(mut self, new: Arc<str>) -> Self {
         match &mut self {
-            Object::Group(Group { way, .. }) | Object::Dataset(Dataset { way, .. }) => *way = Some(new),
-            Object::Datatype => {}
+            Object::Group(Group { way, .. })
+            | Object::Dataset(Dataset { way, .. })
+            | Object::Datatype(NamedType { way, .. }) => *way = Some(new),
         }
         self
     }
@@ -378,7 +443,12 @@ impl Group {
     pub fn entries(&self) -> Result<Vec<(String, Option<Object>)>> {
         self.file.store.look(|| {
             let names = self.names()?;
-            let objects = self.file.each(names.len(), |i| self.get(&names[i]))?;
+            let get = |i: usize| match self.get(&names[i]) {
+                // Only the program that has made such a link knows where it leads.
+                Err(Error::Unsupported(_)) if matches!(self.link(&names[i])?, Some(Target::Unknown(_))) => Ok(None),
+                object => object,
+            };
+            let objects = self.file.each(names.len(), get)?;
             Ok(names.into_iter().zip(objects).collect())
         })
     }
@@ -560,14 +630,20 @@ impl Attributes {
     /// Calls `work` with the header of the object.
     fn look<T: Hash>(&self, work: impl Fn(&Store, &Header) -> Result<T>) -> Result<T> {
         let store = &self.file.store;
-        store.look(|| {
-            let address = self.file.address_now(self.address, self.way.as_ref(), self.version)?;
-            work(store, &Header::read(store, address)?)
-        })
+        store.look(|| work(store, &Header::read(store, self.address_now()?)?))
+    }
+
+    pub(crate) fn address_now(&self) -> Result<u64> {
+        self.file.address_now(self.address, self.way.as_ref(), self.version)
     }
 
     pub fn names(&self) -> Result<Vec<String>> {
         self.look(attribute::names)
+    }
+
+    /// Whether the object knows in which order they were made.
+    pub fn have_order(&self) -> Result<bool> {
+        self.look(|_, header| Ok(header.has_attribute_order))
     }
 
     /// All names and values, which takes less time than to get them one by one.
@@ -581,6 +657,17 @@ impl Attributes {
                     Ok((name, parts))
                 })
                 .collect()
+        })
+    }
+
+    /// The bytes of an attribute, and the message about their type.
+    pub fn raw(&self, name: &str) -> Result<Option<RawAttribute>> {
+        self.look(|store, header| {
+            let Some(message) = attribute::message(store, header, name.as_bytes())? else { return Ok(None) };
+            let attribute = Attribute::parse(store, &message)?;
+            let shape = (!attribute.space.is_null).then(|| attribute.space.shape.clone());
+            let kind = Pieces::of(store, &message)?.datatype;
+            Ok(Some(RawAttribute { kind, shape, elements: attribute.load_raw(store)? }))
         })
     }
 

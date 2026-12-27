@@ -25,7 +25,7 @@ use crate::write::dataset::unit;
 use crate::write::elements::heap;
 use crate::write::out::Out;
 use crate::write::pen;
-use crate::write::tree::Place;
+use crate::write::tree::{Place, UNIT};
 
 /// So many bytes are copied at once.
 const BAND: usize = 8 << 20;
@@ -56,7 +56,7 @@ impl Group {
                 return unsupported("datasets that are joined cannot be copied. A virtual dataset can have them");
             }
             Object::Dataset(dataset) => (&dataset.file, dataset.now()?.about.address),
-            Object::Datatype => return unsupported("only the path of a datatype can be copied"),
+            Object::Datatype(named) => (&named.file, named.attributes().address_now()?),
         };
         self.copy_from(file, address, name, how)
     }
@@ -167,14 +167,13 @@ impl<'a> Copier<'a> {
         let has = |kind| header.find(kind).is_some();
         let new = if has(kind::LAYOUT) {
             late.extend(self.dataset(hand, address, &header, &mut lines)?);
-            hand.new_header(&lines, SPARE)?
+            hand.new_header(&lines, header.has_attribute_order, SPARE)?
         } else if [kind::SYMBOL_TABLE, kind::LINK_INFO, kind::LINK, kind::GROUP_INFO].into_iter().any(has) {
             let links = if self.how.is_shallow && level > 0 { vec![] } else { link::links(store, &header)? };
             self.open.insert(address);
             let links = self.links(hand, address, links, level)?;
             self.open.remove(&address);
-            let is_ordered =
-                header.find(kind::LINK_INFO).is_some_and(|info| info.data().get(1).is_some_and(|x| x & 1 != 0));
+            let order = super::Order::of(&header);
             let mut complete = vec![];
             let mut loops = vec![];
             for (name, target) in links {
@@ -183,11 +182,11 @@ impl<'a> Copier<'a> {
                     Err(original) => loops.push((name, original)),
                 }
             }
-            let new = hand.new_group(&complete, is_ordered, std::mem::take(&mut lines))?;
+            let new = hand.new_group(&complete, order, std::mem::take(&mut lines))?;
             self.loops.extend(loops.into_iter().map(|(name, original)| (new, name, original)));
             new
         } else if has(kind::DATATYPE) {
-            hand.new_header(&lines, SPARE)?
+            hand.new_header(&lines, header.has_attribute_order, SPARE)?
         } else {
             return unsupported("this object is neither a group nor a dataset");
         };
@@ -353,7 +352,7 @@ impl<'a> Copier<'a> {
                 let tree =
                     Tree { store: hand.store, half: halves, chunk: &chunks.shape, element: datatype.size as u64 };
                 let rooms = &mut hand.state.rooms;
-                let (root, mut change) = tree.change(None, &new, &mut |bytes| rooms.take(bytes, 8))?;
+                let (root, mut change) = tree.change(None, &new, &mut |bytes| rooms.take(bytes, UNIT))?;
                 change.finish(&tree, &mut |bytes, address| hand.write_at(bytes, address))?;
                 Ok(pen::chunked(root, &chunks.shape, datatype.size))
             }

@@ -87,6 +87,7 @@ impl PyWriter {
             kind: dtype.map(kind_of).transpose()?,
             most: maxshape.map(|most| axes(&most)).transpose()?,
             fill: fillvalue,
+            ..How::default()
         };
         match (data, shape) {
             (None, Some(shape)) => how.declare(self, py, name, &shape)?,
@@ -115,7 +116,8 @@ impl PyWriter {
     ) -> PyResult<()> {
         let codec = codec(compression, level)?;
         let kind = dtype.map(kind_of).transpose()?;
-        How { codec, chunks, shuffle, checksum, is_table: true, kind, most: None, fill: None }.append(self, name, data)
+        let how = How { codec, chunks, shuffle, checksum, is_table: true, kind, ..How::default() };
+        how.append(self, name, data)
     }
 
     fn __setitem__(&self, name: &str, data: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -149,7 +151,7 @@ impl PyWriter {
         layout: &Bound<'_, PyAny>,
         fillvalue: Option<Bound<'_, PyAny>>,
     ) -> PyResult<()> {
-        virtuals::make(self, name, layout, fillvalue)
+        virtuals::make(self, name, layout, fillvalue, false)
     }
 
     /// Gives attributes to a dataset or a group. The name of the file itself is "/".

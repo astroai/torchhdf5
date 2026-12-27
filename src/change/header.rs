@@ -225,15 +225,17 @@ impl Draft {
 }
 
 impl Hand<'_> {
-    /// Writes a header to a new place, with spare room for so many bytes of messages.
-    pub fn new_header(&mut self, lines: &[Line], spare: usize) -> Result<u64> {
-        // The size has 4 bytes, and there are numbers for the attributes.
-        let form = Form { is_new: true, head: 6 };
+    /// Writes a header to a new place, with spare room for so many bytes of messages. With an order, it has numbers for the
+    /// attributes.
+    pub fn new_header(&mut self, lines: &[Line], has_order: bool, spare: usize) -> Result<u64> {
+        let form = Form { is_new: true, head: if has_order { 6 } else { 4 } };
         check(lines)?;
         let lines: Vec<&Line> = lines.iter().collect();
         let room = lines.iter().map(|line| form.size(line)).sum::<usize>() + spare;
         let Some((messages, _)) = form.pack(&lines, room) else { return argument("a header has no room") };
-        self.add_whole(&Pen(b"OHDR\x02\x06".to_vec()).u32(room as u32).put(&messages).check().0)
+        // The size has 4 bytes.
+        let flags = 2 | u8::from(has_order) << 2;
+        self.add_whole(&Pen(b"OHDR\x02".to_vec()).put(&[flags]).u32(room as u32).put(&messages).check().0)
     }
 
     /// Writes a header that has changed, in a single step: only one of its blocks changes. If there is no room for that,

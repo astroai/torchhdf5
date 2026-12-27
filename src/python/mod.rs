@@ -3,6 +3,7 @@
 mod attributes;
 mod change;
 mod dataset;
+mod datatype;
 mod file;
 mod give;
 mod goal;
@@ -12,6 +13,7 @@ mod join;
 mod links;
 mod load;
 mod mix;
+mod raw;
 mod select;
 mod value;
 mod virtuals;
@@ -42,10 +44,12 @@ use crate::store::{Place, Remote, Store};
 use crate::values::{Part, Pointer, load_many_into};
 use crate::virtuals::boxes;
 use crate::{
-    Ask, Attributes, Copying, Dataset, File, Group, Object, Options, Others, Request, Target, load_many, whole,
+    Ask, Attributes, Copying, Dataset, File, Group, NamedType, NewFile, Object, Options, Order, Others, Request,
+    Target, load_many, whole,
 };
 use attributes::{PyAttributes, Reference};
 use dataset::PyDataset;
+use datatype::PyDatatype;
 use file::PyFile;
 use give::{give, plain};
 use goal::{Delivery, Goal};
@@ -62,6 +66,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyGroup>()?;
     module.add_class::<PyFile>()?;
     module.add_class::<PyDataset>()?;
+    module.add_class::<PyDatatype>()?;
     module.add_class::<PyAttributes>()?;
     module.add_class::<Reference>()?;
     module.add_class::<HardLink>()?;
@@ -77,11 +82,25 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(join::join, module)?)?;
     module.add_function(wrap_pyfunction!(join::_join, module)?)?;
     module.add_function(wrap_pyfunction!(load::_load_files, module)?)?;
+    module.add_function(wrap_pyfunction!(load::_load_noted, module)?)?;
     module.add_function(wrap_pyfunction!(_shuffle, module)?)?;
     module.add_function(wrap_pyfunction!(_steadily, module)?)?;
     module.add_function(wrap_pyfunction!(_open, module)?)?;
     module.add_function(wrap_pyfunction!(_astype, module)?)?;
     module.add_function(wrap_pyfunction!(is_hdf5, module)?)?;
+    module.add_class::<raw::PyRaw>()?;
+    module.add_function(wrap_pyfunction!(raw::_type_of, module)?)?;
+    module.add_function(wrap_pyfunction!(raw::_elements, module)?)?;
+    module.add_function(wrap_pyfunction!(raw::_fill_of, module)?)?;
+    module.add_function(wrap_pyfunction!(raw::_attribute, module)?)?;
+    module.add_function(wrap_pyfunction!(raw::_reference, module)?)?;
+    module.add_function(wrap_pyfunction!(raw::_to_heap, module)?)?;
+    module.add_function(wrap_pyfunction!(raw::_region, module)?)?;
+    module.add_function(wrap_pyfunction!(raw::_forget_name, module)?)?;
+    module.add_function(wrap_pyfunction!(raw::_have_order, module)?)?;
+    module.add_function(wrap_pyfunction!(raw::_elsewhere, module)?)?;
+    module.add_function(wrap_pyfunction!(raw::_name_type, module)?)?;
+    module.add_function(wrap_pyfunction!(raw::_stored, module)?)?;
     let flush = wrap_pyfunction!(_flush_all, module)?;
     let py = module.py();
     py.import("atexit")?.call_method1("register", (&flush,))?;
@@ -120,6 +139,14 @@ impl Way {
         match self {
             Way::Name(name) => Some(name),
             Way::Address(_) | Way::Joined(_) => None,
+        }
+    }
+
+    /// The same, but for something to which a reference has led, the file says which name it has.
+    fn name_in(&self, py: Python<'_>, file: &Arc<File>) -> PyResult<Option<String>> {
+        match self {
+            Way::Address(address) => Ok(py.detach(|| file.name_of(*address))?),
+            _ => Ok(self.name().map(str::to_string)),
         }
     }
 
@@ -337,6 +364,11 @@ fn _open(source: Bound<'_, PyAny>, aim: Aim<'_>, options: Choices, way: Bound<'_
     wrap(py, home, object, way)
 }
 
+/// What `track_order` of h5py means.
+fn order_of(track_order: Option<bool>) -> Order {
+    track_order.map_or(Order::default(), |order| Order { links: order, attributes: order })
+}
+
 /// What to call to get an object again in another process.
 type Reopen<'py> = (Bound<'py, PyAny>, Bound<'py, PyTuple>);
 
@@ -368,7 +400,7 @@ impl Home {
 
 /// The group of what a name has led to.
 fn parent(py: Python<'_>, home: &Arc<Home>, way: &Way) -> PyResult<Py<PyAny>> {
-    let Some(name) = way.name() else {
+    let Some(name) = way.name_in(py, &home.file)? else {
         return Err(PyValueError::new_err("only what a name leads to is in a group"));
     };
     match name.trim_end_matches('/').rsplit_once('/') {
@@ -391,8 +423,6 @@ fn wrap(py: Python<'_>, home: Arc<Home>, object: Object, way: Way) -> PyResult<P
     match object {
         Object::Group(group) => Ok(Py::new(py, PyGroup { home, group, way })?.into_any()),
         Object::Dataset(dataset) => Ok(Py::new(py, PyDataset::new(home, dataset, way))?.into_any()),
-        Object::Datatype => {
-            Err(PyTypeError::new_err("this is a datatype with a name, which has no data. Datasets of this type have"))
-        }
+        Object::Datatype(named) => Ok(Py::new(py, PyDatatype { home, named, way })?.into_any()),
     }
 }

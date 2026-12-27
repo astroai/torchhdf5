@@ -60,7 +60,9 @@ impl Dataset {
             }
             labels[axis] = label.into();
             let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-            attributes.set_now(hand, LABELS, &Data::Texts(&labels), &[axes], Some(&Type::LongText))
+            // So does the HDF5 library.
+            let kind = if labels.iter().all(|label| label.is_ascii()) { Type::ascii() } else { Type::LongText };
+            attributes.set_now(hand, LABELS, &Data::Texts(&labels), &[axes], Some(&kind))
         })
     }
 

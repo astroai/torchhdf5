@@ -25,6 +25,9 @@ fn room(out: &mut dyn Out, bytes: u64) -> u64 {
     out.aligned(bytes, 8)
 }
 
+/// Nodes for chunks are never changed where they are, so they can be on two pages.
+pub const UNIT: u64 = 1;
+
 /// Writes nodes for children, which are in order, and nodes above them. There is one key more than there are children.
 /// The answer is where the highest node is.
 fn tree(out: &mut dyn Out, kind: u8, half: usize, mut keys: Vec<Vec<u8>>, mut children: Vec<u64>) -> Result<u64> {
@@ -33,7 +36,7 @@ fn tree(out: &mut dyn Out, kind: u8, half: usize, mut keys: Vec<Vec<u8>>, mut ch
     let mut level = 0;
     loop {
         let count = children.len().div_ceil(2 * half);
-        let start = room(out, count as u64 * size as u64);
+        let start = out.aligned(count as u64 * size as u64, if kind == 1 { UNIT } else { 8 });
         let address = |i: usize| start + i as u64 * size as u64;
         let mut nodes = Vec::with_capacity(count * size);
         for (i, part) in children.chunks(2 * half).enumerate() {

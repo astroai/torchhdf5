@@ -197,6 +197,22 @@ def test_random_parts(folder, seed):
     assert np.array_equal(read(folder / "v.h5"), expected)
 
 
+def test_a_whole_dataset_for_some_places(folder):
+    """These were wrong numbers once: each of the places had all of the source for itself."""
+    with h5py.File(folder / "source.h5", "w") as file:
+        file["x"], file["wide"] = np.arange(5), np.arange(20).reshape(5, 4)
+    layout, wide = h5.VirtualLayout(12, "i8"), h5.VirtualLayout((9, 4), "i8")
+    layout[[1, 4, 5, 8, 11]] = h5.VirtualSource("source.h5", "x", 5)
+    wide[[0, 1, 4, 6, 7]] = h5.VirtualSource("source.h5", "wide", (5, 4))
+    with h5.File(folder / "v.h5", "w") as file:
+        file.create_virtual_dataset("v", layout, fillvalue=-1)
+        file.create_virtual_dataset("wide", wide, fillvalue=-1)
+    assert read(folder / "v.h5").tolist() == [-1, 0, -1, -1, 1, 2, -1, -1, 3, -1, -1, 4]
+    expected = np.full((9, 4), -1)
+    expected[[0, 1, 4, 6, 7]] = np.arange(20).reshape(5, 4)
+    assert np.array_equal(read(folder / "v.h5", "wide"), expected)
+
+
 def test_texts_and_lists_of_other_files(folder):
     floats, numbers = h5py.vlen_dtype("f4"), h5py.vlen_dtype("i8")
     table = [("name", h5py.string_dtype()), ("number", "i4"), ("list", numbers)]

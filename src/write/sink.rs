@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bolide_base::{direct, pool};
 
-use super::out::Out;
+use super::out::{Out, Piece, keep};
 use crate::error::{Error, Result};
 
 /// Bytes on their way to a file. It has another name until [`Sink::finish`], and goes away without it.
@@ -19,6 +19,7 @@ pub struct Sink {
     replace: bool,
     /// Where the next structure can begin.
     end: u64,
+    piece: Option<Piece>,
     /// Something went wrong in the middle of a dataset, so the file must not get its name.
     pub is_broken: bool,
     is_done: bool,
@@ -37,7 +38,8 @@ impl Sink {
         let part = path.with_file_name(format!(".{}.{}-{number}.part", name.to_string_lossy(), std::process::id()));
         let file = OpenOptions::new().write(true).create_new(true).open(&part);
         let file = file.map_err(|error| Error::io(path, &error))?;
-        let sink = Self { file, path: path.into(), part, replace, end: 0, is_broken: false, is_done: false };
+        let sink =
+            Self { file, path: path.into(), part, replace, end: 0, piece: None, is_broken: false, is_done: false };
         sink.check()?;
         Ok(sink)
     }
@@ -91,6 +93,14 @@ impl Sink {
 impl Out for Sink {
     fn path(&self) -> Option<&Path> {
         Some(&self.path)
+    }
+
+    fn take_piece(&mut self) -> Option<Piece> {
+        self.piece.take()
+    }
+
+    fn keep_piece(&mut self, piece: Piece) {
+        keep(&mut self.piece, piece);
     }
 
     fn aligned(&mut self, bytes: u64, unit: u64) -> u64 {

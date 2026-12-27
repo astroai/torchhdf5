@@ -13,6 +13,8 @@ mod room;
 mod scales;
 
 pub use copy::Copying;
+pub use data::entries;
+pub use object::{NewFile, Order};
 
 use std::collections::BTreeMap;
 use std::fs::{self, TryLockError};
@@ -29,7 +31,7 @@ use room::Rooms;
 use crate::error::{Error, Result, damaged, unsupported};
 use crate::object::Header;
 use crate::store::Store;
-use crate::write::out::Out;
+use crate::write::out::{Out, Piece, keep};
 use crate::write::pen::Pen;
 
 /// The file grows by at least so many bytes, so that its length is not written for each dataset.
@@ -49,6 +51,7 @@ pub struct State {
     /// Half of the most children of the nodes of groups and of chunks, and of the links in a list.
     halves: Halves,
     threads: Option<usize>,
+    piece: Option<Piece>,
     /// Chunks that have changed, by the address of their dataset.
     trays: BTreeMap<u64, Tray>,
     /// Bytes of those that are not in the file yet.
@@ -223,7 +226,7 @@ impl Changes {
         // Some programs put bytes of their own behind the end.
         rooms.clean = store.len();
         let trays = BTreeMap::new();
-        let state = State { disk, path, front, rooms, halves, threads, trays, waiting: 0, clock: 0 };
+        let state = State { disk, path, front, rooms, halves, threads, piece: None, trays, waiting: 0, clock: 0 };
         Ok(Self(Some(Box::new(state))))
     }
 
@@ -368,6 +371,14 @@ impl Hand<'_> {
 impl Out for Hand<'_> {
     fn path(&self) -> Option<&Path> {
         Some(&self.state.path)
+    }
+
+    fn take_piece(&mut self) -> Option<Piece> {
+        self.state.piece.take()
+    }
+
+    fn keep_piece(&mut self, piece: Piece) {
+        keep(&mut self.state.piece, piece);
     }
 
     fn aligned(&mut self, bytes: u64, unit: u64) -> u64 {

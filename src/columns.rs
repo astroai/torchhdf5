@@ -247,6 +247,11 @@ impl Want {
         Ok(Want { at: column.at, axes, run, converter, size })
     }
 
+    /// Whole elements of so many bytes, as they are.
+    pub fn whole(size: usize) -> Want {
+        Want { at: 0, axes: vec![], run: size, converter: None, size }
+    }
+
     /// Whether elements of so many bytes can go to the output as they are, and be finished there.
     pub fn is_in_place(&self, element: usize) -> bool {
         self.run == element && self.converter.is_none_or(|converter| converter.is_in_place())

@@ -1,5 +1,7 @@
 //! New virtual datasets.
 
+#[cfg(feature = "python")]
+use std::iter::once;
 use std::path::{Path, PathBuf};
 
 use super::*;
@@ -156,10 +158,11 @@ impl VirtualSource {
             parts = all;
         }
         let (name, path) = (self.file.name(file)?, self.file.escaped(&self.path));
+        let is_whole = self.there.is_none() && parts.len() == 1;
         all.extend(parts.into_iter().map(|(here, there)| Mapping {
             file: name.clone(),
             path: path.clone(),
-            source: if self.there.is_none() { Selection::All } else { Selection::Slabs(there) },
+            source: if is_whole { Selection::All } else { Selection::Slabs(there) },
             here: Selection::Slabs(here),
         }));
         Ok(())
@@ -261,6 +264,68 @@ impl Selection {
             pen.u64(slab.count.unwrap_or(u64::MAX)).u64(slab.block.unwrap_or(u64::MAX))
         })
     }
+}
+
+/// These elements of a dataset, as the heap of a file has them for a reference to a part of it.
+#[cfg(feature = "python")]
+pub fn region(requests: &[Request], shape: &[u64]) -> Result<Vec<u8>> {
+    let is_all = |request: &Request| {
+        let is_whole = |(axis, &length): (&Axis, &u64)| matches!(*axis, Axis::Range { start: 0, step: 1, count } if count as u64 == length);
+        request.starts.is_none() && request.axes.iter().zip(shape).all(is_whole)
+    };
+    if requests.len() == 1 && is_all(&requests[0]) {
+        return Ok(Selection::All.write(Pen::default()).0);
+    }
+    if shape.iter().any(|&length| length > u32::MAX.into()) {
+        return unsupported("a reference to a part of a dataset with an axis that is so long");
+    }
+    let mut boxes: Vec<Vec<Range<u64>>> = vec![];
+    for request in requests {
+        let firsts =
+            request.starts.as_ref().map_or_else(|| vec![0], |starts| starts.iter().map(|start| start.0).collect());
+        for first in firsts {
+            let mut some = vec![vec![]];
+            for (i, axis) in request.axes.iter().enumerate() {
+                let sides = sides(axis, if i == 0 { first } else { 0 });
+                if some.len().saturating_mul(sides.len()) as u64 > MOST_BOXES {
+                    return unsupported("a reference to a region with so many parts");
+                }
+                let add = |made: &Vec<Range<u64>>| -> Vec<Vec<Range<u64>>> {
+                    sides.iter().map(|side| made.iter().chain([side]).cloned().collect()).collect()
+                };
+                some = some.iter().flat_map(add).collect();
+            }
+            boxes.append(&mut some);
+        }
+    }
+    if boxes.is_empty() {
+        return Ok(Selection::Nothing.write(Pen::default()).0);
+    }
+    let bytes = 8 + boxes.len() * shape.len() * 8;
+    let pen = Pen::default().u32(2).u32(1).u32(0).u32(bytes as u32).u32(shape.len() as u32).u32(boxes.len() as u32);
+    let corner = |pen: Pen, one: &Vec<Range<u64>>| {
+        let pen = one.iter().fold(pen, |pen, side| pen.u32(side.start as u32));
+        one.iter().fold(pen, |pen, side| pen.u32(side.end as u32 - 1))
+    };
+    Ok(boxes.iter().fold(pen, corner).0)
+}
+
+/// Elements of an axis as pieces without gaps.
+#[cfg(feature = "python")]
+fn sides(axis: &Axis, first: u64) -> Vec<Range<u64>> {
+    let mut sides: Vec<Range<u64>> = vec![];
+    let mut add = |at: u64| match sides.last_mut() {
+        Some(last) if last.end == at => last.end += 1,
+        Some(last) if last.end > at => {}
+        _ => sides.push(at..at + 1),
+    };
+    match *axis {
+        Axis::Range { count: 0, .. } => {}
+        Axis::Range { start, step: 1, count } => return once(first + start..first + start + count as u64).collect(),
+        Axis::Range { start, step, count } => (0..count as u64).for_each(|i| add(first + start + i * step)),
+        Axis::List(ref list) => list.iter().for_each(|element| add(first + element.0)),
+    }
+    sides
 }
 
 /// The parts of a virtual dataset in the file `path`, as the heap of a file has them. All of them have to be in a dataset

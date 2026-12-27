@@ -1,6 +1,7 @@
 //! Everything that is in some groups, or many datasets at once.
 
 use super::*;
+use crate::Values;
 
 /// How many threads read these.
 pub fn threads_for(py: Python<'_>, datasets: &[Dataset], threads: Option<usize>) -> Option<usize> {
@@ -47,11 +48,15 @@ pub struct Everything {
     /// All datasets of all of them, and the number of the [`Wanted`] to which each belongs.
     datasets: Vec<Dataset>,
     owners: Vec<usize>,
+    /// The attribute of the first file that somebody wants too.
+    note: Vec<Part>,
 }
 
 impl Everything {
     /// If there is nothing at a path, the answer is the number of this one, and whether there is a datatype.
-    fn find(all: &[Wanted]) -> Result<Result<Self, (usize, bool)>, Error> {
+    fn find(all: &[Wanted], note: Option<&str>) -> Result<Result<Self, (usize, bool)>, Error> {
+        let attributes = all[0].group.file.root().attributes();
+        let note = note.map(|name| attributes.get(name)).transpose()?.flatten().unwrap_or_default();
         let find = |i: usize| all[i].find();
         let is_one_file = all.iter().all(|one| Arc::ptr_eq(&one.group.file, &all[0].group.file));
         let found = if is_one_file { all[0].group.file.each(all.len(), find) } else { for_files(all.len(), find) };
@@ -76,7 +81,7 @@ impl Everything {
                 }
             }
         }
-        Ok(Ok(Self { objects, inside, datasets, owners }))
+        Ok(Ok(Self { objects, inside, datasets, owners, note }))
     }
 
     /// If all of this is the same as `before`, but some datasets are longer now, they stay as long as they were. So a program
@@ -95,13 +100,23 @@ impl Everything {
 /// Everything that belongs to these objects, in memory: what `dataset[...]` is for a dataset, and a dict for a group.
 /// Many small datasets are read at the same time. All that comes from one file is of the same version of it.
 pub fn load_whole<'py>(py: Python<'py>, wanted: &[Wanted], threads: Option<usize>) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    let Some(first) = wanted.first() else { return Ok(vec![]) };
+    Ok(load_noted(py, wanted, None, threads)?.0)
+}
+
+/// The same with a text that is an attribute of the first file, if it has one with this name.
+fn load_noted<'py>(
+    py: Python<'py>,
+    wanted: &[Wanted],
+    note: Option<&str>,
+    threads: Option<usize>,
+) -> PyResult<(Vec<Bound<'py, PyAny>>, Option<String>)> {
+    let Some(first) = wanted.first() else { return Ok((vec![], None)) };
     let stores: Vec<_> = wanted.iter().map(|one| &one.group.file.store).collect();
     let mut brought = None;
     // This takes turns with other threads, which may wait for us to change a file of our own.
     if first.home.goal.has_device() && !stores.iter().any(|store| store.can_change()) {
         let bring = || {
-            Ok(py.detach(|| Everything::find(wanted))?.map(|all| {
+            Ok(py.detach(|| Everything::find(wanted, note))?.map(|all| {
                 let values = bring_all(py, wanted, &all, threads);
                 (all, values)
             }))
@@ -114,7 +129,7 @@ pub fn load_whole<'py>(py: Python<'py>, wanted: &[Wanted], threads: Option<usize
         None => {
             let mut before = None;
             let load = || {
-                let all = match Everything::find(wanted)? {
+                let all = match Everything::find(wanted, note)? {
                     Ok(all) => all.no_longer_than(before.as_ref()),
                     Err(missing) => return Ok(Err(missing)),
                 };
@@ -132,7 +147,7 @@ pub fn load_whole<'py>(py: Python<'py>, wanted: &[Wanted], threads: Option<usize
             })
         }
     };
-    let (Everything { objects, inside, .. }, values) =
+    let (Everything { objects, inside, note, .. }, values) =
         found.map_err(|(i, is_datatype)| wanted[i].is_not(is_datatype))?;
     let mut values = values?.into_iter();
     let mut next = || values.next().ok_or_else(|| PyErr::from(Error::Internal("a dataset is missing".into())));
@@ -159,7 +174,7 @@ pub fn load_whole<'py>(py: Python<'py>, wanted: &[Wanted], threads: Option<usize
             }
             let (group, name) = place(&groups, &path);
             match object {
-                Object::Datatype => {}
+                Object::Datatype(_) => {}
                 Object::Group(_) => {
                     let dict = PyDict::new(py);
                     group.set_item(name, &dict)?;
@@ -184,7 +199,26 @@ pub fn load_whole<'py>(py: Python<'py>, wanted: &[Wanted], threads: Option<usize
         }
         answers.push(whole.into_any());
     }
-    Ok(answers)
+    let note = match &note[..] {
+        [Part { values: Values::Texts(texts), .. }] => {
+            texts.get(0).map(|text| String::from_utf8_lossy(text).into_owned())
+        }
+        _ => None,
+    };
+    Ok((answers, note))
+}
+
+/// What is at a path of a file, in memory, and a text that is an attribute of the file, or None. Both are of the same version.
+#[pyfunction]
+pub fn _load_noted<'py>(
+    py: Python<'py>,
+    file: PyRef<'py, PyGroup>,
+    path: Option<String>,
+    note: &str,
+    threads: Option<usize>,
+) -> PyResult<(Bound<'py, PyAny>, Option<String>)> {
+    let (mut found, note) = load_noted(py, &[file.want(path)], Some(note), threads)?;
+    Ok((found.remove(0), note))
 }
 
 /// Datasets for a GPU come into the memory of this computer up to so many bytes at a time.

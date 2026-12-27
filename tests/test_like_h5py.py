@@ -83,14 +83,14 @@ def test_which_files_are_hdf5(path, tmp_path):
 
 
 def test_visit(files):
-    def names(file, skip=()):
+    def names(file):
         all, items = [], []
         file.visit(all.append)
         file.visititems(lambda name, thing: items.append((name, thing.name, getattr(thing, "shape", None))))
-        return [name for name in all if name not in skip], [item for item in items if item[0] not in skip]
+        return all, items
 
     theirs, ours = files
-    assert names(ours) == names(theirs, skip=["type"])
+    assert names(ours) == names(theirs)
     assert names(ours["group"]) == names(theirs["group"])
 
 
@@ -217,7 +217,7 @@ def test_axes(files):
     assert len(ours[0]) == 1 and len(ours[1]) == 0
     assert np.array_equal(ours[0][0][...], theirs[0][0][...])
     assert np.array_equal(ours[0]["time"][...], theirs[0]["time"][...])
-    assert ours[0].items()[0][1].name is None
+    assert ours[0][0].name == theirs[0][0].name
     with pytest.raises(KeyError):
         ours[1]["time"]
     with pytest.raises(IndexError):

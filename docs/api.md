@@ -18,6 +18,7 @@ File(
     fill_missing: bool=False,
     while_written: bool=False,
     threads: int | None=None,
+    userblock_size: int=0,
     **options: Any,
 )
 ```
@@ -44,6 +45,8 @@ h5py calls this `swmr`, which works as well. Its other choices, such as `rdcc_nb
   The path, or None if the file is only in memory.
 - **`mode: str`**  
   "r" if the file is open to be read, and "r+" if it can change.
+- **`userblock_size: int`**  
+  So many bytes are in front of it, with which everybody can do what they want.
 - **`flush() -> None`**  
   Writes what is in memory to the file, so that other programs see it.
 - **`close() -> None`**  
@@ -54,7 +57,7 @@ h5py calls this `swmr`, which works as well. Its other choices, such as `rdcc_nb
 A group of datasets and of other groups. It is used like a dict.
 
 - **`name: str | None`**  
-  The path of the group, or None if a reference has led to it.
+  The path of the group, or None if no name leads to it.
 - **`file: File`**  
   The file that it is in.
 - **`parent: Group`**  
@@ -65,9 +68,9 @@ A group of datasets and of other groups. It is used like a dict.
   The place of this group, which can be an element or an attribute somewhere else in the file.
 - **`keys() -> list[str]`**  
   The names of what is in it: in the order in which they were given, if the file knows it, and otherwise sorted.
-- **`values() -> list[Group | Dataset | None]`**  
+- **`values() -> list[Group | Dataset | Datatype | None]`**  
   What is in it. A link that leads nowhere is None.
-- **`items() -> list[tuple[str, Group | Dataset | None]]`**  
+- **`items() -> list[tuple[str, Group | Dataset | Datatype | None]]`**  
   The names, each with what it leads to.
 - **`get(path: str, default: Any=None, getclass: bool=False, getlink: bool=False) -> Any`**  
   `group[path]`, or `default` if there is nothing. With `getclass`, it is the class of the object. With `getlink`, it is how the name leads there: `HardLink`, `SoftLink` or `ExternalLink`.
@@ -77,17 +80,17 @@ A group of datasets and of other groups. It is used like a dict.
   Does what `visit` does, for a function that also gets the group or the dataset itself.
 - **`links() -> dict[str, str | tuple[str, str]]`**  
   Where the links that lead elsewhere lead: a path for each of their names, or a file and a path in it.
-- **`walk(*, all_names: bool=False) -> list[tuple[str, Group | Dataset]]`**  
+- **`walk(*, all_names: bool=False) -> list[tuple[str, Group | Dataset | Datatype]]`**  
   The paths of all groups and datasets below this one, each with its object, and those closer to it first. Links to other places are not followed. An object with several names comes once, or with `all_names` once for each name of a dataset.
 - **`load(paths: Sequence[str] | None=None, *, out: dict[str, Any] | None=None, threads: int | None=None) -> dict[str, Any]`**  
   Everything that `walk` finds, in memory: a dict for each group, with what `dataset[...]` is for each dataset. Many small datasets are read at the same time. A dataset with several names is the same tensor under each of them.
-- **`create_group(name: str, track_order: bool | None=False) -> Group`**  
-  Makes a group, and those that it is in. With `track_order`, it knows in which order its names were given.
+- **`create_group(name: str, track_order: bool | None=None) -> Group`**  
+  Makes a group, and those that it is in. With `track_order`, it knows in which order its names were given. If that is false, it does not know that of its attributes either.
 - **`require_group(name: str) -> Group`**  
   The group with this name, which is made if it is not there.
-- **`create_dataset(name: str, shape: Shape | None=None, dtype: Any=None, data: Any=None, *, chunks: Chunks=None, maxshape: int | Sequence[int | None] | None=None, compression: AnyCodec=None, compression_opts: Any=None, shuffle: bool | None=None, fletcher32: bool | None=None, fillvalue: Any=None, attrs: dict[str, Any] | None=None, **options: Any) -> Dataset`**  
+- **`create_dataset(name: str, shape: Shape | None=None, dtype: Any=None, data: Any=None, *, chunks: Chunks=None, maxshape: int | Sequence[int | None] | None=None, compression: AnyCodec=None, compression_opts: Any=None, shuffle: bool | None=None, fletcher32: bool | None=None, fillvalue: Any=None, attrs: dict[str, Any] | None=None, track_order: bool | None=None, **options: Any) -> Dataset`**  
   Makes a dataset, with the arguments of h5py: from `data`, or with a `shape` and a `dtype`, full of `fillvalue`.
-- **`create_virtual_dataset(name: str, layout: VirtualLayout | Dataset, fillvalue: Any=None) -> Dataset`**  
+- **`create_virtual_dataset(name: str, layout: VirtualLayout | Dataset, fillvalue: Any=None, track_order: bool | None=None) -> Dataset`**  
   Makes a dataset whose elements are in other ones, as a `VirtualLayout` says. It also takes a dataset that `join` has made. What has no part has the `fillvalue`.
 - **`build_virtual_dataset(name: str, shape: Shape, dtype: Any=None, maxshape: int | Sequence[int | None] | None=None, fillvalue: Any=None) -> AbstractContextManager[VirtualLayout]`**  
   Makes a virtual dataset with a `with` block, which gives the `VirtualLayout` that is to be filled.
@@ -103,7 +106,7 @@ A group of datasets and of other groups. It is used like a dict.
   Removes everything that is in this group.
 - **`move(source: str, dest: str) -> None`**  
   Gives something another name, which can be in another group.
-- **`copy(source: str | Group | Dataset, dest: str | Group, name: str | None=None, shallow: bool=False, expand_soft: bool=False, expand_external: bool=False, expand_refs: bool=False, without_attrs: bool=False) -> None`**  
+- **`copy(source: str | Group | Dataset | Datatype, dest: str | Group, name: str | None=None, shallow: bool=False, expand_soft: bool=False, expand_external: bool=False, expand_refs: bool=False, without_attrs: bool=False) -> None`**  
   Copies a dataset or a group with everything in it. `source` is a path in this group, or something in any file. `dest` is a path in this group, or another group, which can be in another file. Then the copy has the same name there, or this `name`. Chunks are copied as they are, without unpacking.
 
 ### `h5.Dataset`
@@ -114,7 +117,7 @@ An index has numbers, slices, an ellipsis and one list of numbers in any order, 
 If the elements have several parts, the tensors come as a dict, and a name in the index reads only that part.
 
 - **`name: str | None`**  
-  The path of the dataset, or None if a reference has led to it.
+  The path of the dataset, or None if no name leads to it.
 - **`attrs: Attributes`**  
   What is noted about the dataset, like a dict. See `Attributes`.
 - **`file: File`**  
@@ -510,7 +513,7 @@ The place of an object of a file, which some datasets and attributes have. `file
   Where the object is in the file.
 - **`region: list[tuple[slice, ...]] | None`**  
   The part of the dataset that is meant, as a list of boxes. Each of them is an index for the dataset. None stands for all of it.
-- **`open() -> Group | Dataset`**  
+- **`open() -> Group | Dataset | Datatype`**  
   The object to which it leads.
 
 ### `h5.Array`

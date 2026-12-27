@@ -574,6 +574,12 @@ impl Store {
         }
     }
 
+    /// How many bytes are in front of the file itself. Its addresses begin behind them.
+    #[cfg_attr(not(feature = "python"), expect(dead_code, reason = "only Python shows it"))]
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
     /// Whether an object that was at this address in some version of the file is there now. None if only its name tells.
     pub fn is_there(&self, address: u64, version: Option<u64>) -> Option<bool> {
         let ours = self.ours()?;

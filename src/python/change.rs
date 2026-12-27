@@ -1,6 +1,7 @@
 //! What changes a file: new things in a group, and other elements in a dataset.
 
 use super::how::{New, Place};
+use super::raw::PyRaw;
 use super::*;
 use crate::columns::Item;
 use crate::{About, Axis, Datatype, Type};
@@ -9,7 +10,7 @@ impl Place for PyGroup {
     const HAS_LONG_TEXTS: bool = true;
 
     fn group(&self, py: Python<'_>, name: &str) -> PyResult<()> {
-        py.detach(|| self.group.make_group(name, false))?;
+        py.detach(|| self.group.make_group(name, Order::default()))?;
         Ok(())
     }
 
@@ -41,13 +42,15 @@ impl PyGroup {
     /// Gives a name to something: to another object of the file, to a path, or to new data.
     pub fn set(&self, name: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let py = value.py();
-        let object = match (value.cast::<PyDataset>(), value.cast::<PyGroup>()) {
-            (Ok(dataset), _) => {
-                let dataset = &dataset.get().dataset;
-                Some((&dataset.file, dataset.about.address))
-            }
-            (_, Ok(group)) => Some((&group.get().group.file, group.get().group.address)),
-            _ => None,
+        let object = if let Ok(dataset) = value.cast::<PyDataset>() {
+            let dataset = &dataset.get().dataset;
+            Some((&dataset.file, dataset.about.address))
+        } else if let Ok(group) = value.cast::<PyGroup>() {
+            Some((&group.get().group.file, group.get().group.address))
+        } else if let Ok(named) = value.cast::<PyDatatype>() {
+            Some((&named.get().named.file, named.get().named.address))
+        } else {
+            None
         };
         let target = if let Some((file, address)) = object {
             if !Arc::ptr_eq(file, &self.group.file) {
@@ -59,6 +62,10 @@ impl PyGroup {
             Target::Path(link.get().path.clone())
         } else if let Ok(link) = value.cast::<ExternalLink>() {
             Target::Other { file: link.get().filename.clone(), path: link.get().path.clone() }
+        } else if is_dtype(value)? {
+            let kind = kind_of(value)?;
+            py.detach(|| self.group.make_type(name, &kind, Order::default()))?;
+            return Ok(());
         } else {
             return How::default().put(self, name, value, None);
         };
@@ -86,10 +93,13 @@ pub fn write(dataset: &PyDataset, key: &Bound<'_, PyAny>, value: &Bound<'_, PyAn
         }
     };
     let depth = field.map_or(0, |field| own.first().map_or(1, |column| depth_of(column, field)));
-    let row = rows_of(value, &own, depth)?;
+    let is_raw = value.is_instance_of::<PyRaw>();
+    let row = if is_raw { None } else { rows_of(value, &own, depth)? };
     let value = row.as_ref().unwrap_or(value);
     let (each, is_list): (Vec<usize>, _) = match &own[..] {
-        [column] if column.names.len() == depth => (column.shape().collect(), matches!(column.item, Item::List(_))),
+        [column] if column.names.len() == depth && !is_raw => {
+            (column.shape().collect(), matches!(column.item, Item::List(_)))
+        }
         _ => (vec![], false),
     };
     let value = match is_list {
@@ -109,6 +119,12 @@ pub fn write(dataset: &PyDataset, key: &Bound<'_, PyAny>, value: &Bound<'_, PyAn
         py.detach(|| value.with(|data, _| now.write(request, &data, field)))?;
     }
     Ok(())
+}
+
+/// Whether this is a type of PyTorch or of NumPy, and nothing that has one.
+fn is_dtype(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let class = value.get_type();
+    Ok(class.name()?.to_cow()?.ends_with("dtype") || class.name()?.to_cow()?.ends_with("DType"))
 }
 
 /// Lists of something, for [`Value::like`], which only has to know that.

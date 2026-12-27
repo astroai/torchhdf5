@@ -100,6 +100,13 @@ impl Type {
         }
     }
 
+    /// Texts of any length that are ASCII.
+    pub fn ascii() -> Self {
+        let mut message = Type::LongText.message();
+        message[2] = 0;
+        Type::Known(message, 16)
+    }
+
     pub fn is_number(&self) -> bool {
         matches!(self, Type::Number(_) | Type::Labels(..))
     }
@@ -224,6 +231,16 @@ pub fn parts(slot: &[u8]) -> Vec<u8> {
 pub fn chunked(index: u64, shape: &[u64], size: usize) -> Vec<u8> {
     let pen = Pen(vec![3, 2, shape.len() as u8 + 1]).u64(index);
     shape.iter().fold(pen, |pen, &length| pen.u32(length as u32)).u32(size as u32).0
+}
+
+/// The same without numbers.
+pub fn object_by_name(messages: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    let len = messages.iter().map(|(_, message)| 4 + message.len()).sum::<usize>();
+    let pen = Pen(b"OHDR\x02\x02".to_vec()).u32(len as u32);
+    let add = |pen: Pen, (kind, message): &(u16, Vec<u8>)| {
+        pen.put(&[*kind as u8]).u16(message.len() as u16).put(&[0]).put(message)
+    };
+    messages.iter().fold(pen, add).check().0
 }
 
 /// An object with its messages. They get numbers, so that attributes and links stay in the order in which they came.

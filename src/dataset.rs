@@ -606,6 +606,19 @@ impl Dataset {
         self.look(read, || print(self.about.shape(), requests, wants, canvases))
     }
 
+    /// Reads whole elements as the file has them.
+    pub(crate) fn read_raw(&self, requests: &[Request], canvas: &Canvas<'_>, threads: Option<usize>) -> Result<()> {
+        let want = Want::whole(self.about.datatype.size);
+        let (wants, canvases) = (from_ref(&want), from_ref(canvas));
+        let read = |now: &Dataset| match &now.about.outside {
+            Outside::Joined(joined) => joined.each(now, requests, threads, |dataset, wanted, threads| {
+                dataset.read_raw(wanted, canvas, Some(threads))
+            }),
+            _ => now.read_wants(requests, wants, canvases, threads),
+        };
+        self.look(read, || print(self.about.shape(), requests, wants, canvases))
+    }
+
     /// Says that it is needed soon, or the first part of it, if that is one place in a file.
     pub(crate) fn prepare(&self) {
         if is_slow()
@@ -675,7 +688,7 @@ impl Dataset {
             (Outside::Files(files), _) => Storage::Flat(files, 0, Where::Anywhere),
             (Outside::Unreachable(error), _) => return Err(error.clone()),
             (Outside::Mappings(_) | Outside::Joined(_), _) => {
-                return unsupported("pairs of whole numbers in a virtual dataset");
+                return unsupported("this kind of elements in a virtual dataset");
             }
             (_, Layout::Contiguous(Some(address))) => {
                 let bytes = about.space.count() * about.datatype.size as u64;

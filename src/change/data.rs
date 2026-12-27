@@ -24,7 +24,7 @@ use crate::write::dataset::unit;
 use crate::write::out::Out;
 use crate::write::pack;
 use crate::write::pen;
-use crate::write::tree::Place;
+use crate::write::tree::{Place, UNIT};
 
 /// So many bytes of chunks that have changed stay in memory.
 const WAITING: usize = 256 << 20;
@@ -559,7 +559,7 @@ impl Hand<'_> {
         let store = self.store;
         let tree = Tree { store, half: self.state.halves.chunks, chunk: &form.chunk, element: form.size as u64 };
         let rooms = &mut self.state.rooms;
-        let (root, mut change) = tree.change(root, new, &mut |bytes| rooms.take(bytes, 8))?;
+        let (root, mut change) = tree.change(root, new, &mut |bytes| rooms.take(bytes, UNIT))?;
         change.finish(&tree, &mut |bytes, address| self.write_at(bytes, address))?;
         draft.set(kind::LAYOUT, pen::chunked(root, &form.chunk, form.size));
         change.left.iter().chain(&gone).for_each(|&(address, bytes)| self.leave(address, bytes));

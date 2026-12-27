@@ -59,8 +59,8 @@ impl New {
             None => (&[][..]).into(),
         };
         let mut most = None;
-        let storage = match &shape {
-            Some(_) if let Some(parts) = &packing.parts => {
+        let storage = match (&shape, &packing.parts) {
+            (Some(_), Some(parts)) => {
                 if data.is_some() || packing.is_packed() {
                     return argument("a virtual dataset has no elements of its own, so there is nothing to pack");
                 }
@@ -70,7 +70,7 @@ impl New {
                 // How many elements it has is not wanted here.
                 Storage::Virtual(slot[4..].to_vec())
             }
-            Some(shape) if packing.is_chunked(shape, &limits) => {
+            (Some(shape), _) if packing.is_chunked(shape, &limits) => {
                 let chunk = packing.chunk(shape, &limits, datatype.size)?;
                 let fill = packing.fill.as_deref().unwrap_or(&[]);
                 let mut chunks = Chunks::new(kind, &shape[1..], chunk, packing, fill);

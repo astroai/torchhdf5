@@ -127,11 +127,14 @@ pub struct Reference {
     pub home: Arc<Home>,
     pub file: Arc<File>,
     pub pointer: Pointer,
+    /// The version of the file in which it led there.
+    version: Option<u64>,
 }
 
 impl Reference {
     pub fn new(home: &Arc<Home>, file: &Arc<File>, pointer: Pointer) -> Self {
-        Self { home: home.clone(), file: file.clone(), pointer }
+        let version = file.store.lasting();
+        Self { home: home.clone(), file: file.clone(), pointer, version }
     }
 }
 
@@ -139,7 +142,7 @@ impl Reference {
 impl Reference {
     /// The object to which it leads.
     pub fn open(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let object = py.detach(|| self.file.at(self.address()))?;
+        let object = py.detach(|| self.file.at(self.file.address_now(self.address(), None, self.version)?))?;
         wrap(py, self.home.clone(), object, Way::Address(self.address()))
     }
 
@@ -157,6 +160,12 @@ impl Reference {
         let Some(boxes) = boxes(region)? else { return Ok(None) };
         let slice = |side: std::ops::Range<u64>| PySlice::new(py, side.start as isize, side.end as isize, 1);
         boxes.into_iter().map(|sides| PyTuple::new(py, sides.into_iter().map(slice))).collect::<PyResult<_>>().map(Some)
+    }
+
+    /// What the heap of a file has for the part of the dataset.
+    #[getter]
+    fn _bytes<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
+        self.pointer.region.as_ref().map(|region| PyBytes::new(py, region))
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {

@@ -4,12 +4,13 @@ use std::borrow::Cow;
 
 use bolide_base::DType;
 
-use super::out::Out;
+use super::out::{Out, Piece};
 use super::pen::{NOWHERE, Pen, Type};
 use crate::columns::{Column, Item};
 use crate::convert::{Kind, Number, between, swap};
 use crate::datatype::{Bits, Datatype, Order, Padding};
 use crate::error::{Result, argument, unsupported};
+use crate::heap::GlobalHeap;
 
 /// Elements in C order.
 #[derive(Clone, Copy, Debug)]
@@ -26,6 +27,8 @@ pub enum Data<'a> {
     Table(&'a [Field<'a>]),
     /// The places of other objects of the same file. None leads nowhere.
     References(&'a [Option<u64>]),
+    /// Elements of so many bytes, exactly as the file has them.
+    Raw(usize, &'a [u8]),
     /// Not even one element.
     Nothing,
 }
@@ -44,6 +47,12 @@ impl Data<'_> {
     pub fn count(&self, each: usize) -> Result<usize> {
         let found = match self {
             Data::Nothing => 0,
+            Data::Raw(size, bytes) => {
+                return match bytes.len().checked_div(*size) {
+                    Some(count) if count * size == bytes.len() => Ok(count),
+                    _ => argument(format!("{} bytes are no whole number of elements", bytes.len())),
+                };
+            }
             Data::Numbers(dtype, bytes) => {
                 if !bytes.len().is_multiple_of(dtype.size()) {
                     return argument(format!("{} bytes are no whole number of {}", bytes.len(), dtype.name()));
@@ -101,6 +110,7 @@ impl Data<'_> {
         Ok(match self {
             Data::Numbers(dtype, _) => Type::Number(*dtype),
             Data::Nothing => Type::Number(DType::Float64),
+            Data::Raw(..) => return argument("the bytes of elements need a type"),
             Data::Lists { values, .. } => Type::List(values.kind(true)?.into()),
             Data::References(_) => Type::Reference,
             Data::Texts(texts) => {
@@ -124,6 +134,13 @@ impl Data<'_> {
 pub fn encode<'a>(data: &Data<'a>, datatype: &Datatype, count: usize, out: &mut dyn Out) -> Result<Cow<'a, [u8]>> {
     if matches!(data, Data::Nothing) && count == 0 {
         return Ok((&[][..]).into());
+    }
+    if let &Data::Raw(size, bytes) = data {
+        if size != datatype.size || bytes.len() != count * size {
+            let (has, wants) = (bytes.len(), count * datatype.size);
+            return argument(format!("there are {has} bytes for elements that have {wants}"));
+        }
+        return Ok(bytes.into());
     }
     let columns = Column::of(datatype)?;
     if let [column] = &columns[..]
@@ -222,6 +239,7 @@ fn title(data: &Data<'_>) -> &'static str {
         Data::Lists { .. } => "lists",
         Data::Table(_) => "tables",
         Data::References(_) => "references",
+        Data::Raw(..) => "bytes",
         Data::Nothing => "nothing",
     }
 }
@@ -275,49 +293,81 @@ fn fixed<'a>(texts: &[&str], padding: Padding, size: usize) -> Result<Cow<'a, [u
     Ok(bytes.into())
 }
 
+/// The smallest piece of a heap that HDF5 reads has so many bytes.
+const PIECE: usize = GlobalHeap::USUAL as usize;
+
 /// Puts lists into pieces of a heap, and says for each how many elements it has and where it is.
 pub fn heap<'a>(out: &mut dyn Out, lists: impl Iterator<Item = (usize, &'a [u8])>) -> Result<Vec<u8>> {
-    /// A piece begins a new one when it has so many bytes, or so many lists.
-    const FULL: (usize, u16) = (1 << 20, u16::MAX);
+    /// A piece ends when it has so many bytes.
+    const FULL: usize = 1 << 20;
     let mut slots = Pen::default();
-    let mut piece = Pen::default();
-    let mut waiting: Vec<(u32, u16)> = vec![];
-    let mut flush = |piece: &mut Pen, waiting: &mut Vec<(u32, u16)>, slots: &mut Pen| {
-        if waiting.iter().all(|&(_, index)| index == 0) {
-            for (count, _) in waiting.drain(..) {
-                *slots = std::mem::take(slots).u32(count).u64(0).u32(0);
-            }
-            return Ok(());
-        }
-        // What is left belongs to object 0. The smallest piece that HDF5 reads has 4096 bytes.
-        let size = (16 + piece.0.len() + 16).max(4096);
-        let free = size - 16 - piece.0.len();
-        let whole = Pen(b"GCOL\x01\0\0\0".to_vec()).u64(size as u64).put(&piece.0).u64(0).u64(free as u64);
-        let mut whole = whole.0;
-        whole.resize(size, 0);
-        let address = out.add(&whole)?;
-        for (count, index) in waiting.drain(..) {
-            let address = if index > 0 { address } else { 0 };
-            *slots = std::mem::take(slots).u32(count).u64(address).u32(index.into());
-        }
-        piece.0.clear();
-        Result::Ok(())
-    };
-    let mut index = 0;
+    // The lists that are not in the file yet, the slots that wait for their address, and the last piece, if there is room
+    // in it.
+    let (mut new, mut waiting) = (Pen::default(), vec![]);
+    let mut open = out.take_piece();
+    let mut index = open.as_ref().map_or(0, |open| open.last);
     for (count, bytes) in lists {
         let Ok(count) = u32::try_from(count) else { return argument("a list is too long") };
         if bytes.is_empty() {
             waiting.push((0, 0));
             continue;
         }
-        index += 1;
-        piece = piece.u16(index).u16(0).u32(0).u64(bytes.len() as u64).put(bytes).pad();
-        waiting.push((count, index));
-        if piece.0.len() >= FULL.0 || index == FULL.1 {
-            flush(&mut piece, &mut waiting, &mut slots)?;
+        let has_room = match &open {
+            // Behind the lists is a head for what is free.
+            Some(open) => open.used + new.0.len() + 16 + bytes.len().next_multiple_of(8) + 16 <= PIECE,
+            None => new.0.len() < FULL,
+        };
+        if !has_room || index == u16::MAX {
+            if let Some(piece) = finish(out, open.take(), &mut new, index, &mut waiting, &mut slots)? {
+                out.keep_piece(piece);
+            }
             index = 0;
         }
+        index += 1;
+        new = new.u16(index).u16(0).u32(0).u64(bytes.len() as u64).put(bytes).pad();
+        waiting.push((count, index));
     }
-    flush(&mut piece, &mut waiting, &mut slots)?;
+    if let Some(piece) = finish(out, open, &mut new, index, &mut waiting, &mut slots)? {
+        out.keep_piece(piece);
+    }
     Ok(slots.0)
+}
+
+/// Writes lists into a piece of the heap, or into a new one. The answer is the piece, if there is room for more.
+fn finish(
+    out: &mut dyn Out,
+    piece: Option<Piece>,
+    new: &mut Pen,
+    last: u16,
+    waiting: &mut Vec<(u32, u16)>,
+    slots: &mut Pen,
+) -> Result<Option<Piece>> {
+    let mut lists = std::mem::take(new);
+    let mut address = 0;
+    let mut now = piece;
+    if !lists.0.is_empty() {
+        let len = lists.0.len();
+        // What is left belongs to object 0.
+        let with_rest = |lists: Pen, free: usize| lists.u64(0).u64(free as u64);
+        now = Some(match now {
+            Some(Piece { at, used, .. }) => {
+                lists = with_rest(lists, PIECE - used - len);
+                out.write_at(&lists.0, at + used as u64)?;
+                Piece { at, used: used + len, last }
+            }
+            None => {
+                let size = (16 + len + 16).max(PIECE);
+                let head = Pen(b"GCOL\x01\0\0\0".to_vec()).u64(size as u64).put(&lists.0);
+                let mut whole = with_rest(head, size - 16 - len).0;
+                whole.resize(size, 0);
+                Piece { at: out.add(&whole)?, used: if size == PIECE { 16 + len } else { PIECE }, last }
+            }
+        });
+        address = now.as_ref().map_or(0, |piece| piece.at);
+    }
+    for (count, index) in waiting.drain(..) {
+        let address = if index > 0 { address } else { 0 };
+        *slots = std::mem::take(slots).u32(count).u64(address).u32(index.into());
+    }
+    Ok(now.filter(|piece| piece.used + 40 <= PIECE))
 }

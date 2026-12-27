@@ -313,7 +313,7 @@ def below(ours, theirs, file, dice, seen):
         try:
             got = ours[name]
         except Exception as error:
-            if not isinstance(wanted, (Exception, h5py.Datatype)):
+            if not isinstance(wanted, Exception):
                 yield f"{path}: {type(error).__name__}: {error}, and h5py opens it"
             continue
         if isinstance(wanted, Exception):
@@ -328,7 +328,12 @@ def below(ours, theirs, file, dice, seen):
         elif isinstance(wanted, h5py.Group):
             yield from below(got, wanted, wanted.file, dice, seen)
         else:
-            yield from (f"{path}: {found}" for found in compare_dataset(got, wanted, wanted.file, dice))
+            if isinstance(wanted, h5py.Datatype):
+                if not isinstance(got, h5.Datatype):
+                    yield f"{path}: {got!r}, not {wanted!r}"
+                    continue
+            else:
+                yield from (f"{path}: {found}" for found in compare_dataset(got, wanted, wanted.file, dice))
             yield from (f"{path}: {found}" for found in compare_attributes(got.attrs, wanted.attrs, wanted.file))
 
 

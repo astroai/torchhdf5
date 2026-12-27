@@ -1,7 +1,7 @@
 //! Groups that get and lose links.
 
 use super::header::{Draft, Line};
-use super::{Halves, Hand};
+use super::{Halves, Hand, Order};
 use crate::btree2::{All, Tree};
 use crate::error::{Result, argument, damaged, unsupported};
 use crate::heap::{FractalHeap, LocalHeap};
@@ -121,30 +121,30 @@ fn target(target: &Target) -> Result<pen::Target<'_>> {
 }
 
 impl Hand<'_> {
-    /// Makes a group that nobody refers to. With an order, it knows in which one its links and attributes were made.
+    /// Makes a group that nobody refers to.
     /// `others` are more messages for it.
-    pub fn new_group(&mut self, links: &[(String, Target)], is_ordered: bool, others: Vec<Line>) -> Result<u64> {
+    pub fn new_group(&mut self, links: &[(String, Target)], order: Order, others: Vec<Line>) -> Result<u64> {
+        let is_ordered = order.links;
         if !is_ordered
             && links.len() > LISTED
             && let Some(table) = self.new_table(links)?
         {
             let lines: Vec<_> = [Line::new(kind::SYMBOL_TABLE, table)].into_iter().chain(others).collect();
-            return self.new_header(&lines, 160);
+            return self.new_header(&lines, order.attributes, 160);
         }
         let info = Pen(vec![0, u8::from(is_ordered)]);
         let info = if is_ordered { info.u64(links.len() as u64) } else { info }.all(&[NOWHERE; 2]).0;
         let mut lines = vec![Line::new(kind::LINK_INFO, info), Line::new(kind::GROUP_INFO, vec![0, 0])];
-        for (order, (name, to)) in (0..).zip(links) {
-            lines.push(Line::new(kind::LINK, pen::link(name, &target(to)?, is_ordered.then_some(order))));
+        for (number, (name, to)) in (0..).zip(links) {
+            lines.push(Line::new(kind::LINK, pen::link(name, &target(to)?, is_ordered.then_some(number))));
         }
         lines.extend(others);
-        self.new_header(&lines, 160)
+        self.new_header(&lines, order.attributes, 160)
     }
 
-    /// Whether a group knows in which order its links were made.
-    pub fn has_order(&self, group: u64) -> Result<bool> {
-        let draft = Draft::read(self.store, group)?;
-        Ok(draft.find(kind::LINK_INFO).is_some_and(|info| info.data.get(1).is_some_and(|flags| flags & 1 != 0)))
+    /// What a group knows about the order of its links and of its attributes.
+    pub fn order_of(&self, group: u64) -> Result<Order> {
+        Ok(Order::of(&Header::read(self.store, group)?))
     }
 
     /// Adds a link to a group that has none with this name.

@@ -12,10 +12,10 @@ pub struct PyGroup {
 
 #[pymethods]
 impl PyGroup {
-    /// The path of the group, or None if a reference has led to it.
+    /// The path of the group, or None if no name leads to it.
     #[getter]
-    fn name(&self) -> Option<&str> {
-        self.way.name()
+    fn name(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        self.way.name_in(py, &self.group.file)
     }
 
     /// What is noted about the group, like a dict. See `Attributes`.
@@ -55,7 +55,8 @@ impl PyGroup {
     /// The names, each with what it leads to.
     fn items(&self, py: Python<'_>) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let item = |(name, object): (String, Option<Object>)| {
-            let object = object.ok_or_else(|| PyKeyError::new_err(name.clone()))?;
+            // A link can lead nowhere.
+            let Some(object) = object else { return Ok((name, py.None())) };
             let object = wrap(py, self.home.clone(), object, self.way.join(&name))?;
             Ok((name, object))
         };
@@ -160,8 +161,8 @@ impl PyGroup {
                 others.into_iter().filter_map(|again| Some((again.path, datasets.get(&again.address)?.clone())));
             found.extend(others.map(|(path, dataset)| (path, Object::Dataset(dataset))));
         }
-        let objects = found.into_iter().filter(|(_, object)| !matches!(object, Object::Datatype));
-        objects
+        found
+            .into_iter()
             .map(|(path, object)| {
                 let (way, object) = (self.way.join(&path), self.group.named(&path, object));
                 Ok((path, wrap(py, self.home.clone(), object, way)?))
@@ -201,10 +202,11 @@ impl PyGroup {
         }
     }
 
-    /// Makes a group, and those that it is in. With `track_order`, it knows in which order its names were given.
-    #[pyo3(signature = (name, track_order=false))]
+    /// Makes a group, and those that it is in. With `track_order`, it knows in which order its names were given. If that is
+    /// false, it does not know that of its attributes either.
+    #[pyo3(signature = (name, track_order=None))]
     fn create_group(&self, py: Python<'_>, name: &str, track_order: Option<bool>) -> PyResult<Py<PyAny>> {
-        py.detach(|| self.group.make_group(name, track_order.unwrap_or(false)))?;
+        py.detach(|| self.group.make_group(name, order_of(track_order)))?;
         self.item(py, name)
     }
 
@@ -223,7 +225,7 @@ impl PyGroup {
     /// `write` does the same, and has the names of this library.
     #[pyo3(signature = (
         name, shape=None, dtype=None, data=None, *, chunks=None, maxshape=None, compression=None, compression_opts=None,
-        shuffle=None, fletcher32=None, fillvalue=None, attrs=None, **options,
+        shuffle=None, fletcher32=None, fillvalue=None, attrs=None, track_order=None, **options,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn create_dataset<'py>(
@@ -241,6 +243,7 @@ impl PyGroup {
         fletcher32: Option<bool>,
         fillvalue: Option<Bound<'py, PyAny>>,
         attrs: Option<&Bound<'py, PyDict>>,
+        track_order: Option<bool>,
         options: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
         options.map_or(Ok(()), how::check_h5py)?;
@@ -253,6 +256,7 @@ impl PyGroup {
             kind: dtype.map(kind_of).transpose()?,
             most: maxshape.map(|most| axes(&most)).transpose()?,
             fill: fillvalue,
+            forgets_order: track_order == Some(false),
         };
         self.make(py, name, data, shape.map(|shape| axes(&shape)).transpose()?, &how, attrs)?;
         self.item(py, name)
@@ -260,15 +264,16 @@ impl PyGroup {
 
     /// Makes a dataset whose elements are in other ones, as a `VirtualLayout` says. It also takes a dataset that `join` has
     /// made. What has no part has the `fillvalue`.
-    #[pyo3(signature = (name, layout, fillvalue=None))]
+    #[pyo3(signature = (name, layout, fillvalue=None, track_order=None))]
     fn create_virtual_dataset<'py>(
         &self,
         py: Python<'py>,
         name: &str,
         layout: &Bound<'py, PyAny>,
         fillvalue: Option<Bound<'py, PyAny>>,
+        track_order: Option<bool>,
     ) -> PyResult<Py<PyAny>> {
-        virtuals::make(self, name, layout, fillvalue)?;
+        virtuals::make(self, name, layout, fillvalue, track_order == Some(false))?;
         self.item(py, name)
     }
 
@@ -347,6 +352,7 @@ impl PyGroup {
             kind: dtype.map(kind_of).transpose()?,
             most: maxshape.map(|most| axes(&most)).transpose()?,
             fill: fillvalue,
+            ..How::default()
         };
         self.make(py, name, data, shape.map(|shape| axes(&shape)).transpose()?, &how, attrs)
     }
@@ -370,7 +376,8 @@ impl PyGroup {
     ) -> PyResult<()> {
         let codec = codec(compression, level)?;
         let kind = dtype.map(kind_of).transpose()?;
-        How { codec, chunks, shuffle, checksum, is_table: true, kind, most: None, fill: None }.append(self, name, data)
+        let how = How { codec, chunks, shuffle, checksum, is_table: true, kind, ..How::default() };
+        how.append(self, name, data)
     }
 
     /// Gives a name to something: `group["b"] = group["a"]` is one more name for the same dataset, a `SoftLink` or an
@@ -509,7 +516,8 @@ impl PyGroup {
         let attributes = match py.detach(|| self.group.get(name))? {
             Some(Object::Dataset(dataset)) => dataset.attributes(),
             Some(Object::Group(group)) => group.attributes(),
-            _ => return Err(PyKeyError::new_err(name.to_string())),
+            Some(Object::Datatype(named)) => named.attributes(),
+            None => return Err(PyKeyError::new_err(name.to_string())),
         };
         PyAttributes { home: self.home.clone(), attributes }.update(attrs)
     }
@@ -517,7 +525,6 @@ impl PyGroup {
     /// What is below this group: each group before what is in it, and otherwise by name.
     fn in_order(&self, py: Python<'_>) -> PyResult<Vec<(String, Object)>> {
         let (mut found, others) = py.detach(|| self.group.walk_all())?;
-        found.retain(|(_, object)| !matches!(object, Object::Datatype));
         // A dataset with several names comes with the first one of them in this order.
         let mut first: HashMap<u64, String> = HashMap::new();
         for Again { path, address, .. } in others {
@@ -539,7 +546,7 @@ impl PyGroup {
         Ok(found.into_iter().map(|(path, object)| (path.clone(), self.group.named(&path, object))).collect())
     }
 
-    fn want(&self, path: Option<String>) -> Wanted {
+    pub fn want(&self, path: Option<String>) -> Wanted {
         Wanted { home: self.home.clone(), group: self.group.clone(), path, place: None }
     }
 
@@ -549,7 +556,7 @@ impl PyGroup {
         let find = || file.each(paths.len(), |i| self.group.get(&paths[i]));
         let found = py.detach(|| file.store.look(find))?;
         let object = |(object, path): (Option<Object>, &String)| match object {
-            Some(Object::Datatype) => Err(PyTypeError::new_err(format!("{path} is no dataset and no group"))),
+            Some(Object::Datatype(_)) => Err(PyTypeError::new_err(format!("{path} is no dataset and no group"))),
             Some(object) => Ok(object),
             None => Err(PyKeyError::new_err(path.clone())),
         };
@@ -603,7 +610,10 @@ impl PyGroup {
     fn link<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
         match py.detach(|| self.group.target(path))? {
             None => Ok(None),
-            Some(Target::Object(_) | Target::Unknown(_)) => Ok(Some(Bound::new(py, HardLink)?.into_any())),
+            Some(Target::Object(_)) => Ok(Some(Bound::new(py, HardLink)?.into_any())),
+            Some(Target::Unknown(kind)) => {
+                Err(Error::Unsupported(format!("{path} is a link of the unknown kind {kind}")).into())
+            }
             Some(Target::Path(path)) => Ok(Some(Bound::new(py, SoftLink { path })?.into_any())),
             Some(Target::Other { file: filename, path }) => {
                 Ok(Some(Bound::new(py, ExternalLink { filename, path })?.into_any()))

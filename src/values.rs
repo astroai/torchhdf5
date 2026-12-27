@@ -430,7 +430,7 @@ pub(crate) fn load(
 const SLOTS_AHEAD: usize = 1 << 12;
 
 /// Follows what a file has in place of texts and lists.
-fn resolve(store: &Store, item: &Item, size: usize, data: &[u8]) -> Result<Values> {
+pub(crate) fn resolve(store: &Store, item: &Item, size: usize, data: &[u8]) -> Result<Values> {
     let mut heaps = GlobalHeaps::default();
     // Where each slot leads: behind a number of elements, or at once.
     let before = match item {
@@ -494,7 +494,13 @@ fn resolve(store: &Store, item: &Item, size: usize, data: &[u8]) -> Result<Value
 type Slot = (u64, u32, Range<usize>);
 
 /// Lists of any length, one after the other. Each slot has their number of elements, and where in the heap they are.
-fn lists(store: &Store, base: &Datatype, size: usize, data: &[u8], threads: Option<usize>) -> Result<Values> {
+pub(crate) fn lists(
+    store: &Store,
+    base: &Datatype,
+    size: usize,
+    data: &[u8],
+    threads: Option<usize>,
+) -> Result<Values> {
     let (mut offsets, mut slots, mut total) = (vec![0], vec![], 0_usize);
     for slot in data.chunks_exact(size) {
         let mut cursor = Cursor::new(slot);

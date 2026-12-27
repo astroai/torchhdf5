@@ -415,6 +415,92 @@ def test_references(path):
         assert file[file["table"][1]["place"]] == file["y"] and file["table"][1]["count"] == 5
 
 
+def test_references_to_what_is_gone(path):
+    with h5.File(path, "w") as file:
+        file["x"], file["y"] = torch.arange(3), torch.arange(4)
+        gone, there = file["x"].ref, file["y"].ref
+        file.move("y", "z")
+        del file["x"]
+        assert file[there][...].tolist() == [0, 1, 2, 3]
+        with pytest.raises(OSError, match="object"):
+            file[gone]
+
+
+def test_types_with_names(path):
+    table = np.dtype([("a", "<f4"), ("b", "<i2")])
+    with h5.File(path, "w") as file:
+        file["number"], file["g/table"] = torch.float32, table
+        file["number"].attrs["unit"] = "m"
+        file.create_dataset("x", (3,), file["number"])
+        file.create_dataset("y", (3,), file["g/table"])
+        file["x"].attrs.create("limits", [1, 2], dtype=file["number"])
+        file["again"] = file["number"]
+        file.copy("number", "copy")
+        kind = file["g/table"]
+        assert (kind.name, kind.parent.name, kind.dtype) == ("/g/table", "/g", {"a": torch.float32, "b": torch.int16})
+        assert [name for name, thing in file.walk() if isinstance(thing, h5.Datatype)] == ["again", "copy", "g/table"]
+        assert file[kind.ref].dtype == kind.dtype
+        # Whoever wants all values does not want types.
+        assert set(file.load()) == {"g", "x", "y"}
+    with h5.File(path) as file:
+        assert pickle.loads(pickle.dumps(file["number"])).attrs["unit"] == "m"
+        with h5.File(path.with_name("other.h5"), "w") as other:
+            file.copy("g", other)
+            assert other["g/table"].dtype == kind.dtype
+    with h5py.File(path) as file:
+        assert (file["number"].dtype, file["g/table"].dtype) == (np.dtype("f4"), table)
+        places = [h5py.h5o.get_info(file[name].id).addr for name in ("number", "again", "copy")]
+        assert places[0] == places[1] != places[2]
+        assert file["copy"].attrs["unit"] == "m"
+        assert (file["x"].dtype, file["y"].dtype) == (np.dtype("f4"), table)
+        assert file["x"].attrs["limits"].dtype == np.dtype("f4")
+
+
+def test_bytes_in_front(path):
+    with h5.File(path, "w", userblock_size=1024) as file:
+        file["x"] = torch.arange(1000)
+        file.create_dataset("g/zipped", data=torch.arange(10000), compression="gzip")
+        assert file.userblock_size == 1024
+    with open(path, "r+b") as file:
+        file.write(b"something else")
+    with h5.File(path, "r+") as file:
+        assert file.userblock_size == 1024
+        file["x"][5], file["y"] = -1, file["g/zipped"].ref
+    with h5py.File(path) as file:
+        assert file.userblock_size == 1024
+        assert file["x"][5] == -1 and file[file["y"][()]][-1] == 9999
+    assert path.read_bytes().startswith(b"something else")
+    for wrong in (100, 513, 1536):
+        with pytest.raises(ValueError, match="power of 2"):
+            h5.File(path, "w", userblock_size=wrong)
+
+
+@pytest.mark.parametrize("kind", ["text", "chunks", "group"])
+def test_many_small_things(tmp_path, kind):
+    """They do not need much more room than h5py takes for them."""
+
+    def add(file, i):
+        if kind == "text":
+            file.create_dataset(f"{i}", data="hello")
+        elif kind == "chunks":
+            file.create_dataset(f"{i}", data=np.arange(10.0), chunks=(5,), compression="gzip")
+        else:
+            file.create_dataset(f"{i}/x", data=np.arange(10.0))
+            file[f"{i}"].attrs["name"] = "hello"
+
+    sizes = []
+    for module in (h5py, h5):
+        with module.File(tmp_path / module.__name__, "w") as file:
+            for i in range(300):
+                add(file, i)
+        sizes.append((tmp_path / module.__name__).stat().st_size)
+        with h5py.File(tmp_path / module.__name__) as file:
+            assert len(file) == 300
+            if kind == "text":
+                assert {thing[()] for thing in file.values()} == {b"hello"}
+    assert sizes[1] < 1.05 * sizes[0]
+
+
 def scales(file):
     """What h5py knows about the axes of the datasets of a file."""
     found = {}

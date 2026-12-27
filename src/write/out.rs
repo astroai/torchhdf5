@@ -4,6 +4,16 @@ use std::path::Path;
 
 use crate::error::Result;
 
+/// A piece of the heap for texts and lists that has room for more. It has the usual length.
+pub struct Piece {
+    /// Its address.
+    pub at: u64,
+    /// So many of its bytes are in use.
+    pub used: usize,
+    /// The number of its last list.
+    pub last: u16,
+}
+
 pub trait Out {
     /// The path of the file, if it has one.
     fn path(&self) -> Option<&Path> {
@@ -18,10 +28,25 @@ pub trait Out {
     /// The same for the numbers of a dataset, which can be many.
     fn write_long(&mut self, bytes: &[u8], at: u64, threads: Option<usize>) -> Result<()>;
 
+    /// The piece of the heap for the next lists, if there is one.
+    fn take_piece(&mut self) -> Option<Piece> {
+        None
+    }
+
+    /// Keeps a piece for the next lists.
+    fn keep_piece(&mut self, _: Piece) {}
+
     /// Writes a structure where there is room, and says where it is.
     fn add(&mut self, bytes: &[u8]) -> Result<u64> {
         let start = self.aligned(bytes.len() as u64, 8);
         self.write_at(bytes, start)?;
         Ok(start)
+    }
+}
+
+/// Of two pieces of the heap, the one with more room stays.
+pub fn keep(known: &mut Option<Piece>, piece: Piece) {
+    if known.as_ref().is_none_or(|known| known.used > piece.used) {
+        *known = Some(piece);
     }
 }

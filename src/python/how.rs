@@ -19,6 +19,7 @@ pub struct How<'py> {
     pub kind: Option<Type>,
     pub most: Option<Vec<Option<usize>>>,
     pub fill: Option<Bound<'py, PyAny>>,
+    pub forgets_order: bool,
 }
 
 impl How<'_> {
@@ -42,8 +43,8 @@ impl How<'_> {
             None => None,
         };
         let most = self.most.as_ref().map(|most| most.iter().map(|most| most.map(|most| most as u64)).collect());
-        let (codec, shuffle, checksum) = (self.codec, self.shuffle, self.checksum);
-        Ok(Packing { codec, split, shuffle, checksum, most, kind: Some(kind), fill, parts: None })
+        let How { codec, shuffle, checksum, forgets_order, .. } = *self;
+        Ok(Packing { codec, split, shuffle, checksum, most, kind: Some(kind), fill, parts: None, forgets_order })
     }
 }
 
@@ -195,8 +196,8 @@ pub fn codec_of_h5py(name: Option<&Bound<'_, PyAny>>, more: Option<&Bound<'_, Py
 
 /// Whether what h5py also takes for a new dataset can be left out here.
 pub fn check_h5py(options: &Bound<'_, PyDict>) -> PyResult<()> {
-    const TUNING: [&str; 7] =
-        ["track_times", "track_order", "fill_time", "rdcc_nbytes", "rdcc_nslots", "rdcc_w0", "allow_unknown_filter"];
+    const TUNING: [&str; 6] =
+        ["track_times", "fill_time", "rdcc_nbytes", "rdcc_nslots", "rdcc_w0", "allow_unknown_filter"];
     for (name, value) in options {
         let name: String = name.extract()?;
         match &name[..] {

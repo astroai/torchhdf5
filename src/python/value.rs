@@ -10,14 +10,16 @@ use pyo3::types::{PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyInt, PyList, Py
 
 use super::attributes::Reference;
 use super::dataset::PyDataset;
+use super::datatype::PyDatatype;
 use super::give::dtype_of;
+use super::raw::{PyRaw, kind_of_message};
 use crate::convert::swap;
 use crate::{Data, Field, File, Type};
 
 /// What a type means for a file. It is one of PyTorch, of JAX or of NumPy, with parts or without, or its name. `str` is text of
 /// any length, `"S8"` is text in 8 bytes, `list[torch.uint8]` are lists of any length, and pairs of names and types are a table.
 /// The types that h5py makes for lists, for text and for numbers with names are known as well. A dataset stands for the type
-/// that it has.
+/// that it has, and so does a type with a name in a file.
 pub fn kind_of(dtype: &Bound<'_, PyAny>) -> PyResult<Type> {
     let py = dtype.py();
     if dtype.is(py.get_type::<PyString>()) {
@@ -28,6 +30,12 @@ pub fn kind_of(dtype: &Bound<'_, PyAny>) -> PyResult<Type> {
     }
     if let Ok(dataset) = dtype.cast::<PyDataset>() {
         return Ok(dataset.get().now().kind()?);
+    }
+    if let Ok(named) = dtype.cast::<PyDatatype>() {
+        return kind_of_message(&named.get().named.message);
+    }
+    if let Ok(message) = dtype.cast::<PyBytes>() {
+        return kind_of_message(message.as_bytes());
     }
     if let Ok(name) = dtype.extract::<String>() {
         let name = name.trim_start_matches('|');
@@ -162,11 +170,21 @@ pub enum Value {
         places: Vec<Option<u64>>,
         file: Arc<File>,
     },
+    /// The bytes of elements, each with so many of them.
+    Raw {
+        shape: Vec<usize>,
+        size: usize,
+        bytes: View,
+    },
     Nothing,
 }
 
 impl Value {
     pub fn of(object: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if let Ok(raw) = object.cast::<PyRaw>() {
+            let PyRaw { data, size, shape } = raw.get();
+            return Ok(Value::Raw { shape: shape.clone(), size: *size, bytes: View::of(data.bind(object.py()))? });
+        }
         if object.is_none() || object.get_type().name()? == "Empty" {
             return Ok(Value::Nothing);
         }
@@ -242,7 +260,11 @@ impl Value {
 
     /// The same for a dataset that has a type already, which says what a list of lists is.
     pub fn like(object: &Bound<'_, PyAny>, kind: &Type) -> PyResult<Self> {
-        if !matches!(kind, Type::List(_)) || object.is_none() || object.get_type().name()? == "Ragged" {
+        if !matches!(kind, Type::List(_))
+            || object.is_none()
+            || object.is_instance_of::<PyRaw>()
+            || object.get_type().name()? == "Ragged"
+        {
             return Self::of(object);
         }
         if let Some(lists) = Self::lists_of_references(object)? {
@@ -423,6 +445,7 @@ impl Value {
             | Value::Lists { shape, .. }
             | Value::References { shape, .. }
             | Value::Table { shape, .. } => shape,
+            Value::Raw { shape, .. } => shape,
             Value::Nothing => &[],
         }
     }
@@ -468,6 +491,8 @@ impl Value {
             }
             Value::Table { parts, .. } => fields(parts, &[], &mut |fields| work(Data::Table(fields))),
             Value::References { places, .. } => work(Data::References(places)),
+            // Without its bytes, the number of elements is wrong, which is an error.
+            Value::Raw { size, bytes, .. } => work(Data::Raw(*size, bytes.bytes().unwrap_or(&[]))),
             _ => work(Data::Nothing),
         }
     }

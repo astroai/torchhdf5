@@ -1,0 +1,176 @@
+"""`torchhdf5.h5py` gives exactly what h5py gives."""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import h5py
+import numpy as np
+import pytest
+
+import torchhdf5.h5py as ours_h5py
+from alike import compare
+from files import VERSIONS, WRITERS, write
+from real import paths
+from test_parity import hdf_group
+
+
+def test_tests_of_h5py():
+    program = [sys.executable, str(Path(__file__).with_name("h5py_own.py")), "-rf", "--tb=short"]
+    outside = {name: value for name, value in os.environ.items() if not name.startswith("PYTEST")}
+    done = subprocess.run(program, capture_output=True, text=True, env=outside)
+    assert done.returncode == 0, done.stdout
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("what", [*WRITERS, "tree"])
+def test_generated_files(tmp_path, what, version):
+    assert compare(write(tmp_path / "file.h5", what, version)) == []
+
+
+@pytest.mark.parametrize("path", paths(), ids=lambda path: path.name)
+def test_real_files(path):
+    assert compare(path) == []
+
+
+# What is different in the files with which the HDF Group tests its library.
+KNOWN = {
+    "filter_fail.h5": "a filter that nobody has",
+    "h5clear_mdc_image.h5": "an image of the metadata cache",
+    "tcomplex.h5": "h5py takes floats of 128 bits for some of 80 bits",
+    "tcomplex_be.h5": "h5py does not turn around the bytes of numbers in lists",
+    "tmisc38b.h5": "a type with a thousand bytes for 32 bits",
+    **dict.fromkeys(["tlayouto.h5", "h5repack_layouto.h5"], "a dataset of 2^63 bytes, of which none is there"),
+}
+
+
+@pytest.mark.filterwarnings("ignore:invalid value encountered")
+@pytest.mark.parametrize("path", hdf_group(), ids=lambda path: path.name)
+def test_files_of_the_hdf_group(path):
+    assert bool(compare(path)) == (path.name in KNOWN)
+
+
+TABLE = np.dtype([("name", "S7"), ("place", "f8", (2,)), ("count", "<i2"), ("big", ">u4"), ("is_good", "?")])
+
+
+def values(dtype, shape, dice):
+    """Something of any type."""
+    dtype = np.dtype(dtype)
+    if dtype.names:
+        array = np.zeros(shape, dtype)
+        for name in dtype.names:
+            array[name] = values(dtype[name].base, (*np.shape(array), *dtype[name].shape), dice)
+        return array
+    numbers = dice.integers(0, 100, shape)
+    if dtype.kind in "SU":
+        return np.array(numbers).astype(dtype)
+    return np.array(numbers).astype(dtype)
+
+
+def types(h5):
+    """For each type, how h5py writes some data of it."""
+    plain = [
+        "i1",
+        "u1",
+        "<i2",
+        ">i2",
+        "<u4",
+        ">i8",
+        "u8",
+        "f2",
+        "<f4",
+        ">f4",
+        "<f8",
+        ">f8",
+        "c8",
+        ">c16",
+        "?",
+        "g",
+        "G",
+    ]
+    return [*plain, "S5", "S300", "V6", TABLE, np.dtype([("a", TABLE), ("b", "i4", (2, 3))], align=True)]
+
+
+def write_datasets(h5, file):
+    dice = np.random.default_rng(0)
+    for i, dtype in enumerate(types(h5)):
+        data = values(dtype, (13, 7), dice)
+        file[f"plain/{i}"] = data
+        file.create_dataset(f"one/{i}", data=data[2, 3])
+        file.create_dataset(f"some/{i}", (13, 7), dtype, chunks=(5, 3), compression="gzip", shuffle=True)
+        file[f"some/{i}"][2:9, ::2] = data[2:9, ::2]
+        file.create_dataset(f"grows/{i}", data=data, maxshape=(None, 7), fletcher32=True, compression="lzf")
+        file[f"grows/{i}"].resize(20, axis=0)
+        file[f"grows/{i}"][-1] = data[0]
+        file.attrs[f"many {i}"], file.attrs[f"one {i}"] = data[0], data[0, 0]
+        file[f"plain/{i}"].attrs.create("this", data[:2, :2], dtype=np.dtype(dtype))
+        file.create_dataset(f"filled/{i}", (4,), dtype, fillvalue=data[1, 1])
+        file.create_dataset(f"empty/{i}", data=h5.Empty(dtype))
+
+
+def write_special_types(h5, file):
+    words = ["", "one", "zwölf", "日本"]
+    text, short = h5.string_dtype(), h5.string_dtype("utf-8", 9)
+    file["texts"] = words
+    file["bytes"] = [b"a", b"bc"]
+    file["text"] = "just one"
+    file.create_dataset("short", data=[word.encode() for word in words], dtype=short)
+    file.create_dataset("ascii", data=["a", "b"], dtype=h5.string_dtype("ascii"))
+    file.create_dataset("later", (3, 2), text)[1] = ["x", "yz"]
+    file.create_dataset("with default", (3,), text, fillvalue="nothing")
+    lists = file.create_dataset("lists", (3,), h5.vlen_dtype("i4"))
+    lists[0], lists[2] = [1, 2, 3], np.arange(5.0)
+    file.create_dataset("lists of texts", (2,), h5.vlen_dtype(text))[1] = np.array(["a", "bc"], text)
+    colour = h5.enum_dtype({"RED": 0, "GREEN": 1, "BLUE": 42}, basetype="u1")
+    file.create_dataset("colours", data=[0, 42, 1], dtype=colour)
+    file["times"] = np.array(["2020-01-01", "NaT"], "M8[D]").astype(h5.opaque_dtype("M8[D]"))
+    row = np.dtype([("name", text), ("colour", colour), ("many", h5.vlen_dtype("f4")), ("where", h5.ref_dtype)])
+    rows = np.empty(2, row)
+    rows["name"], rows["colour"] = ["x", "y"], [1, 0]
+    rows["many"][0], rows["many"][1] = np.arange(2, dtype="f4"), np.arange(0, dtype="f4")
+    rows["where"][0], rows["where"][1] = file["texts"].ref, file.ref
+    file["rows"] = rows
+    file["rows"].attrs["same"] = rows
+    file["places"] = np.array([file["texts"].ref, h5.Reference()], h5.ref_dtype)
+    file["parts"] = np.array([file["lists"].regionref[1:], file["later"].regionref[:2, 1]], h5.regionref_dtype)
+    file["named"] = row
+    file.create_dataset("of a named type", (2,), file["named"])
+    for name, value in {"text": "ü", "texts": words, "bytes": b"ab", "none": h5.Empty("f4"), "bool": True}.items():
+        file.attrs[name] = value
+    file.attrs["place"], file.attrs["part"] = file["texts"].ref, file["lists"].regionref[:1]
+    file.attrs["list"] = np.array([[1, 2], [3, 4]])
+    file.attrs.modify("list", [[5, 6], [7, 8]])
+
+
+def write_tree(h5, file):
+    for name in ("b", "a", "ä/ö", "c/d/e"):
+        file.create_group(name).attrs["name"] = name
+    file.create_group("ordered", track_order=True).update({"z": 1, "y": 2, "x": 3})
+    file["a/x"], file["a/y"] = np.arange(4), np.arange(3)
+    file["again"], file["soft"] = file["a/x"], h5.SoftLink("/a/x")
+    file["nowhere"], file["elsewhere"] = h5.SoftLink("/no"), h5.ExternalLink("other.h5", "/x")
+    file["a/x"].make_scale("the x")
+    file["grid"] = np.ones((4, 3))
+    file["grid"].dims[0].label = "first"
+    file["grid"].dims[0].attach_scale(file["a/x"])
+    file.copy("a", "copy")
+    file.move("b", "c/b")
+    del file["ä/ö"]
+    layout = h5.VirtualLayout((2, 4), "i8", maxshape=(None, 4))
+    layout[0], layout[1, 1:3] = h5.VirtualSource(file["a/x"]), h5.VirtualSource(file["a/x"])[:2]
+    file.create_virtual_dataset("virtual", layout, fillvalue=-7)
+
+
+@pytest.mark.parametrize("version", ["earliest", "latest"])
+@pytest.mark.parametrize("program", [write_datasets, write_special_types, write_tree])
+def test_programs_write_the_same(tmp_path, program, version):
+    paths = []
+    for module in (h5py, ours_h5py):
+        paths.append(tmp_path / module.__name__ / "file.h5")
+        paths[-1].parent.mkdir()
+        with module.File(paths[-1], "w", libver=version) as file:
+            program(module, file)
+    right, ours = paths
+    assert compare(ours, right, h5py) == []
+    assert compare(ours) == []

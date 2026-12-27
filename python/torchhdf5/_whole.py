@@ -4,7 +4,7 @@ import json
 import sys
 from collections.abc import Mapping
 
-from ._native import Dataset, File, Writer
+from ._native import File, Writer, _load_noted
 
 # An attribute of the file with this name says for some paths what was there in Python, as JSON. A tensor and a text need
 # no word. Whoever reads the file without it finds the same names and numbers.
@@ -27,14 +27,9 @@ def load(path, library="torch", *, group=None, threads=None, **options):
 
 
 def read_all(file, name, threads=None):
-    one = file[name] if name else file
-    notes = file.attrs.get(NOTES)
-    while True:
-        value = one.read(threads=threads) if isinstance(one, Dataset) else one.load(threads=threads)
-        before, notes = notes, file.attrs.get(NOTES)
-        # Another program can have written to the file meanwhile, and the notes and the values belong together.
-        if before == notes:
-            return value if notes is None else restore(value, json.loads(notes), name)
+    # Another program can write to the file meanwhile, and the notes and the values belong together.
+    value, notes = _load_noted(file, name or None, NOTES, threads)
+    return value if notes is None else restore(value, json.loads(notes), name)
 
 
 def save(path, data, *, attrs=None, replace=False, threads=None, **how):

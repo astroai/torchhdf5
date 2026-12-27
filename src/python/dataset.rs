@@ -20,10 +20,10 @@ pub struct PyDataset {
 
 #[pymethods]
 impl PyDataset {
-    /// The path of the dataset, or None if a reference has led to it.
+    /// The path of the dataset, or None if no name leads to it.
     #[getter]
-    fn name(&self) -> Option<&str> {
-        self.way.name()
+    fn name(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        self.way.name_in(py, &self.dataset.file)
     }
 
     /// What is noted about the dataset, like a dict. See `Attributes`.
@@ -81,18 +81,7 @@ impl PyDataset {
     /// The type of the tensors that it makes, as their library has it. For elements with several parts, it is a dict.
     #[getter]
     pub fn dtype<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let about = self.now().about;
-        let columns = &about.columns;
-        let one = |item: &Item| match item {
-            Item::Number(number) => match self.dtype.map_or_else(|| number.dtype(), Ok) {
-                Ok(dtype) => give::dtype(py, dtype, self.home.goal.library),
-                Err(_) => Ok(PyString::new(py, &format!("{} bytes", number.bytes())).into_any()),
-            },
-            Item::Text(_) | Item::LongText => Ok(PyString::new(py, "text").into_any()),
-            Item::List(_) => Ok(PyString::new(py, "list").into_any()),
-            Item::Reference(_) => Ok(PyString::new(py, "reference").into_any()),
-        };
-        give::nest(py, columns.iter().map(|column| Ok((column.names.clone(), one(&column.item)?))))
+        dtype_of(py, &self.now().about.columns, self.dtype, self.home.goal.library)
     }
 
     /// The shape of the pieces in which the file has it, or None if it is in one piece.
@@ -636,4 +625,23 @@ impl PyDataset {
         })?;
         Ok(out.clone().unbind())
     }
+}
+
+/// The type of the tensors that elements with these columns become, or that they become with another `dtype`.
+pub fn dtype_of<'py>(
+    py: Python<'py>,
+    columns: &[Column],
+    dtype: Option<DType>,
+    library: Library,
+) -> PyResult<Bound<'py, PyAny>> {
+    let one = |item: &Item| match item {
+        Item::Number(number) => match dtype.map_or_else(|| number.dtype(), Ok) {
+            Ok(dtype) => give::dtype(py, dtype, library),
+            Err(_) => Ok(PyString::new(py, &format!("{} bytes", number.bytes())).into_any()),
+        },
+        Item::Text(_) | Item::LongText => Ok(PyString::new(py, "text").into_any()),
+        Item::List(_) => Ok(PyString::new(py, "list").into_any()),
+        Item::Reference(_) => Ok(PyString::new(py, "reference").into_any()),
+    };
+    give::nest(py, columns.iter().map(|column| Ok((column.names.clone(), one(&column.item)?))))
 }

@@ -277,7 +277,13 @@ fn joined(dataset: &Bound<'_, PyDataset>) -> PyResult<PyLayout> {
 }
 
 /// Makes a virtual dataset in a file.
-pub fn make(to: &impl Goes, name: &str, layout: &Bound<'_, PyAny>, fill: Option<Bound<'_, PyAny>>) -> PyResult<()> {
+pub fn make(
+    to: &impl Goes,
+    name: &str,
+    layout: &Bound<'_, PyAny>,
+    fill: Option<Bound<'_, PyAny>>,
+    forgets_order: bool,
+) -> PyResult<()> {
     let py = layout.py();
     let made;
     let layout = match (layout.cast::<PyLayout>(), layout.cast::<PyDataset>()) {
@@ -292,7 +298,7 @@ pub fn make(to: &impl Goes, name: &str, layout: &Bound<'_, PyAny>, fill: Option<
         return Err(PyTypeError::new_err("a virtual dataset needs a dtype, or a part that has one"));
     };
     let shape: Vec<usize> = layout.lengths.iter().map(|&length| length as usize).collect();
-    let mut packing = How { most: layout.most.clone(), fill, ..How::default() }.packing(kind, &shape)?;
+    let mut packing = How { most: layout.most.clone(), fill, forgets_order, ..How::default() }.packing(kind, &shape)?;
     packing.parts = Some(layout.parts.lock().clone());
     to.dataset(py, name, &New { value: None, shape: &shape, packing: &packing, is_append: false })
 }

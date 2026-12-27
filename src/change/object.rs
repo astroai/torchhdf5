@@ -13,7 +13,7 @@ use crate::columns::Column;
 use crate::dataset::Dataset;
 use crate::datatype::Datatype;
 use crate::error::{Error, Result, argument, damaged};
-use crate::file::{Attributes, File, Group, Object, Options};
+use crate::file::{Attributes, File, Group, NamedType, Object, Options};
 use crate::link::{self, Target};
 use crate::object::{Header, kind};
 use crate::request::{Axis, Request};
@@ -29,26 +29,62 @@ use crate::write::{Type, check, check_axes, names, shape_of};
 /// A new header has room for so many more bytes, which is enough for some attributes.
 const SPARE: usize = 128;
 
+/// In which order a new object lists what it has: as things were made, or else by name.
+#[derive(Clone, Copy, Debug)]
+pub struct Order {
+    /// The names in a group.
+    pub links: bool,
+    pub attributes: bool,
+}
+
+impl Default for Order {
+    fn default() -> Self {
+        Self { links: false, attributes: true }
+    }
+}
+
+impl Order {
+    /// That of an object which is there.
+    pub(super) fn of(header: &Header) -> Self {
+        let info = header.find(kind::LINK_INFO);
+        let links = info.is_some_and(|info| info.data().get(1).is_some_and(|flags| flags & 1 != 0));
+        Self { links, attributes: header.has_attribute_order }
+    }
+}
+
+/// What a new file is like.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NewFile {
+    /// Whether a file with the same name goes away.
+    pub replace: bool,
+    /// The order of what is in its first group.
+    pub order: Order,
+    /// It has so many bytes in front of it, with which everybody can do what they want.
+    pub user_block: u64,
+}
+
 /// The files that this process changes.
 static OPEN: Lock<Vec<Weak<File>>> = Lock::new(vec![]);
 
 impl File {
-    /// Makes an empty file, and opens it to change it. If `replace` is true, a file with this name goes away. With an order,
-    /// the file knows in which one the first links were made.
+    /// Makes an empty file, and opens it to change it.
     pub fn create(
         path: impl AsRef<Path>,
-        replace: bool,
-        is_ordered: bool,
+        new: &NewFile,
         options: Options,
         threads: Option<usize>,
     ) -> Result<Arc<File>> {
         let path = path.as_ref();
+        let &NewFile { replace, order, user_block } = new;
+        if user_block != 0 && (user_block < 512 || !user_block.is_power_of_two()) {
+            return argument("the bytes in front of a file are 512 or more, and a power of 2");
+        }
         if replace && path.is_file() {
             // Nobody may be changing it.
             super::open(path)?;
         }
         let mut sink = Sink::create(path, replace)?;
-        let bytes = empty(is_ordered);
+        let bytes = [vec![0; user_block as usize], empty(order, user_block)].concat();
         let at = sink.aligned(bytes.len() as u64, 1);
         sink.write_at(&bytes, at)?;
         sink.finish()?;
@@ -95,6 +131,15 @@ impl File {
     /// Writes what is in memory to the file.
     pub fn flush(&self) -> Result<()> {
         if self.store.can_change() { self.store.change(|hand| hand.flush()) } else { Ok(()) }
+    }
+
+    /// Puts lists into its heap. Each is some bytes, for elements of so many of them. The answer has 16 bytes for each list,
+    /// which are what an element has that leads there.
+    pub fn put_lists(&self, lists: &[&[u8]], size: usize) -> Result<Vec<u8>> {
+        if size == 0 || lists.iter().any(|list| !list.len().is_multiple_of(size)) {
+            return argument("the bytes of a list are no whole number of elements");
+        }
+        self.store.change(|hand| elements::heap(hand, lists.iter().map(|list| (list.len() / size, *list))))
     }
 
     /// Writes what is in memory to the file, and lets other programs change it. After that, this one cannot.
@@ -146,12 +191,11 @@ impl Group {
         Ok(Way { group: here.address, missing: vec![], name })
     }
 
-    /// Makes a group, and those that it is in. With an order, it knows in which one its links were made. Others have them
-    /// by name.
-    pub fn make_group(&self, path: &str, is_ordered: bool) -> Result<Group> {
+    /// Makes a group, and those that it is in.
+    pub fn make_group(&self, path: &str, order: Order) -> Result<Group> {
         self.file.store.change(|hand| {
             let way = self.way(path)?;
-            let address = hand.new_group(&[], is_ordered, vec![])?;
+            let address = hand.new_group(&[], order, vec![])?;
             hand.insert(&way, Target::Object(address))
         })?;
         match self.get(path)? {
@@ -183,13 +227,40 @@ impl Group {
             let threads = hand.state.threads;
             let new = New::store(hand, &kind, shape, data.as_ref(), packing, threads)?;
             let lines = new.messages(hand, threads)?.into_iter().map(|(kind, data)| Line::new(kind, data));
-            let address = hand.new_header(&lines.collect::<Vec<_>>(), SPARE)?;
+            let address = hand.new_header(&lines.collect::<Vec<_>>(), !packing.forgets_order, SPARE)?;
             hand.insert(&way, Target::Object(address))
         })?;
         match self.get(path)? {
             Some(Object::Dataset(dataset)) => Ok(dataset),
             _ => damaged("a new dataset is not there"),
         }
+    }
+
+    /// Gives a name to a type.
+    pub fn make_type(&self, path: &str, kind: &Type, order: Order) -> Result<NamedType> {
+        let message = kind.message();
+        Datatype::parse(&message)?;
+        self.file.store.change(|hand| {
+            let way = self.way(path)?;
+            let address = hand.new_header(&[Line::new(kind::DATATYPE, message)], order.attributes, SPARE)?;
+            hand.insert(&way, Target::Object(address))
+        })?;
+        match self.get(path)? {
+            Some(Object::Datatype(named)) => Ok(named),
+            _ => damaged("a new type is not there"),
+        }
+    }
+
+    /// Takes the name of an object away, and leaves the object where it is. It can get another name later.
+    pub fn forget_name(&self, path: &str) -> Result<Object> {
+        let address = self.file.store.change(|hand| {
+            let (group, name, target) = self.end(path)?;
+            let Target::Object(address) = target else { return argument(format!("{path} is a link to another path")) };
+            hand.remove_link(group.address, name)?;
+            hand.count_names(address, -1)?;
+            Ok(address)
+        })?;
+        self.file.at(address)
     }
 
     /// Makes a name that leads to an object, to a path, or to a path in another file.
@@ -350,8 +421,7 @@ impl Attributes {
     }
 
     fn draft(&self, hand: &Hand<'_>) -> Result<Draft> {
-        let address = self.file.address_now(self.address, self.way.as_ref(), self.version)?;
-        Draft::read(hand.store, address)
+        Draft::read(hand.store, self.address_now()?)
     }
 }
 
@@ -392,13 +462,13 @@ impl Draft {
 }
 
 impl Hand<'_> {
-    /// Makes the groups that are missing, and then a link to the first of them. They have an order if the group has one in
+    /// Makes the groups that are missing, and then a link to the first of them. They have the same order as the group in
     /// which they are.
     pub(super) fn insert(&mut self, way: &Way<'_>, mut target: Target) -> Result<()> {
         let mut name = way.name;
-        let is_ordered = !way.missing.is_empty() && self.has_order(way.group)?;
+        let order = if way.missing.is_empty() { Order::default() } else { self.order_of(way.group)? };
         for group in way.missing.iter().rev() {
-            target = Target::Object(self.new_group(&[(name.into(), target)], is_ordered, vec![])?);
+            target = Target::Object(self.new_group(&[(name.into(), target)], order, vec![])?);
             name = group;
         }
         self.add_link(way.group, name, &target)
@@ -465,13 +535,15 @@ impl Hand<'_> {
     }
 }
 
-/// The bytes of an empty file. Its root knows the order of its links, or has them by name.
-fn empty(is_ordered: bool) -> Vec<u8> {
+/// The bytes of an empty file that has so many other ones in front of it. Its root knows the order of its links, or has them
+/// by name.
+fn empty(order: Order, before: u64) -> Vec<u8> {
     const SUPERBLOCK: u64 = 48;
-    let info = Pen(vec![0, u8::from(is_ordered)]);
-    let info = if is_ordered { info.u64(0) } else { info }.all(&[NOWHERE; 2]).0;
-    let root = pen::object(&[(kind::LINK_INFO, info), (kind::GROUP_INFO, vec![0, 0]), (0, vec![0; 512])]);
+    let info = Pen(vec![0, u8::from(order.links)]);
+    let info = if order.links { info.u64(0) } else { info }.all(&[NOWHERE; 2]).0;
+    let root = [(kind::LINK_INFO, info), (kind::GROUP_INFO, vec![0, 0]), (0, vec![0; 512])];
+    let root = if order.attributes { pen::object(&root) } else { pen::object_by_name(&root) };
     let pen = Pen(b"\x89HDF\r\n\x1a\n\x02\x08\x08\0".to_vec());
-    let superblock = pen.all(&[0, NOWHERE, SUPERBLOCK + root.len() as u64, SUPERBLOCK]).check();
+    let superblock = pen.all(&[before, NOWHERE, before + SUPERBLOCK + root.len() as u64, SUPERBLOCK]).check();
     superblock.put(&root).0
 }

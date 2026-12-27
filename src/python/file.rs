@@ -67,6 +67,12 @@ impl PyFile {
         this.as_super().home.file.path().map(|path| path.to_string_lossy().into_owned())
     }
 
+    /// So many bytes are in front of it, with which everybody can do what they want.
+    #[getter]
+    fn userblock_size(this: PyRef<'_, Self>) -> u64 {
+        this.as_super().home.file.store.base()
+    }
+
     /// "r" if the file is open to be read, and "r+" if it can change.
     #[getter]
     fn mode(this: PyRef<'_, Self>) -> &str {
@@ -150,17 +156,19 @@ impl Mode {
             Mode::Add => !path.exists(),
             mode => mode != Mode::Change,
         };
-        if is_new && more.has_userblock {
-            return Err(Error::Unsupported("a new file with room for other bytes in front of it".into()).into());
-        }
         if self == Mode::First {
             check_new(&path)?;
         }
         let options = options.clone();
-        Ok(source.py().detach(|| match is_new {
-            true => File::create(&path, self == Mode::New, more.is_ordered, options, threads),
-            false => File::open_to_change(&path, options, threads),
-        })?)
+        let new = NewFile { replace: self == Mode::New, order: more.order, user_block: more.user_block };
+        let open = || {
+            if is_new {
+                File::create(&path, &new, options, threads)
+            } else {
+                File::open_to_change(&path, options, threads)
+            }
+        };
+        Ok(source.py().detach(open)?)
     }
 }
 
@@ -178,8 +186,9 @@ struct More {
     /// Another program may be writing the file.
     while_written: bool,
     /// A new file knows in which order its first links were made.
-    is_ordered: bool,
-    has_userblock: bool,
+    order: Order,
+    /// A new file has so many bytes in front of it.
+    user_block: u64,
 }
 
 impl More {
@@ -205,8 +214,9 @@ impl More {
             let name: String = name.extract()?;
             match &name[..] {
                 "swmr" => more.while_written = value.is_truthy()?,
-                "track_order" => more.is_ordered = value.is_truthy()?,
-                "userblock_size" => more.has_userblock = value.is_truthy()?,
+                "track_order" => more.order = order_of(value.extract()?),
+                "userblock_size" if value.is_none() => {}
+                "userblock_size" => more.user_block = value.extract()?,
                 name if TUNING.contains(&name) => {}
                 _ => return Err(PyTypeError::new_err(format!("File has no argument {name:?}"))),
             }

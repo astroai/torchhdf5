@@ -37,13 +37,18 @@ pub fn load(store: &Store, header: &Header) -> Result<Vec<(String, Result<Attrib
 
 /// The attribute with this name, as the object has it or as [`text`] shows it.
 pub fn find(store: &Store, header: &Header, name: &[u8]) -> Result<Option<Attribute>> {
+    message(store, header, name)?.map(|message| Attribute::parse(store, &message)).transpose()
+}
+
+/// The message about the attribute with this name.
+pub fn message(store: &Store, header: &Header, name: &[u8]) -> Result<Option<Vec<u8>>> {
     let mut all = all(store, header)?.into_iter();
     let raw = if is_replaced(name) {
         all.find(|raw| raw.name == name || text(&raw.name).as_bytes() == name)
     } else {
         all.find(|raw| raw.name == name)
     };
-    raw.map(|raw| Attribute::parse(store, &raw.message)).transpose()
+    Ok(raw.map(|raw| raw.message))
 }
 
 fn all(store: &Store, header: &Header) -> Result<Vec<Raw>> {
@@ -164,7 +169,7 @@ impl Pieces {
 }
 
 impl Attribute {
-    fn parse(store: &Store, message: &[u8]) -> Result<Self> {
+    pub fn parse(store: &Store, message: &[u8]) -> Result<Self> {
         let Head { version, flags, lengths, start } = head(message)?;
         let mut cursor = Cursor::new(message);
         cursor.skip(start)?;

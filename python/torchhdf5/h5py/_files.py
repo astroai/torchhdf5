@@ -1,0 +1,418 @@
+"""Files."""
+
+import errno
+import io
+import os
+import tempfile
+from collections import defaultdict
+from threading import RLock
+from types import SimpleNamespace
+from weakref import WeakSet, WeakValueDictionary
+
+import torchhdf5
+
+from .. import _native
+from ._base import Identifier, text_of
+from ._groups import Group, GroupIdentifier
+from ._types import NAMES
+
+
+class H5PYConfig:
+    """What is the same for all files."""
+
+    def __init__(self):
+        self.track_order = False
+        self.mpi = self.ros3 = self.direct_vfd = self.has_native_complex = False
+        self.default_file_mode = "r"
+        self.swmr_min_hdf5_version = (1, 9, 178)
+        self.vds_min_hdf5_version = (1, 9, 233)
+
+    @property
+    def complex_names(self):
+        """The names of the two parts of complex numbers. A pair with other names is no complex number."""
+        return NAMES["complex"]
+
+    @complex_names.setter
+    def complex_names(self, names):
+        NAMES["complex"] = _pair("complex_names", names)
+
+    @property
+    def bool_names(self):
+        """What False and True are called."""
+        return tuple(name.encode() for name in NAMES["bool"])
+
+    @bool_names.setter
+    def bool_names(self, names):
+        NAMES["bool"] = tuple(map(text_of, _pair("bool_names", names)))
+
+
+def _pair(what, names):
+    if not isinstance(names, tuple) or len(names) != 2:
+        raise TypeError(f"{what} must be a length-2 tuple")
+    return names
+
+
+_config = H5PYConfig()
+
+
+def get_config():
+    return _config
+
+
+class Shared:
+    """A file that this process has open, for all that have opened it. The last one that closes it really does."""
+
+    lock = RLock()
+    # Those that are open, by the numbers of the device and of the file on it.
+    everywhere = defaultdict(WeakSet)
+
+    def __init__(self, native, path=None):
+        self.native, self.users = native, 0
+        # What it was opened with.
+        self.notes = {}
+        # An object that gets the bytes in the end, and the file that has them until then.
+        self.back = self.temporary = None
+        place = None if path is None else _place(path)
+        if place is not None:
+            self.everywhere[place].add(self)
+
+    @classmethod
+    def of(cls, path):
+        """All that are open for a path."""
+        place = _place(path)
+        return [] if place is None else [one for one in cls.everywhere.get(place, ()) if one.users]
+
+    def flush(self):
+        self.native.flush()
+        self._give_back()
+
+    def leave(self):
+        with self.lock:
+            self.users -= 1
+            if self.users:
+                return
+        try:
+            self.native.close()
+            self._give_back()
+        finally:
+            self.back, temporary = None, self.temporary
+            if temporary is not None:
+                temporary.close()
+
+    def _give_back(self):
+        """Puts the bytes where somebody wants them, if that is no file."""
+        back = self.back
+        if back is None:
+            return
+        with open(self.temporary.name, "rb") as file:
+            new = file.read()
+        back.seek(0)
+        back.write(new)
+        if hasattr(back, "truncate"):
+            back.truncate(len(new))
+        if hasattr(back, "flush"):
+            back.flush()
+
+
+def _place(path):
+    """Numbers that a file has under all of its names, or None if there is no file."""
+    try:
+        about = os.stat(path)
+    except (OSError, TypeError, ValueError):
+        return None
+    return about.st_dev, about.st_ino
+
+
+class Home:
+    """An open file, for everything that is in it. It closes when nobody uses it any more."""
+
+    config = _config
+
+    def __init__(self, shared, filename, driver="sec2"):
+        self.shared, self.native = shared, shared.native
+        self.filename, self.driver = filename, driver
+        self.is_open = True
+        # Files to which this one leads.
+        self._others = WeakValueDictionary()
+        with shared.lock:
+            shared.users += 1
+
+    def beside(self, filename, mode=None, swmr=None, locking=None):
+        """The home of another file, to which a link leads. It is opened to be changed if this one is."""
+        if self.native.mode == "r+" and self.shared.notes["swmr"] and (mode == "r" or swmr is False):
+            raise ValueError("a file that others read while it is written opens other files in the same way")
+        mode = mode or self.native.mode
+        home = self._others.get((filename, mode))
+        if home is None or not home.is_open:
+            file = File(filename, mode, swmr=bool(self.shared.notes["swmr"] if swmr is None else swmr) and mode == "r")
+            home = self._others[(filename, mode)] = file._home
+        return home
+
+    def close(self):
+        if self.is_open:
+            self.is_open = False
+            self.shared.leave()
+
+    __del__ = close
+
+
+class FileIdentifier(GroupIdentifier):
+    """What programs ask of the low-level object behind a file."""
+
+    @property
+    def name(self):
+        return os.fsencode(self._owner.filename)
+
+
+class File(Group):
+    """An HDF5 file, which is its first group too."""
+
+    def __init__(
+        self,
+        name,
+        mode="r",
+        driver=None,
+        libver=None,
+        userblock_size=None,
+        swmr=False,
+        rdcc_nslots=None,
+        rdcc_nbytes=None,
+        rdcc_w0=None,
+        track_order=None,
+        fs_strategy=None,
+        fs_persist=False,
+        fs_threshold=1,
+        fs_page_size=None,
+        page_buf_size=None,
+        min_meta_keep=0,
+        min_raw_keep=0,
+        locking=None,
+        alignment_threshold=1,
+        alignment_interval=1,
+        meta_block_size=None,
+        *,
+        track_times=False,
+        **kwds,
+    ):
+        if isinstance(name, Identifier):
+            self._native, self._home = name._owner._native.file, name._owner._home
+            return
+        mode = {"w-": "x", None: "r"}.get(mode, mode)
+        if mode not in ("r", "r+", "a", "w", "x"):
+            raise ValueError("Invalid mode; must be one of r, r+, w, w-, x, a")
+        if locking not in (None, True, False, "true", "false", "best-effort"):
+            raise ValueError(f"Unsupported locking value: {locking}")
+        if fs_strategy not in (None, "fsm", "page", "aggregate", "none"):
+            raise ValueError("Invalid file space strategy type")
+        if fs_strategy is not None and (mode in ("r", "r+") or mode == "a" and os.path.exists(name)):
+            raise ValueError("Unable to set file space strategy of an existing file")
+        _check_userblock(userblock_size, mode)
+        is_object = hasattr(name, "read") and hasattr(name, "seek")
+        _check_driver(driver, is_object, kwds)
+        swmr = bool(swmr) and mode == "r"
+        order = _config.track_order if track_order is None else track_order
+        new = {"track_order": bool(order), "userblock_size": userblock_size or 0} if mode != "r" else {}
+        path = name if is_object else os.fsdecode(name)
+        in_memory = driver == "core" and not kwds.get("backing_store", True)
+
+        def open_it(source, mode):
+            # What is missing in a virtual dataset has the fill value, as in h5py.
+            choices = {"swmr": swmr, "other_files": "anywhere", "fill_missing": True}
+            return torchhdf5.File(source, mode, "numpy", **choices, **new)
+
+        with Shared.lock:
+            if is_object and mode == "r":
+                shared = Shared(open_it(name, mode))
+            elif is_object or in_memory:
+                shared = _in_memory(name if is_object else None, path, mode, open_it)
+            else:
+                shared = _on_disk(path, mode, locking, lambda: open_it(path, mode))
+            self._native = shared.native
+            shown = repr(name) if is_object else path
+            self._home = Home(shared, shown, driver or ("fileobj" if is_object else "sec2"))
+        for key, value in {"libver": _versions(libver), "swmr": swmr, "locking": locking}.items():
+            shared.notes.setdefault(key, value)
+        shared.notes.setdefault("meta_block_size", 2048 if meta_block_size is None else meta_block_size)
+        if userblock_size and self.userblock_size != userblock_size:
+            self.close()
+            raise ValueError(f"Requested userblock size ({userblock_size}) does not match that of the file")
+
+    @classmethod
+    def in_memory(cls, file_image=None, **kwargs):
+        """A file that is only in memory. `file_image` are the bytes of one."""
+        return cls(io.BytesIO(file_image or b""), kwargs.pop("mode", "r+" if file_image else "w"), **kwargs)
+
+    _low = FileIdentifier
+
+    @property
+    def filename(self):
+        """Its path, as whoever opened it has given it."""
+        return self._home.filename
+
+    @property
+    def driver(self):
+        """How its bytes are read."""
+        return self._home.driver
+
+    @property
+    def mode(self):
+        """ "r", or "r+" if it can be changed."""
+        return self._it.mode
+
+    @property
+    def libver(self):
+        """The versions of HDF5 for which it was opened."""
+        return self._home.shared.notes["libver"]
+
+    @property
+    def userblock_size(self):
+        """So many bytes in front of it belong to whoever uses it."""
+        return self._it.userblock_size
+
+    @property
+    def meta_block_size(self):
+        return self._home.shared.notes["meta_block_size"]
+
+    @property
+    def swmr_mode(self):
+        """Whether others read it while it is written."""
+        return self._home.shared.notes["swmr"]
+
+    @swmr_mode.setter
+    def swmr_mode(self, value):
+        if not value:
+            raise ValueError("It is not possible to forcibly switch SWMR mode off.")
+        if self.mode == "r":
+            raise ValueError("a file that is open to read cannot begin to write")
+        # Whatever is flushed is there for others in any case.
+        self.flush()
+        self._home.shared.notes["swmr"] = True
+
+    @property
+    def file(self):
+        return self
+
+    def flush(self):
+        """Writes what is in memory to the file."""
+        self._it  # It is an error if the file is closed.  # noqa: B018
+        self._home.shared.flush()
+
+    def close(self):
+        """Closes the file. Nothing of it can be used after that."""
+        home = getattr(self, "_home", None)
+        if home is not None:
+            home.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def __repr__(self):
+        if not self:
+            return "<Closed HDF5 file>"
+        return f'<HDF5 file "{os.path.basename(self.filename)}" (mode {self.mode})>'
+
+
+def _on_disk(path, mode, locking, open_it):
+    """A file with a path. If this process has it open already, both are the same one."""
+    known = Shared.of(path)
+    if known and mode == "w":
+        text = "Unable to synchronously create file (unable to truncate a file which is already open)"
+        raise OSError(errno.EBUSY, text, path)
+    if mode == "a" and os.path.exists(path) and not os.access(path, os.W_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+    writer = next((one for one in known if one.native.mode == "r+"), None)
+    if writer is None or mode == "x":
+        return Shared(open_it(), path)
+    before = writer.notes["locking"]
+    if locking is not None and before is not None and locking != before:
+        raise OSError(errno.EBUSY, "Unable to synchronously open file (file locking flag values don't match)", path)
+    return writer
+
+
+def _in_memory(back, path, mode, open_it):
+    """A file that nobody else sees, for a file that is only in memory."""
+    folder = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
+    before = b""
+    if back is not None:
+        back.seek(0)
+        before = b"" if mode == "w" else back.read()
+        back.seek(0)
+        back.write(before)
+    elif mode in ("r", "r+") or mode == "a" and os.path.exists(path):
+        with open(path, "rb") as file:
+            before = file.read()
+    if mode == "x" and before:
+        raise FileExistsError(errno.EEXIST, "Unable to synchronously create file (there is something in it)", path)
+    temporary = tempfile.NamedTemporaryFile(suffix=".h5", dir=folder)
+    temporary.write(before)
+    temporary.flush()
+    shared = Shared(open_it(temporary.name, "w" if not before else "r+" if mode == "a" else mode))
+    shared.back, shared.temporary = back, temporary
+    return shared
+
+
+def _check_userblock(size, mode):
+    if not size:
+        return
+    if mode in ("r", "r+"):
+        raise ValueError("User block may only be specified when creating a file")
+    try:
+        size = int(size)
+    except (TypeError, ValueError):
+        raise ValueError("User block size must be an integer") from None
+    if size < 512 or size & (size - 1):
+        raise ValueError("User block size must be a power of 2 and at least 512")
+
+
+def _check_driver(driver, is_object, options):
+    known = {None: (), "sec2": (), "stdio": (), "fileobj": ("fileobj",), "ros3": None}
+    known["core"] = ("backing_store", "block_size")
+    if driver in ("mpio", "split", "family", "direct"):
+        raise NotImplementedError(f"the driver {driver!r}")
+    if driver not in known:
+        raise ValueError(f"Unknown driver type {driver!r}")
+    if is_object != (driver == "fileobj") and (is_object and driver is not None or driver == "fileobj"):
+        raise ValueError("Driver must be 'fileobj' for file-like object if specified.")
+    wrong = [name for name in options if known[driver] is not None and name not in known[driver]]
+    if wrong:
+        raise TypeError(f"File() got an unexpected keyword argument {wrong[0]!r}")
+
+
+VERSIONS = ("earliest", "v108", "v110", "v112", "v114", "v200")
+
+
+def _versions(libver):
+    if libver is None:
+        return "earliest", VERSIONS[-1]
+    libver = (libver, "latest") if isinstance(libver, str) else tuple(libver)
+    libver = tuple(VERSIONS[-1] if one == "latest" else one for one in libver)
+    if len(libver) != 2 or any(one not in VERSIONS for one in libver):
+        raise ValueError(f"Invalid library version bounds {libver!r}")
+    return libver
+
+
+def is_hdf5(fname):
+    """Whether there is an HDF5 file with this name, or in an object that is open."""
+    if hasattr(fname, "read"):
+        at = fname.tell()
+        try:
+            fname.seek(0)
+            head = fname.read(8)
+        finally:
+            fname.seek(at)
+        return head == b"\x89HDF\r\n\x1a\n"
+    return _native.is_hdf5(os.fsdecode(fname))
+
+
+version = SimpleNamespace(
+    version="3.16.0",
+    version_tuple=(3, 16, 0, "", "", ""),
+    hdf5_version="2.0.0",
+    hdf5_version_tuple=(2, 0, 0),
+    hdf5_built_version_tuple=(2, 0, 0),
+    api_version="1.8",
+    info="torchhdf5 in place of h5py",
+)

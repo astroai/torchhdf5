@@ -55,6 +55,8 @@ pub struct Packing {
     pub fill: Option<Vec<u8>>,
     /// The parts of a virtual dataset, whose elements are in other ones. It gets no elements of its own.
     pub parts: Option<Vec<VirtualSource>>,
+    /// Whether the dataset has its attributes by name, and not in the order in which they were made.
+    pub forgets_order: bool,
 }
 
 impl Packing {
@@ -106,7 +108,7 @@ impl Packing {
         let size = kind.size() as u32;
         let mut filters = vec![];
         // Text and addresses in the heap are no numbers with similar bytes.
-        if self.shuffle.unwrap_or(self.codec.is_some() && kind.is_number()) && size > 1 {
+        if self.shuffle.unwrap_or(self.codec.is_some() && kind.is_number() && size > 1) {
             filters.push(Filter::new(id::SHUFFLE, vec![size]));
         }
         filters.extend(self.codec.map(|codec| match codec {
