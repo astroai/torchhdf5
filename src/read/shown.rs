@@ -13,7 +13,7 @@ use bolide_map::Map;
 use super::Job;
 use crate::columns::Want;
 use crate::error::Result;
-use crate::patch::{Grid, Row};
+use crate::patch::{Grid, Patch, Row};
 use crate::request::Request;
 
 /// So many bytes are shown at a time. All that a process sees counts as its memory for as long as it does. And threads
@@ -24,6 +24,10 @@ const MOST: usize = 8 << 20;
 /// next. [`stores::pays`] knows about larger caches. Several threads hold each other up here. So each needs so much.
 const SHORT: usize = 10 << 20;
 const SHORT_FOR_EACH: usize = 16 << 20;
+/// A map of fewer bytes is not worth it for [`rows`]. With shorter rows, the copies take longer than what the system does,
+/// and longer ones can go right into the tensor.
+const LEAST_ROWS: usize = 256 << 10;
+const ROWS: Range<usize> = 2 << 10..super::LONG;
 /// Pieces for each thread, so that all of them end at nearly the same time.
 const FOR_EACH: usize = 4;
 
@@ -72,4 +76,39 @@ fn copy(disk: &Arc<File>, place: &Range<u64>, out: &mut [u8], want: &Want) -> bo
     let Ok(map) = (unsafe { Map::new(disk.clone(), place.clone()) }) else { return false };
     want.bring(map.bytes(), out);
     map.is_whole()
+}
+
+/// Whether [`rows`] can be the quickest way for a call. Several threads would wait for each other.
+pub fn pays(threads: usize, wants: &[Want], requests: &[&Request]) -> bool {
+    let count = requests.iter().map(|request| request.count()).fold(0, usize::saturating_add);
+    threads == 1 && matches!(wants, [want] if count.saturating_mul(want.size) >= SHORT)
+}
+
+/// Copies the rows of a box of a file without filters that begins at `base`, if they are long and half of this part of the
+/// file is wanted. Then the system has less work to show its pages than to copy all of them. If the answer is false,
+/// somebody has to read them.
+pub fn rows(job: &Job<'_>, source: &dyn Source, disk: &Arc<File>, base: u64, patch: &Patch<'_>) -> bool {
+    let ([want], size) = (job.wants, job.size()) else { return false };
+    let (count, last) = patch.extent();
+    let len = (last + 1 - patch.from) * size;
+    if !want.is_in_place(size) || len < LEAST_ROWS || count * size < len / 2 || !ROWS.contains(&(patch.run() * size)) {
+        return false;
+    }
+    let start = base + (patch.from * size) as u64;
+    let place = start..start + len as u64;
+    // What is in memory already needs no map, and what is on the disk comes sooner with large reads.
+    if source.view(place.clone()).is_some() || seems_cached(disk, std::slice::from_ref(&place)) != Some(true) {
+        return false;
+    }
+    // SAFETY: the bytes are only copied. All of them are numbers of a tensor, which may be any.
+    #[allow(unsafe_code)]
+    let Ok(map) = (unsafe { Map::new(disk.clone(), place) }) else { return false };
+    map.show(0..len);
+    let bytes = map.bytes();
+    let done = patch.rows(&mut |row| {
+        let from = (row.from - patch.from) * size;
+        want.bring(&bytes[from..from + row.count * size], job.out(0, &row));
+        Ok(())
+    });
+    done.is_ok() && map.is_whole()
 }

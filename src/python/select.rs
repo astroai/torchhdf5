@@ -4,7 +4,7 @@ use bolide_base::DType;
 use bolide_base::python::View;
 use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyEllipsis, PyList, PySequence, PySlice, PyString, PyTuple};
+use pyo3::types::{PyBool, PyEllipsis, PyInt, PyList, PySequence, PySlice, PyString, PyTuple};
 
 use crate::{Axis, Request};
 
@@ -76,7 +76,7 @@ pub fn select<'py>(key: &Bound<'py, PyAny>, lengths: &[u64]) -> PyResult<Selecti
                     "an index can have one list. Read with one, and use the other after that",
                 ));
             }
-            let list = list(pick, length, axis)?;
+            let list = Axis::of(&list(pick, length, axis)?);
             shape.push(list.count());
             axes.push(list);
         }
@@ -86,6 +86,10 @@ pub fn select<'py>(key: &Bound<'py, PyAny>, lengths: &[u64]) -> PyResult<Selecti
 
 /// A whole number, or None if it is something else.
 fn whole(pick: &Bound<'_, PyAny>) -> PyResult<Option<i64>> {
+    // Nearly all of them are plain numbers, and a list can have very many.
+    if pick.is_exact_instance_of::<PyInt>() {
+        return Ok(pick.extract().ok());
+    }
     if pick.is_none() || pick.is_instance_of::<PyBool>() {
         return Err(PyTypeError::new_err("an index has numbers, slices, and lists or tensors of numbers"));
     }
@@ -108,7 +112,8 @@ fn inside(number: i64, length: u64, axis: usize) -> PyResult<u64> {
     Ok(place as u64)
 }
 
-fn list(pick: &Bound<'_, PyAny>, length: u64, axis: usize) -> PyResult<Axis> {
+/// The elements that a list or a tensor asks for, on an axis of this length.
+pub fn list(pick: &Bound<'_, PyAny>, length: u64, axis: usize) -> PyResult<Vec<u64>> {
     let wrong = || PyTypeError::new_err("an index has numbers, slices, and lists or tensors of numbers");
     let numbers: Vec<i64> = if let Ok(items) = pick.cast::<PyList>() {
         if !items.is_empty() && items.iter().all(|item| item.is_instance_of::<PyBool>()) {
@@ -136,8 +141,7 @@ fn list(pick: &Bound<'_, PyAny>, length: u64, axis: usize) -> PyResult<Axis> {
             .map(|item| whole(&item?)?.ok_or_else(wrong))
             .collect::<PyResult<_>>()?
     };
-    let places = numbers.into_iter().map(|number| inside(number, length, axis)).collect::<PyResult<Vec<_>>>()?;
-    Ok(Axis::of(&places))
+    numbers.into_iter().map(|number| inside(number, length, axis)).collect()
 }
 
 /// Whole numbers of any type.
@@ -163,16 +167,23 @@ fn masked(mask: &[bool], length: u64, axis: usize) -> PyResult<Vec<i64>> {
 
 /// Boxes that begin at these places.
 pub fn crops(starts: &Bound<'_, PyAny>, sizes: &[usize], lengths: &[u64]) -> PyResult<Selection> {
-    let rows: Vec<Vec<i64>> = match View::of(starts) {
-        Ok(view) if view.shape().len() == 2 => {
-            let width = view.shape()[1].max(1);
-            tensor(&view)?.chunks_exact(width).map(<[i64]>::to_vec).collect()
-        }
+    // One number after the other, and how many each box has.
+    let (numbers, axes) = match View::of(starts) {
+        Ok(view) if matches!(view.shape().len(), 1 | 2) => (tensor(&view)?, view.shape().get(1).copied().unwrap_or(1)),
         Ok(_) => return Err(PyValueError::new_err("starts has a row for each box")),
-        Err(_) => starts.extract()?,
+        Err(_) => match starts.extract::<Vec<i64>>() {
+            Ok(numbers) if !numbers.is_empty() => (numbers, 1),
+            _ => {
+                let rows: Vec<Vec<i64>> = starts.extract()?;
+                let axes = rows.first().map_or(lengths.len(), Vec::len);
+                if rows.iter().any(|row| row.len() != axes) {
+                    return Err(PyValueError::new_err("all rows of starts have the same length"));
+                }
+                (rows.concat(), axes)
+            }
+        },
     };
-    let axes = rows.first().map_or(lengths.len(), Vec::len);
-    if axes > lengths.len() || sizes.len() > axes {
+    if axes == 0 || axes > lengths.len() || sizes.len() > axes {
         return Err(PyValueError::new_err(format!(
             "a start on {axes} axes and a shape of {} do not fit a dataset with {} axes",
             sizes.len(),
@@ -180,14 +191,11 @@ pub fn crops(starts: &Bound<'_, PyAny>, sizes: &[usize], lengths: &[u64]) -> PyR
         )));
     }
     let single = axes - sizes.len();
-    let mut shape = vec![rows.len()];
+    let mut shape = vec![numbers.len() / axes];
     shape.extend(sizes);
     shape.extend(lengths[axes..].iter().map(|&length| length as usize));
     let mut requests = vec![];
-    for row in &rows {
-        if row.len() != axes {
-            return Err(PyValueError::new_err("all rows of starts have the same length"));
-        }
+    for row in numbers.chunks_exact(axes) {
         let mut picks = vec![];
         for (axis, &length) in lengths.iter().enumerate() {
             picks.push(match row.get(axis) {
@@ -204,7 +212,9 @@ pub fn crops(starts: &Bound<'_, PyAny>, sizes: &[usize], lengths: &[u64]) -> PyR
                 }
             });
         }
-        requests.push(Request::new(picks));
+        let request = Request::new(picks);
+        let base = requests.len() * request.count();
+        requests.push(Request { base, ..request });
     }
     Ok(Selection { requests, shape, fields: vec![] })
 }

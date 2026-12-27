@@ -138,6 +138,10 @@ larger `buffer`. `share=(rank, world_size)` is for several processes that train 
 after so many batches. If your `transform` is slow, let a loader call it in several processes:
 `DataLoader(samples.batches(64), batch_size=None, num_workers=4)`.
 
+Small samples gain most from it, also without compression, because the `DataLoader` takes each batch apart and puts it
+together again. With four processors, a row of 21 numbers in two datasets takes 0.2 µs, and a window of 16 such rows 0.7.
+The `DataLoader` needs 2.7 µs for each row.
+
 ## If you know h5py
 
 | h5py | torchhdf5 |
@@ -224,19 +228,15 @@ The geometric mean over all questions of the test bench there, most of them with
 | h5py, arrays, parts, tables, lists of contents and writing | 59 | 6.9 |
 | h5py, files of other fields | 42 | 6.2 |
 | h5py, models | 20 | 5.1 |
-| h5py, training | 10 | 3.2 |
+| h5py, training | 10 | 4.6 |
 | h5py, files on a server | 10 | 5.3 |
 | `torch.save` and `torch.load`, models | 15 | 2.1 |
 | safetensors, models | 13 | 1.15 |
 
 Long arrays are written past the memory of the system where the disk is quicker. The gain is smallest where the system
-only copies plain numbers. Two questions of 141 were clearly slower than with h5py there: 64 random windows of images of a
-robot took 22 and not 8.4 ms, and 4 random proteins 2.6 and not 1.5. The test bench takes 15 of its 16 processors from the
-process while it runs, and 16 threads shared the last one then. Now each call counts the processors that it may use. With
-one processor from the beginning, these windows took 2.8 ms. safetensors is quicker for whoever loads a model and looks at
-each number once, because it only shows the file: 11 and not 19 ms for ResNet-18. Here, all numbers are a copy, so that they
-stay what they are when somebody writes to the file. The first read of a whole plain array from a slow disk takes about as
-long as with h5py.
+only copies plain numbers. safetensors is quicker for whoever loads a model and looks at each number once, because it
+only shows the file: 11 and not 19 ms for ResNet-18. Here, all numbers are a copy, so that they stay what they are when
+somebody writes to the file. The first read of a whole plain array from a slow disk takes about as long as with h5py.
 
 On storage that takes 20 milliseconds to answer, which a small program simulates here, with 4 threads:
 

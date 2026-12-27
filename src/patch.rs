@@ -113,6 +113,16 @@ impl<'a> Patch<'a> {
         }
     }
 
+    /// How many elements are next to each other in the chunk and in the output, and 0 if there are gaps between those of a
+    /// row.
+    pub fn run(&self) -> usize {
+        match self.legs.last() {
+            Some(Leg::Even { count, from: 1, to: 1 }) => *count,
+            Some(Leg::Even { to: 1, .. }) => 0,
+            _ => 1,
+        }
+    }
+
     /// How many elements it has, and the number of the last one in the chunk.
     pub fn extent(&self) -> (usize, usize) {
         self.legs.iter().fold((1, self.from), |(all, last), leg| match leg {

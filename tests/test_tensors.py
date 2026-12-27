@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from array import array
 
 import h5py
 import jax
@@ -266,6 +267,35 @@ def test_boxes(path):
     with pytest.raises(ValueError):
         file["cube"].crops([[0, 0]], (10, 9, 8))
     assert file["cube"].crops(np.zeros((0, 3), int), (2, 2, 2)).shape == (0, 2, 2, 2)
+    with pytest.raises(ValueError):
+        file["cube"].crops(np.zeros((3, 0), int), ())
+
+
+@pytest.mark.parametrize("threads", [1, 3])
+def test_many_pieces_of_a_table(tmp_path, threads):
+    """Pieces in any order, with rows in common, as the windows of a batch are."""
+    values = np.random.default_rng(0).integers(0, 200, (30_000, 7), dtype="i2").astype(">i2")
+    with h5py.File(tmp_path / "file.h5", "w") as file:
+        file["flat"] = values
+        file.create_dataset("chunks", data=values, chunks=(1000, 5))
+        file.create_dataset("packed", data=values, chunks=(1000, 7), compression="gzip")
+        file["narrow"] = values[:, 0]
+    values = values.astype("i2")
+    file, dice = h5.File(tmp_path / "file.h5"), np.random.default_rng(1)
+    for length in (1, 16, 3000):
+        starts = dice.integers(0, len(values) - length + 1, 100_000 // length)
+        for name in file:
+            whole = values[:, 0] if name == "narrow" else values
+            expected = np.stack([whole[start : start + length] for start in starts])
+            for given in (starts, starts.tolist(), starts[:, None], array("q", starts.tolist())):
+                assert np.array_equal(file[name].crops(given, (length,), threads=threads), expected)
+            found = file[name].crops(starts, (length,), dtype="float32", threads=threads)
+            assert found.dtype == torch.float32 and np.array_equal(found, expected)
+        rows = np.stack([values[start : start + length, 2:6] for start in starts])
+        both = np.stack([starts, np.full(len(starts), 2)], 1)
+        assert np.array_equal(file["flat"].crops(both, (length, 4), threads=threads), rows)
+        columns = np.stack([values[start : start + length, 3] for start in starts])
+        assert np.array_equal(file["flat"].read((slice(None), 3))[starts[:, None] + np.arange(length)], columns)
 
 
 def test_ranges(path):

@@ -1,11 +1,10 @@
 """Datasets for the `DataLoader` of PyTorch, and for every other loop over samples."""
 
 import os
-from bisect import bisect_right
 from collections.abc import Mapping
-from itertools import accumulate, pairwise
+from itertools import accumulate
 
-from ._native import Dataset, Group, _load_files, join
+from ._native import Dataset, Group, _load_files, _Windows, join
 from ._ragged import Ragged
 
 
@@ -46,7 +45,7 @@ class Samples:
         if window is None and (stride != 1 or ends is not None or pad):
             raise ValueError("stride, ends and pad are about windows, and window says how long they are")
         self.rows = next(iter(lengths.values()))
-        self.windows = None if window is None else Windows(window, stride, pad, self._ends(ends))
+        self.windows = None if window is None else _Windows(window, stride, pad, self._ends(ends))
 
     def _ends(self, ends):
         """Where each recording ends."""
@@ -63,18 +62,33 @@ class Samples:
         return self.rows if self.windows is None else len(self.windows)
 
     def __getitem__(self, i):
-        sample = {name: self._read(name, i) for name in self.datasets}
+        sample = self._read(i)
         return sample if self.transform is None else self.transform(sample)
 
     def __getitems__(self, numbers):
-        samples = split({name: self._read(name, numbers) for name in self.datasets})
+        samples = split(self._read(numbers))
         return samples if self.transform is None else [self.transform(sample) for sample in samples]
 
-    def _read(self, name, i):
-        dataset, dtype = self.datasets[name], self.dtypes.get(name)
+    def _read(self, i):
+        """One sample, or several as a batch, before anything transforms them."""
+        types = {name: self.dtypes.get(name) for name in self.datasets}
         if self.windows is None:
-            return dataset.read(i, dtype=dtype)
-        return self.windows.read(dataset, i, dtype)
+            return {name: dataset.read(i, dtype=types[name]) for name, dataset in self.datasets.items()}
+        length, is_one = self.windows.length, hasattr(i, "__index__") and not getattr(i, "ndim", 0)
+        numbers = [i] if is_one else range(len(self))[i] if isinstance(i, slice) else i
+        starts, are_whole = self.windows.starts(numbers)
+        sample, rows = {}, None
+        for name, dataset in self.datasets.items():
+            if not are_whole or not isinstance(dataset, Dataset):
+                if rows is None:
+                    rows = self.windows.rows(numbers)
+                found = dataset.read(rows, dtype=types[name])
+                sample[name] = found if is_one else folded(found, len(starts), length)
+            elif is_one:
+                sample[name] = dataset.read(slice(starts[0], starts[0] + length), dtype=types[name])
+            else:
+                sample[name] = dataset.crops(starts, (length,), dtype=types[name])
+        return sample
 
     def batches(self, size, **options):
         """All samples once, in batches, for one epoch. See `Batches` for the options."""
@@ -96,51 +110,6 @@ class Samples:
         """How many bytes a sample has, more or less."""
         bytes = sum(getattr(dataset, "nbytes", 0) for dataset in self.datasets.values()) // max(1, self.rows)
         return bytes if self.windows is None else bytes * self.windows.length
-
-
-class Windows:
-    """Pieces of the same length of recordings that lie one after the other."""
-
-    def __init__(self, length, stride, pad, ends):
-        if length < 1 or stride < 1:
-            raise ValueError("window and stride are at least 1")
-        if any(end < start for start, end in pairwise([0, *ends])):
-            raise ValueError("the ends of the recordings do not rise")
-        self.length, self.stride, self.ends = length, stride, ends
-        self.starts = [0, *ends[:-1]]
-        last = 1 if pad else length  # so many rows at least are there
-        counts = [max(0, (end - start - last) // stride + 1) for start, end in zip(self.starts, ends)]
-        self.before = [0, *accumulate(counts)]
-
-    def __len__(self):
-        return self.before[-1]
-
-    def place(self, i):
-        """The first row of a window, and where its recording ends."""
-        if not -len(self) <= i < len(self):
-            raise IndexError(f"sample {i} of {len(self)}")
-        i = int(i) % len(self)
-        part = bisect_right(self.before, i) - 1
-        return self.starts[part] + (i - self.before[part]) * self.stride, self.ends[part]
-
-    def first_from(self, row):
-        """The number of the first window that begins at this row or after it."""
-        part = min(bisect_right(self.ends, row), len(self.ends) - 1)
-        number = max(0, -((self.starts[part] - row) // self.stride))
-        return min(self.before[part] + number, self.before[part + 1])
-
-    def read(self, dataset, i, dtype):
-        if hasattr(i, "__index__") and not getattr(i, "ndim", 0):
-            start, end = self.place(i)
-            if start + self.length <= end:
-                return dataset.read(slice(start, start + self.length), dtype=dtype)
-            return dataset.read([min(row, end - 1) for row in range(start, start + self.length)], dtype=dtype)
-        numbers = range(len(self))[i] if isinstance(i, slice) else getattr(i, "tolist", lambda: i)()
-        places = [self.place(number) for number in numbers]
-        if not isinstance(dataset, Dataset) or any(start + self.length > end for start, end in places):
-            rows = [min(row, end - 1) for start, end in places for row in range(start, start + self.length)]
-            return folded(dataset.read(rows, dtype=dtype), len(places), self.length)
-        return dataset.crops([[start] for start, _ in places], (self.length,), dtype=dtype)
 
 
 def folded(rows, count, length):

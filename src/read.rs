@@ -122,6 +122,9 @@ thread_local! {
     static DESK: RefCell<Desk> = RefCell::default();
 }
 
+/// Calls its argument with one row after the other.
+type EachRow<'a> = dyn FnMut(&mut dyn FnMut(Row) -> Result<()>) -> Result<()> + 'a;
+
 /// Buffers above this size do not stay with a thread.
 const KEPT: usize = 16 << 20;
 
@@ -156,6 +159,23 @@ enum Have<'a> {
     Unpacked(&'a [u8], &'a Gzip),
 }
 
+/// The first ones of these places in a file, if they are close enough to each other for one read. It has no more bytes than
+/// `most`, and is empty if it would be only one place.
+fn joined(places: impl Iterator<Item = Range<u64>>, most: u64) -> Range<u64> {
+    let (mut run, mut count) = (0..0, 0);
+    for place in places {
+        if count == 0 {
+            run = place;
+        } else if place.start > run.end + GAP || place.end > run.start + most {
+            break;
+        } else {
+            run.end = run.end.max(place.end);
+        }
+        count += 1;
+    }
+    if count > 1 { run } else { 0..0 }
+}
+
 /// Fills one canvas for each of the wanted columns.
 pub fn read(
     elements: &Elements<'_>,
@@ -173,7 +193,14 @@ pub fn read(
     if requests.is_empty() || wants.is_empty() {
         return Ok(());
     }
-    let job = Job { elements, wants, canvases, threads: threads.unwrap_or_else(pool::available).max(1) };
+    let threads = threads.unwrap_or_else(pool::available).max(1);
+    let shown = match &elements.storage {
+        Storage::Flat(_, _, Where::Disk(disk, true)) => Some(*disk),
+        Storage::Chunked { store, pipeline, .. } if pipeline.is_empty() && store.is_near() => store.disk(),
+        _ => None,
+    };
+    let job =
+        Job { elements, wants, canvases, threads, shown: shown.filter(|_| shown::pays(threads, wants, &requests)) };
     match &elements.storage {
         Storage::Nowhere => {
             for request in requests {
@@ -218,6 +245,8 @@ struct Job<'a> {
     canvases: &'a [Canvas<'a>],
     /// At most so many.
     threads: usize,
+    /// The file, if it can be quicker to look at its pages than to have them copied.
+    shown: Option<&'a Arc<fs::File>>,
 }
 
 impl Job<'_> {
@@ -335,6 +364,12 @@ impl Job<'_> {
 
     /// Data in one piece, which is split here so that several threads can read it.
     fn flat(&self, source: &dyn Source, base: u64, place: Where<'_>, requests: &[&Request]) -> Result<()> {
+        if requests.len() > 1 && !matches!(place, Where::Far(_)) {
+            let rows = requests.iter().map(|request| request.only_row(self.elements.shape));
+            if let Some(rows) = rows.collect() {
+                return self.spread(source, base, rows);
+            }
+        }
         if let (Where::Disk(disk, is_near), [request]) = (place, requests)
             && (direct::flat(self, disk, base, request)? || is_near && shown::flat(self, source, disk, base, request)?)
         {
@@ -402,20 +437,47 @@ impl Job<'_> {
         })
     }
 
+    /// Many boxes without gaps, such as the windows of a batch. They can be anywhere, and have elements in common.
+    fn spread(&self, source: &dyn Source, base: u64, mut rows: Vec<Row>) -> Result<()> {
+        if !rows.is_sorted_by_key(|row| row.from) {
+            rows.sort_unstable_by_key(|row| row.from);
+        }
+        let size = self.size() as u64;
+        let bytes = rows.iter().map(|row| row.count as u64 * size).sum();
+        let threads = self.threads.min(bytes as usize / FOR_A_THREAD + rows.len() / 1024 + 1);
+        let at_once = rows.len().div_ceil(threads * 8);
+        let ranges = |number: usize, work: &mut dyn FnMut(Range<u64>)| {
+            let start = base + rows[number].from as u64 * size;
+            work(start..start + rows[number].count as u64 * size);
+        };
+        let soon = Soon::of_copies(source, rows.len(), bytes, &ranges);
+        pool::try_run(rows.len().div_ceil(at_once), threads, |batch| {
+            let first = batch * at_once;
+            let rows = &rows[first..(first + at_once).min(rows.len())];
+            with_desk(|desk| {
+                let all = &mut |work: &mut dyn FnMut(Row) -> Result<()>| {
+                    rows.iter().zip(first..).try_for_each(|(&row, number)| {
+                        soon.ask(number);
+                        work(row)
+                    })
+                };
+                self.rows(source, base, all, desk)
+            })
+        })
+    }
+
     /// Reads the rows of a box from bytes without filters, which begin at `base`.
     fn plain(&self, source: &dyn Source, base: u64, patch: &Patch<'_>, desk: &mut Desk) -> Result<()> {
-        let (size, wants) = (self.size() as u64, self.wants);
-        let is_direct = |row: &Row| row.step == 1 && wants.len() == 1 && wants[0].is_in_place(self.size());
-        let direct = |row: &Row| {
-            let out = self.out(0, row);
-            source.read_at(out, base + row.from as u64 * size)?;
-            wants[0].finish(out);
-            Ok(())
-        };
-        if let Some(row) = patch.only_row()
-            && is_direct(&row)
+        if let Some(disk) = self.shown
+            && shown::rows(self, source, disk, base, patch)
         {
-            return direct(&row);
+            return Ok(());
+        }
+        let size = self.size() as u64;
+        if let Some(row) = patch.only_row()
+            && self.is_direct(&row)
+        {
+            return self.direct(source, base, &row);
         }
         let Desk { packed, gather, converted, .. } = desk;
         let (count, last) = patch.extent();
@@ -432,6 +494,25 @@ impl Job<'_> {
             };
             return self.unpack(bytes, patch.from, patch, &mut Unpack { gather, converted });
         }
+        self.rows(source, base, &mut |work| patch.rows(work), desk)
+    }
+
+    /// Whether a row can go right into the tensor.
+    fn is_direct(&self, row: &Row) -> bool {
+        row.step == 1 && matches!(self.wants, [want] if want.is_in_place(self.size()))
+    }
+
+    fn direct(&self, source: &dyn Source, base: u64, row: &Row) -> Result<()> {
+        let out = self.out(0, row);
+        source.read_at(out, base + (row.from * self.size()) as u64)?;
+        self.wants[0].finish(out);
+        Ok(())
+    }
+
+    /// Reads rows, those together that are close to each other. `all` calls its argument with each of them.
+    fn rows(&self, source: &dyn Source, base: u64, all: &mut EachRow<'_>, desk: &mut Desk) -> Result<()> {
+        let size = self.size() as u64;
+        let Desk { packed, gather, .. } = desk;
         let mut rows: Vec<Row> = vec![];
         let mut flush = |rows: &mut Vec<Row>, end: u64| {
             let Some(first) = rows.first() else { return Ok(()) };
@@ -452,7 +533,7 @@ impl Job<'_> {
             Ok(())
         };
         let mut end = 0;
-        patch.rows(&mut |row| {
+        all(&mut |row| {
             // A long row with gaps can have more bytes than fit into memory at once.
             let at_most = (AT_ONCE / (row.step as u64 * size)).max(1) as usize;
             for part in 0..row.count.div_ceil(at_most) {
@@ -465,9 +546,9 @@ impl Job<'_> {
                 };
                 let from = row.from as u64 * size;
                 let to = from + ((row.count - 1) * row.step + 1) as u64 * size;
-                if is_direct(&row) && row.count * self.size() >= LONG {
+                if self.is_direct(&row) && row.count * self.size() >= LONG {
                     flush(&mut rows, end)?;
-                    direct(&row)?;
+                    self.direct(source, base, &row)?;
                     continue;
                 }
                 // Rows go back if somebody wants the same elements more than once.
@@ -698,18 +779,7 @@ impl Chunked<'_> {
             let start = store.position(place.address, place.len).ok()?;
             Some(start..start + place.len)
         });
-        let (mut run, mut count) = (0..0, 0);
-        for place in places {
-            if count == 0 {
-                run = place;
-            } else if place.start > run.end + GAP || place.end > run.start + AHEAD {
-                break;
-            } else {
-                run.end = run.end.max(place.end);
-            }
-            count += 1;
-        }
-        if count > 1 { run } else { 0..0 }
+        joined(places, AHEAD)
     }
 
     /// Where a chunk goes in the tensor, if all of it belongs there as it is, and nowhere else.

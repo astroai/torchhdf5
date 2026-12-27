@@ -50,22 +50,50 @@ def test_elements_as_large_as_a_piece(tmp_path, side, threads):
         del found
 
 
-def test_a_file_that_ends_meanwhile(tmp_path):
+@pytest.mark.parametrize("dtype", ["<f4", ">i2"])
+def test_many_rows(tmp_path, dtype):
+    """Rows of 5 kB in any order, as one thread reads them for an epoch."""
+    width = 5000 // np.dtype(dtype).itemsize
+    values = (np.arange(5000 * width, dtype="u4") * 2_654_435_761 % 30_011).astype(dtype).reshape(-1, width)
+    with h5py.File(tmp_path / "file.h5", "w") as file:
+        file.attrs["odd"] = np.bytes_(b"x" * 13)
+        file["short"] = values[0, :7]
+        file["flat"] = values
+        file.create_dataset("chunks", data=values, chunks=(1000, values.shape[1]))
+        file.create_dataset("wide", data=values, chunks=(1500, values.shape[1] - 5))
+    file = h5.File(tmp_path / "file.h5")
+    dice, count = np.random.default_rng(0), len(values)
+    most, half = dice.permutation(count)[: count // 4 * 3], dice.permutation(count)[: count // 2]
+    twice = dice.integers(0, count, count)
+    columns = dice.permutation(width)
+    some = [most, half, twice, (slice(None), slice(None, -1)), (most, slice(3, None)), (slice(None), slice(1, None, 2))]
+    for name in "flat", "chunks", "wide":
+        for where in (*some, (slice(count // 2), columns)):
+            assert np.array_equal(file[name].read(where, threads=1).numpy(), values[where]), (name, where)
+
+
+@pytest.mark.parametrize("rows", [False, True])
+def test_a_file_that_ends_meanwhile(tmp_path, rows):
     """Another program cuts the file off again and again. Each answer is right or an error, and the process goes on. The
     system gives zeros to some reads, and says nothing.
     """
     path = tmp_path / "file.h5"
     values = np.arange(4 << 20, dtype="<i8") + 1
+    if rows:
+        values = values.reshape(-1, 512)
     with h5py.File(path, "w") as file:
         file["x"] = values
     program = f"""
         import sys, numpy, torchhdf5 as h5
         data, right, wrong = h5.File({str(path)!r})["x"], 0, 0
-        values = numpy.arange(4 << 20) + 1
+        values, where = numpy.arange(4 << 20) + 1, ...
+        if {rows}:
+            where = numpy.random.default_rng(0).permutation(8192)[:7000]
+            values = values.reshape(-1, 512)[where]
         print("ready", flush=True)
         for _ in sys.stdin:
             try:
-                found = data.read(threads=1).numpy()
+                found = data.read(where, threads=1).numpy()
             except OSError:
                 wrong += 1
             else:

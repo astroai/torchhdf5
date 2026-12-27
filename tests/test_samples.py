@@ -191,6 +191,8 @@ def test_windows(episodes, window, stride, pad):
     assert [one["action"].tolist() for one in samples.__getitems__([1, 0, -1])] == [expected[i] for i in (1, 0, -1)]
     with pytest.raises(IndexError):
         samples[len(samples)]
+    batch = pickle.loads(pickle.dumps(samples))[torch.tensor([-1, 0])]
+    assert batch["action"].tolist() == [expected[-1], expected[0]]
     flat = h5.Samples({"action": h5.File(path)["all"]}, ends=np.cumsum(lengths), **options)
     assert flat[:]["action"].tolist() == expected
     for shuffle in (True, False):

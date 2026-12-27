@@ -2,8 +2,11 @@
 
 import random
 import sys
+from array import array
 from concurrent.futures import ThreadPoolExecutor
 from itertools import islice
+
+from ._native import _shuffle
 
 Base, get_worker_info = object, lambda: None
 if "torch" in sys.modules:
@@ -61,7 +64,7 @@ class Batches(Base):
     def _pools(self, spans, seed):
         """Numbers of samples that are read at once. Each has whole batches, apart from the last one."""
         mix = random.Random(seed) if self.random else None
-        numbers = []
+        numbers = array("q")
         for start, end in spans:
             numbers.extend(range(start, end))
             while len(numbers) >= self.most + self.size:
@@ -69,10 +72,10 @@ class Batches(Base):
                 now = self.most // self.size * self.size
                 pool, numbers = numbers[:now], numbers[now:]
                 if mix:
-                    mix.shuffle(pool)
+                    _shuffle(pool, mix.getrandbits(64))
                 yield pool
         if mix:
-            mix.shuffle(numbers)
+            _shuffle(numbers, mix.getrandbits(64))
         if numbers:
             yield numbers
 
@@ -97,7 +100,7 @@ class Batches(Base):
                 if pool := pool[here * self.size :]:
                     yield pool
 
-        read = lambda pool: {name: self.samples._read(name, pool) for name in self.samples.datasets}  # noqa: E731
+        read = self.samples._read
         transform = self.samples.transform
         with ThreadPoolExecutor(1) as thread:
             wanted = pieces()

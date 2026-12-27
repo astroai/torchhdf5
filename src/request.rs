@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::error::{Result, argument};
+use crate::patch::Row;
 
 /// Which elements somebody wants along an axis.
 #[derive(Clone, Debug)]
@@ -115,6 +116,23 @@ impl Request {
 
     pub fn count(&self) -> usize {
         self.axes.iter().map(Axis::count).product()
+    }
+
+    /// Its elements as one row, if they are next to each other in an array of this shape, and in the output as well.
+    pub(crate) fn only_row(&self, shape: &[u64]) -> Option<Row> {
+        let (mut from, mut run, mut inner) = (0, 1, 1);
+        for ((axis, &length), &to) in self.axes.iter().zip(shape).zip(&self.steps).rev() {
+            let &Axis::Range { start, step, count } = axis else { return None };
+            from += start as usize * inner;
+            if count != 1 {
+                if (step, run, run) != (1, inner, to) {
+                    return None;
+                }
+                run *= count;
+            }
+            inner *= length as usize;
+        }
+        Some(Row { from, step: 1, count: run, to: self.base })
     }
 }
 

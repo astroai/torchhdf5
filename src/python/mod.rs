@@ -2,7 +2,9 @@
 
 mod give;
 mod goal;
+mod mix;
 mod select;
+mod windows;
 mod writer;
 
 use std::collections::HashMap;
@@ -13,6 +15,7 @@ use std::sync::Arc;
 use bolide_base::DType;
 use bolide_base::python::{Library, View};
 use bolide_base::{recent, steady};
+use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyIterator, PyList, PySlice, PyString, PyTuple};
@@ -37,12 +40,14 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyDataset>()?;
     module.add_class::<PyAttributes>()?;
     module.add_class::<Reference>()?;
+    module.add_class::<windows::Windows>()?;
     module.add_class::<writer::PyWriter>()?;
     module.add_function(wrap_pyfunction!(keep_unpacked, module)?)?;
     module.add_function(wrap_pyfunction!(_give_back, module)?)?;
     module.add_function(wrap_pyfunction!(join, module)?)?;
     module.add_function(wrap_pyfunction!(_join, module)?)?;
     module.add_function(wrap_pyfunction!(_load_files, module)?)?;
+    module.add_function(wrap_pyfunction!(_shuffle, module)?)?;
     module.add_function(wrap_pyfunction!(_open, module)?)
 }
 
@@ -241,6 +246,14 @@ fn keep_unpacked(bytes: usize) {
 #[pyfunction]
 fn _give_back() {
     bolide_base::python::gpu::give_back();
+}
+
+/// Puts the numbers of an `array` into a random order, which is always the same one for a seed.
+#[pyfunction]
+fn _shuffle(py: Python<'_>, numbers: PyBuffer<i64>, seed: u64) -> PyResult<()> {
+    let mut mixed = numbers.to_vec(py)?;
+    mix::shuffle(&mut mixed, seed);
+    numbers.copy_from_slice(py, &mixed)
 }
 
 /// How a file was opened, for another process.
@@ -1200,7 +1213,8 @@ impl PyDataset {
     /// Many boxes of the same shape, for example random crops of images, as one tensor with a new first axis.
     ///
     /// `starts` has a row for each box, with the first element on the first axes of the dataset. `shape` is how long the
-    /// box is on the last of these axes. The others are gone in the result. Of axes behind them, all is read.
+    /// box is on the last of these axes. The others are gone in the result. Of axes behind them, all is read. If a box has
+    /// a start on the first axis only, `starts` can also be a plain list of these numbers.
     ///
     /// ```python
     /// dataset.crops([[12, 0, 100], [7, 50, 30]], (64, 64))  # of images 12 and 7
