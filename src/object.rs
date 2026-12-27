@@ -212,7 +212,7 @@ pub fn shared(store: &Store, data: &[u8], kind: u16) -> Result<Vec<u8>> {
 
 /// The heaps with the messages that all objects of the file share.
 pub fn in_shared_heap(store: &Store, id: &[u8], kind: u16) -> Result<Vec<u8>> {
-    let Some(extension) = store.extension else { return damaged("the table of shared messages is missing") };
+    let Some(extension) = store.extension() else { return damaged("the table of shared messages is missing") };
     let header = Header::read(store, extension)?;
     let Some(message) = header.find(kind::SHARED_TABLE) else {
         return damaged("the table of shared messages is missing");

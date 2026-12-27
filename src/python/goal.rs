@@ -36,6 +36,10 @@ impl Goal {
         Ok((self.library.name(), device.transpose()?))
     }
 
+    pub fn has_device(&self) -> bool {
+        self.device.is_some()
+    }
+
     pub fn begin<'py>(&self, py: Python<'py>) -> Delivery<'py> {
         let device = self.device.as_ref().map(|device| device.bind(py).clone());
         Delivery { py, library: self.library, device, gpu: RefCell::new(None) }

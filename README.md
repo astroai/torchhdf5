@@ -230,9 +230,10 @@ The geometric mean over all questions of the test bench there, most of them with
 | safetensors, models | 13 | 1.15 |
 
 Long arrays are written past the memory of the system where the disk is quicker. The gain is smallest where the system
-only copies plain numbers. Two questions of 141 were clearly slower than with h5py
-there, though not on the first machine: with one thread, 64 random windows of images of a robot took 22 and not 8.4 ms, and 4
-random proteins 2.6 and not 1.5. The reason is not known yet. safetensors is quicker for whoever loads a model and looks at
+only copies plain numbers. Two questions of 141 were clearly slower than with h5py there: 64 random windows of images of a
+robot took 22 and not 8.4 ms, and 4 random proteins 2.6 and not 1.5. The test bench takes 15 of its 16 processors from the
+process while it runs, and 16 threads shared the last one then. A process that has one processor from the beginning takes
+2.8 ms for these windows. safetensors is quicker for whoever loads a model and looks at
 each number once, because it only shows the file: 11 and not 19 ms for ResNet-18. Here, all numbers are a copy, so that they
 stay what they are when somebody writes to the file. The first read of a whole plain array from a slow disk takes about as
 long as with h5py.
@@ -275,18 +276,26 @@ while_written=False)`
 - `other_files` says where files may be to which links, virtual datasets and external data lead: in the same `"folder"`,
   `"anywhere"`, or `"never"`.
 - `fill_missing` gives the fill value for data in files that are not there. Without it, that is an error.
-- `while_written` opens a file that another program is writing. What is open sees the new numbers, and a dataset keeps
-  the shape that it had when it was opened.
+- `while_written` opens a file that another program is writing.
 
 An object is safe to use from several threads and after a fork, and can be pickled. A read takes all processors, or one
 in a worker of a `DataLoader`. `threads=` changes that.
 
-A damaged file gives an error, and no crash or invented numbers, as far as the damage can be seen. The same goes for a
-file that another program cuts off during a read, also if it puts the rest back at once. HDF5 itself fills in zeros and
-says nothing. After each read, the times of the file show whether anybody wrote to it meanwhile. If so, everything is
-read again, until nobody writes meanwhile or the same comes out for a while. So numbers of two versions of a file are not
-mixed. If a program writes over the file without any pause, there is an error after two seconds. Nobody can see it in the
-times if a program writes over old bytes through mapped memory or with `O_DIRECT`.
+A damaged file gives an error, and no crash or invented numbers, as far as the damage can be seen.
+
+Another program may write to a file while it is open here. Everything that one call returns belongs to one version of the
+file: the names in a group, the attributes, the numbers and texts of a dataset, and all that `load` brings. For that, the
+times of the file are looked at after each call. If somebody has written to it meanwhile, everything is read again, until
+nobody writes, or until the same comes out for a while. If a program writes over the file without any pause, there is an
+error after two seconds. A file that only grows can be read all the time, and what one call returns can end at a different
+row for each dataset then. HDF5 itself gives a mix of old and new parts, or zeros, and says nothing.
+
+What is open sees the new numbers. A dataset keeps the shape that it had when it was opened, and its name counts: if a
+program puts another dataset in its place, that one is read, and it is an error if this has other numbers or fewer rows.
+
+Some changes cannot be seen from here. h5py and others write a file in many steps, and between two of them it can be
+incomplete for a moment, so it is best to write a new file and give it the old name when it is complete, as `h5.save` does.
+And the times say nothing if a program writes over old bytes through mapped memory or with `O_DIRECT`.
 
 Long plain arrays that are in memory already are copied from where the system shows the file, which is quicker than to
 read them. If the file is cut off then, the system sends the signal SIGBUS. So the first such read puts a handler for it

@@ -49,7 +49,7 @@ pub struct Flow {
 
 impl Flow {
     /// Pieces of up to `most` bytes. The answer is None if it is as quick to read everything at once, or quicker, and
-    /// for all that is not one column of numbers.
+    /// for all that is not one column of numbers, or that another program has changed.
     pub fn new(
         dataset: &Dataset,
         request: &Request,
@@ -57,16 +57,21 @@ impl Flow {
         most: usize,
         threads: Option<usize>,
     ) -> Result<Option<Flow>> {
+        let store = &dataset.file.store;
+        let version = store.version();
+        let dataset = &store.look(|| Ok(dataset.now()?.into_owned()))?;
+        if !dataset.is_current() && dataset.joined().is_none() {
+            return Ok(None);
+        }
         let about = &*dataset.about;
         let Some(column) = about.columns.get(ask.column).filter(|column| matches!(column.item, Item::Number(_))) else {
             return Ok(None);
         };
         let size = Want::new(column, ask.dtype)?.size;
         let is_inside = request.axes.iter().zip(about.shape()).all(|(axis, &length)| axis.is_inside(length));
-        if dataset.file.store.is_waiting() || request.count() == 0 || size == 0 || size > most || !is_inside {
+        if store.is_waiting() || request.count() == 0 || size == 0 || size > most || !is_inside {
             return Ok(None);
         }
-        let version = dataset.file.store.version();
         let flow = |dataset, axes, row, reads, lengths| Flow {
             dataset,
             ask,
@@ -126,12 +131,23 @@ impl Flow {
         &self.lengths
     }
 
-    /// The next piece, which has to be as long as `lengths` says.
+    /// The next piece, which has to be as long as `lengths` says. If the file has changed, there may be anything in it, see
+    /// [`Flow::is_whole`].
     pub fn read(&mut self, out: &mut [u8]) -> Result<()> {
         if self.lengths.get(self.done) != Some(&out.len()) {
             return argument("a piece has another length");
         }
         self.done += 1;
+        if !self.is_whole() {
+            return Ok(());
+        }
+        match self.read_piece(out) {
+            Err(_) if !self.is_whole() => Ok(()),
+            read => read,
+        }
+    }
+
+    fn read_piece(&mut self, out: &mut [u8]) -> Result<()> {
         let threads = self.threads.unwrap_or_else(pool::available);
         let Some(reads) = &mut self.reads else {
             let (step, first) = ((COPIED / self.row).max(1), self.next);

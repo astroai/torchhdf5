@@ -8,7 +8,7 @@ use crate::object::{Header, kind};
 use crate::store::Store;
 
 /// Where a link leads.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     /// An object of the same file.
     Object(u64),
@@ -20,7 +20,7 @@ pub enum Target {
     Unknown(u8),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct Link {
     pub name: Vec<u8>,
     pub target: Target,

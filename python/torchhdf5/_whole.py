@@ -23,11 +23,18 @@ def load(path, library="torch", *, group=None, threads=None, **options):
     `file.load()` and `file["group"].load()` do the same for open files, without a look at what `save` has noted.
     """
     with File(path, library, **options) as file:
-        name = (group or "").strip("/")
-        one = file[name] if name else file
+        return read_all(file, (group or "").strip("/"), threads)
+
+
+def read_all(file, name, threads=None):
+    one = file[name] if name else file
+    notes = file.attrs.get(NOTES)
+    while True:
         value = one.read(threads=threads) if isinstance(one, Dataset) else one.load(threads=threads)
-        notes = file.attrs.get(NOTES)
-    return value if notes is None else restore(value, json.loads(notes), name)
+        before, notes = notes, file.attrs.get(NOTES)
+        # Another program can have written to the file meanwhile, and the notes and the values belong together.
+        if before == notes:
+            return value if notes is None else restore(value, json.loads(notes), name)
 
 
 def save(path, data, *, attrs=None, replace=False, threads=None, **how):

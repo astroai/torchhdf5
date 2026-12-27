@@ -1,13 +1,12 @@
 //! Many datasets of a file at the same time, whose numbers are in memory already and lie there as they are, such as the
 //! weights of a model. Threads share the bytes of all of them, so it does not matter how large each one is.
 
-use std::cell::RefCell;
 use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 
 use bolide_base::direct::{seems_cached, shows_quickly};
-use bolide_base::{pool, steady, stores};
+use bolide_base::{pool, stores};
 use bolide_map::Map;
 
 use crate::columns::Want;
@@ -44,39 +43,34 @@ pub fn are_here(store: &Store, places: &[Range<u64>]) -> bool {
     store.is_near() && store.disk().is_some_and(|disk| seems_cached(disk, places) == Some(true))
 }
 
-/// Reads all of them.
+/// Reads all of them, for somebody who [looks](Store::look) at the file.
 pub fn load(store: &Store, parts: &mut [Plain<'_>], threads: usize) -> Result<()> {
     parts.sort_by_key(|part| part.start);
     let count = parts.len();
     let all: usize = parts.iter().map(|part| part.out.len()).sum();
     let most = (all / (threads * FOR_EACH)).clamp(LEAST, MOST);
-    let parts = RefCell::new(parts);
-    let work = || {
-        let parts = &mut **parts.borrow_mut();
-        let sample = &mut parts[count / 2];
-        let is_worth_it = all >= SHOWN && stores::pays_for_each(sample.out, all / sample.out.len());
-        let disk = store.disk().filter(|disk| {
-            if !is_worth_it {
-                return false;
-            }
-            let place = sample.start..sample.end();
-            // One thread alone is always quicker like this. Several wait for each other on older systems.
-            threads == 1 || disk.metadata().is_ok_and(|about| shows_quickly(disk, about.dev(), &place))
-        });
-        pool::run_each(cut(parts, most), threads, |mut job: Vec<Piece<'_>>| {
-            if let Some(disk) = disk
-                && shown(disk, &mut job)
-            {
-                return Ok(());
-            }
-            job.iter_mut().try_for_each(|piece| {
-                store.source().read_at(piece.out, piece.start)?;
-                piece.want.finish(piece.out);
-                Ok(())
-            })
+    let sample = &mut parts[count / 2];
+    let is_worth_it = all >= SHOWN && stores::pays_for_each(sample.out, all / sample.out.len());
+    let disk = store.disk().filter(|disk| {
+        if !is_worth_it {
+            return false;
+        }
+        let place = sample.start..sample.end();
+        // One thread alone is always quicker like this. Several wait for each other on older systems.
+        threads == 1 || disk.metadata().is_ok_and(|about| shows_quickly(disk, about.dev(), &place))
+    });
+    pool::run_each(cut(parts, most), threads, |mut job: Vec<Piece<'_>>| {
+        if let Some(disk) = disk
+            && shown(disk, &mut job)
+        {
+            return Ok(());
+        }
+        job.iter_mut().try_for_each(|piece| {
+            store.source().read_at(piece.out, piece.start)?;
+            piece.want.finish(piece.out);
+            Ok(())
         })
-    };
-    store.read_whole(work, || steady::print(&parts.borrow().iter().map(|part| &*part.out).collect::<Vec<_>>()))
+    })
 }
 
 struct Piece<'a> {

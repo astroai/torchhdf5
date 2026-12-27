@@ -226,6 +226,8 @@ def test_a_file_that_changes_meanwhile(gpu, tmp_path):
         with h5.Writer(path, replace=True) as file:
             file.write("flat", torch.full((3000, 1000), number, dtype=torch.float32))
             file.write("chunks", torch.full((3000, 1000), number, dtype=torch.float32), chunks=(50, 1000))
+            for i in range(20 * number):
+                file.write(f"group/{number} {i}", torch.full((10,), number))
         versions.append(path.read_bytes())
     is_done = threading.Event()
 
@@ -240,12 +242,16 @@ def test_a_file_that_changes_meanwhile(gpu, tmp_path):
     writer = threading.Thread(target=write)
     writer.start()
     try:
-        end, found = time.monotonic() + 2, set()
-        while time.monotonic() < end or len(found) < 2:
+        end, found, loaded = time.monotonic() + 2, set(), set()
+        while time.monotonic() < end or len(found) < 2 or len(loaded) < 2:
             with h5.File(path, device="cuda") as file:
                 for name in ("flat", "chunks"):
                     found.add(tuple(on_cpu(file[name][:]).unique().tolist()))
+                everything = file.load()
+            values = [everything["flat"], everything["chunks"], *everything["group"].values()]
+            values = {number for tensor in values for number in on_cpu(tensor).unique().tolist()}
+            loaded.add((*values, *{name[0] for name in everything["group"]}, len(everything["group"])))
     finally:
         is_done.set()
         writer.join()
-    assert found == {(1,), (2,)}
+    assert found == {(1,), (2,)} and loaded == {(1, "1", 20), (2, "2", 40)}

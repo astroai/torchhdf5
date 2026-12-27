@@ -12,20 +12,21 @@ use std::sync::Arc;
 
 use bolide_base::DType;
 use bolide_base::python::{Library, View};
-use bolide_base::recent;
+use bolide_base::{recent, steady};
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyIterator, PyList, PySlice, PyString, PyTuple};
 
 use crate::columns::Item;
 use crate::error::Error;
+use crate::file::Found;
 use crate::join::{Piece, for_files};
-use crate::store::{Place, Remote};
+use crate::store::{Place, Remote, Store};
 use crate::values::{Part, Pointer, load_many_into};
 use crate::virtuals::boxes;
 use crate::{Ask, Attributes, Dataset, File, Group, Object, Options, Others, Request, Target, load_many, whole};
 use give::{give, plain};
-use goal::Goal;
+use goal::{Delivery, Goal};
 use select::{Selection, crops, ranges, select};
 
 /// Adds everything to a module.
@@ -329,11 +330,16 @@ impl PyGroup {
     }
 
     fn values(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
-        self.keys(py)?.iter().map(|name| self.item(py, name)).collect()
+        Ok(self.items(py)?.into_iter().map(|(_, object)| object).collect())
     }
 
     fn items(&self, py: Python<'_>) -> PyResult<Vec<(String, Py<PyAny>)>> {
-        self.keys(py)?.into_iter().map(|name| Ok((name.clone(), self.item(py, &name)?))).collect()
+        let item = |(name, object): (String, Option<Object>)| {
+            let object = object.ok_or_else(|| PyKeyError::new_err(name.clone()))?;
+            let object = wrap(py, self.home.clone(), object, self.way.join(&name))?;
+            Ok((name, object))
+        };
+        py.detach(|| self.group.entries())?.into_iter().map(item).collect()
     }
 
     /// The group or the dataset at a path, or what a reference leads to.
@@ -397,7 +403,7 @@ impl PyGroup {
         let objects = found.into_iter().filter(|(_, object)| !matches!(object, Object::Datatype));
         objects
             .map(|(path, object)| {
-                let way = self.way.join(&path);
+                let (way, object) = (self.way.join(&path), self.group.named(&path, object));
                 Ok((path, wrap(py, self.home.clone(), object, way)?))
             })
             .collect()
@@ -420,19 +426,32 @@ impl PyGroup {
             (Some(_), Some(_)) => Err(PyTypeError::new_err("out has the paths already")),
             (None, Some(out)) => self.load_into(py, out, threads),
             (Some(paths), None) => {
-                let objects = self.objects(py, &paths)?;
-                let objects: Vec<_> = objects.into_iter().map(|object| (self.home.clone(), object)).collect();
+                let want = |path: &String| self.want(Some(path.clone()));
                 let whole = PyDict::new(py);
-                for (path, thing) in paths.into_iter().zip(load_whole(py, &objects, threads)?) {
+                let things = load_whole(py, &paths.iter().map(want).collect::<Vec<_>>(), threads)?;
+                for (path, thing) in paths.into_iter().zip(things) {
                     whole.set_item(path, thing)?;
                 }
                 Ok(whole)
             }
             (None, None) => {
-                let whole = load_whole(py, &[(self.home.clone(), Object::Group(self.group.clone()))], threads)?;
+                let whole = load_whole(py, &[self.want(None)], threads)?;
                 Ok(whole[0].clone().cast_into()?)
             }
         }
+    }
+
+    /// The answer of `work`, which reads several things of this file. All of them are of one version of it: if another
+    /// program writes to the file meanwhile, `work` is called again.
+    fn _steady(&self, py: Python<'_>, work: Py<PyAny>) -> PyResult<Py<PyAny>> {
+        let mut tries = 0;
+        let work = || {
+            tries += 1;
+            Ok((tries, Python::attach(|py| work.call0(py))))
+        };
+        // Nobody can compare the answers here, so each of them counts as another one.
+        let look = || self.home.file.store.look_by(work, |(tries, _)| *tries);
+        py.detach(look)?.1
     }
 
     /// The same group, with tensors on another device.
@@ -465,32 +484,135 @@ fn threads_for(py: Python<'_>, datasets: &[Dataset], threads: Option<usize>) -> 
     threads.or_else(|| give::is_worker(py, bytes as usize).then_some(1))
 }
 
+/// What `load` should bring: all of a group, or what is at a path in it.
+struct Wanted {
+    home: Arc<Home>,
+    group: Group,
+    path: Option<String>,
+    /// The file, for a message about one of many.
+    place: Option<PathBuf>,
+}
+
+impl Wanted {
+    fn find(&self) -> Result<Option<Object>, Error> {
+        let Some(path) = &self.path else { return Ok(Some(Object::Group(self.group.clone()))) };
+        self.group.get(path).map_err(|error| match &self.place {
+            Some(place) => error.at(place.display()),
+            None => error,
+        })
+    }
+
+    fn is_not(&self, is_datatype: bool) -> PyErr {
+        let path = self.path.clone().unwrap_or_default();
+        if is_datatype {
+            return PyTypeError::new_err(format!("{path} is no dataset and no group"));
+        }
+        match &self.place {
+            Some(place) => Error::Missing(format!("{}: there is no {path}", place.display())).into(),
+            None => PyKeyError::new_err(path),
+        }
+    }
+}
+
+/// What several [`Wanted`] lead to.
+#[derive(Hash)]
+struct Everything {
+    objects: Vec<Object>,
+    /// For each of them, what is in it if it is a group.
+    inside: Vec<Found>,
+    /// All datasets of all of them, and the number of the [`Wanted`] to which each belongs.
+    datasets: Vec<Dataset>,
+    owners: Vec<usize>,
+}
+
+impl Everything {
+    /// If there is nothing at a path, the answer is the number of this one, and whether there is a datatype.
+    fn find(all: &[Wanted]) -> Result<Result<Self, (usize, bool)>, Error> {
+        let find = |i: usize| all[i].find();
+        let is_one_file = all.iter().all(|one| Arc::ptr_eq(&one.group.file, &all[0].group.file));
+        let found = if is_one_file { all[0].group.file.each(all.len(), find) } else { for_files(all.len(), find) };
+        let mut objects = vec![];
+        for (i, object) in found?.into_iter().enumerate() {
+            match object {
+                Some(object @ (Object::Group(_) | Object::Dataset(_))) => objects.push(object),
+                other => return Ok(Err((i, other.is_some()))),
+            }
+        }
+        let walk = |i: usize| match &objects[i] {
+            Object::Group(group) => group.walk_all(),
+            _ => Ok(<_>::default()),
+        };
+        let inside: Vec<Found> = for_files(objects.len(), walk)?;
+        let (mut datasets, mut owners) = (vec![], vec![]);
+        for (i, (object, (found, _))) in objects.iter().zip(&inside).enumerate() {
+            for object in std::iter::once(object).chain(found.iter().map(|one| &one.1)) {
+                if let Object::Dataset(dataset) = object {
+                    datasets.push(dataset.clone());
+                    owners.push(i);
+                }
+            }
+        }
+        Ok(Ok(Self { objects, inside, datasets, owners }))
+    }
+
+    /// If all of this is the same as `before`, but some datasets are longer now, they stay as long as they were. So a program
+    /// that adds rows all the time does not change what is wanted of the file.
+    fn no_longer_than(mut self, before: Option<&(u64, Vec<Dataset>)>) -> Self {
+        if let Some((print, datasets)) = before
+            && *print == steady::print(&self)
+            && self.datasets.iter().zip(datasets).all(|(now, before)| now.about.has_all_of(&before.about))
+        {
+            self.datasets.clone_from(datasets);
+        }
+        self
+    }
+}
+
 /// Everything that belongs to these objects, in memory: what `dataset[...]` is for a dataset, and a dict for a group.
-/// Many small datasets are read at the same time.
-fn load_whole<'py>(
-    py: Python<'py>,
-    objects: &[(Arc<Home>, Object)],
-    threads: Option<usize>,
-) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    let walk = |i: usize| match &objects[i].1 {
-        Object::Group(group) => group.walk_all(),
-        _ => Ok(<_>::default()),
+/// Many small datasets are read at the same time. All that comes from one file is of the same version of it.
+fn load_whole<'py>(py: Python<'py>, wanted: &[Wanted], threads: Option<usize>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    let Some(first) = wanted.first() else { return Ok(vec![]) };
+    let stores: Vec<_> = wanted.iter().map(|one| &one.group.file.store).collect();
+    let mut brought = None;
+    if first.home.goal.has_device() {
+        let bring = || {
+            Ok(py.detach(|| Everything::find(wanted))?.map(|all| {
+                let values = bring_all(py, wanted, &all, threads);
+                (all, values)
+            }))
+        };
+        brought = Store::look_once(&stores, bring).transpose()?;
+    }
+    // Where there is no GPU. If the file has changed meanwhile, everything comes into the memory of this computer first.
+    let found = match brought {
+        Some(brought) => brought,
+        None => {
+            let mut before = None;
+            let load = || {
+                let all = match Everything::find(wanted)? {
+                    Ok(all) => all.no_longer_than(before.as_ref()),
+                    Err(missing) => return Ok(Err(missing)),
+                };
+                // The first look does not need it.
+                if stores.iter().any(|store| store.lasting().is_none()) {
+                    before = Some((steady::print(&all), all.datasets.clone()));
+                }
+                let threads = Python::attach(|py| threads_for(py, &all.datasets, threads));
+                let parts = load_many(&all.datasets, threads)?;
+                Ok(Ok((all, parts)))
+            };
+            py.detach(|| Store::look_at_all(&stores, load, steady::print))?.map(|(all, parts)| {
+                let values = give_all(py, wanted, &all, parts);
+                (all, values)
+            })
+        }
     };
-    let inside = py.detach(|| for_files(objects.len(), walk))?;
-    let dataset = |object: &Object| if let Object::Dataset(dataset) = object { Some(dataset.clone()) } else { None };
-    let all = objects.iter().zip(&inside);
-    let datasets: Vec<Dataset> = all
-        .flat_map(|((_, object), (found, _))| std::iter::once(object).chain(found.iter().map(|one| &one.1)))
-        .filter_map(dataset)
-        .collect();
-    let homes = objects.iter().zip(&inside).flat_map(|((home, object), (found, _))| {
-        let count = found.iter().map(|one| &one.1).chain([object]).filter(|one| matches!(one, Object::Dataset(_)));
-        std::iter::repeat_n(home, count.count())
-    });
-    let mut values = give_all(py, &homes.collect::<Vec<_>>(), &datasets, threads)?.into_iter();
+    let (Everything { objects, inside, .. }, values) =
+        found.map_err(|(i, is_datatype)| wanted[i].is_not(is_datatype))?;
+    let mut values = values?.into_iter();
     let mut next = || values.next().ok_or_else(|| PyErr::from(Error::Internal("a dataset is missing".into())));
     let mut answers = vec![];
-    for ((_, object), (found, others)) in objects.iter().zip(inside) {
+    for (object, (found, others)) in objects.iter().zip(inside) {
         if let Object::Dataset(_) = object {
             answers.push(next()?);
             continue;
@@ -543,49 +665,69 @@ fn load_whole<'py>(
 /// Datasets for a GPU come into the memory of this computer up to so many bytes at a time.
 const AT_ONCE: u64 = 256 << 20;
 
-/// All of these datasets, each for its file.
+/// What was read of all datasets, as tensors.
 fn give_all<'py>(
     py: Python<'py>,
-    homes: &[&Arc<Home>],
-    datasets: &[Dataset],
+    wanted: &[Wanted],
+    all: &Everything,
+    parts: Vec<Vec<Part>>,
+) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    let to = wanted[0].home.goal.begin(py);
+    let numbers = 0..all.datasets.len();
+    let values = numbers.zip(parts).map(|(i, parts)| give_one(&to, wanted, all, i, parts)).collect::<PyResult<_>>()?;
+    to.finish()?;
+    Ok(values)
+}
+
+fn give_one<'py>(
+    to: &Delivery<'py>,
+    wanted: &[Wanted],
+    all: &Everything,
+    i: usize,
+    parts: Vec<Part>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let dataset = &all.datasets[i];
+    let refer = |pointer| Reference::new(&wanted[all.owners[i]].home, &dataset.file, pointer);
+    match dataset.about.space.is_null {
+        true => Ok(to.py.None().into_bound(to.py)),
+        false => give(to, parts, dataset.about.shape().is_empty(), &refer),
+    }
+}
+
+/// All datasets for a GPU: the large ones while they are read, and the others in groups.
+fn bring_all<'py>(
+    py: Python<'py>,
+    wanted: &[Wanted],
+    all: &Everything,
     threads: Option<usize>,
 ) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    let Some(home) = homes.first() else { return Ok(vec![]) };
+    let datasets = &all.datasets;
     let threads = threads_for(py, datasets, threads);
-    let to = home.goal.begin(py);
+    let to = wanted[0].home.goal.begin(py);
     let mut answers: Vec<Option<Bound<'py, PyAny>>> = vec![None; datasets.len()];
     let load = |numbers: Range<usize>, answers: &mut [Option<Bound<'py, PyAny>>]| {
         let numbers: Vec<usize> = numbers.filter(|&i| answers[i].is_none()).collect();
         let some: Vec<Dataset> = numbers.iter().map(|&i| datasets[i].clone()).collect();
         for (i, parts) in numbers.into_iter().zip(py.detach(|| load_many(&some, threads))?) {
-            let dataset = &datasets[i];
-            let refer = |pointer| Reference::new(homes[i], &dataset.file, pointer);
-            answers[i] = Some(match dataset.about.space.is_null {
-                true => py.None().into_bound(py),
-                false => give(&to, parts, dataset.about.shape().is_empty(), &refer)?,
-            });
+            answers[i] = Some(give_one(&to, wanted, all, i, parts)?);
         }
         PyResult::Ok(())
     };
-    if to.device.is_none() {
-        load(0..datasets.len(), &mut answers)?;
-    } else {
-        let (mut start, mut bytes) = (0, 0);
-        for (i, dataset) in datasets.iter().enumerate() {
-            let shape: Vec<usize> = dataset.about.shape().iter().map(|&length| length as usize).collect();
-            if dataset.about.is_plain() {
-                let ask = Ask { column: 0, dtype: None };
-                answers[i] = to.bring(dataset, &[whole(dataset.about.shape())], &shape, &[ask], threads)?;
-            }
-            let own = if answers[i].is_some() { 0 } else { dataset.about.bytes() };
-            if bytes > 0 && bytes + own > AT_ONCE {
-                load(start..i, &mut answers)?;
-                (start, bytes) = (i, 0);
-            }
-            bytes += own;
+    let (mut start, mut bytes) = (0, 0);
+    for (i, dataset) in datasets.iter().enumerate() {
+        let shape: Vec<usize> = dataset.about.shape().iter().map(|&length| length as usize).collect();
+        if dataset.about.is_plain() {
+            let ask = Ask { column: 0, dtype: None };
+            answers[i] = to.bring(dataset, &[whole(dataset.about.shape())], &shape, &[ask], threads)?;
         }
-        load(start..datasets.len(), &mut answers)?;
+        let own = if answers[i].is_some() { 0 } else { dataset.about.bytes() };
+        if bytes > 0 && bytes + own > AT_ONCE {
+            load(start..i, &mut answers)?;
+            (start, bytes) = (i, 0);
+        }
+        bytes += own;
     }
+    load(start..datasets.len(), &mut answers)?;
     to.finish()?;
     answers.into_iter().map(|one| one.ok_or_else(|| Error::Internal("a dataset is missing".into()).into())).collect()
 }
@@ -614,29 +756,16 @@ fn _load_files<'py>(
     let mut answers = vec![];
     for paths in paths.chunks(FILES) {
         let places = paths.iter().map(|path| path.extract::<PathBuf>()).collect::<PyResult<Vec<_>>>()?;
-        let open = |i: usize| {
-            let file = File::open(&places[i], options.clone())?;
-            let object = if name.trim_matches('/').is_empty() {
-                Some(Object::Group(file.root()))
-            } else {
-                file.root().get(name).map_err(|error| error.at(places[i].display()))?
-            };
-            match object {
-                Some(object) => Ok(Some((file, object))),
-                None => Err(Error::Missing(format!("{}: there is no {name}", places[i].display()))),
-            }
-        };
-        let found = py.detach(|| for_files(places.len(), open))?;
-        let objects: Vec<_> = found
-            .into_iter()
-            .flatten()
-            .zip(paths)
-            .map(|((file, object), path)| {
-                let (goal, options) = (Goal::new(library, device.clone())?, options.clone());
-                Ok((Arc::new(Home { source: path.clone().unbind(), goal, options, file }), object))
-            })
-            .collect::<PyResult<_>>()?;
-        answers.extend(load_whole(py, &objects, threads)?);
+        let open = |i: usize| File::open(&places[i], options.clone()).map(Some);
+        let files = py.detach(|| for_files(places.len(), open))?;
+        let mut wanted = vec![];
+        for ((file, path), place) in files.into_iter().flatten().zip(paths).zip(places) {
+            let (goal, options, group) = (Goal::new(library, device.clone())?, options.clone(), file.root());
+            let home = Arc::new(Home { source: path.clone().unbind(), goal, options, file });
+            let path = (!name.trim_matches('/').is_empty()).then(|| name.to_string());
+            wanted.push(Wanted { home, group, path, place: Some(place) });
+        }
+        answers.extend(load_whole(py, &wanted, threads)?);
     }
     Ok(answers)
 }
@@ -726,9 +855,15 @@ fn join_all(
 }
 
 impl PyGroup {
+    fn want(&self, path: Option<String>) -> Wanted {
+        Wanted { home: self.home.clone(), group: self.group.clone(), path, place: None }
+    }
+
     /// The objects at some paths.
     fn objects(&self, py: Python<'_>, paths: &[String]) -> PyResult<Vec<Object>> {
-        let found = py.detach(|| self.group.file.each(paths.len(), |i| self.group.get(&paths[i])))?;
+        let file = &self.group.file;
+        let find = || file.each(paths.len(), |i| self.group.get(&paths[i]));
+        let found = py.detach(|| file.store.look(find))?;
         let object = |(object, path): (Option<Object>, &String)| match object {
             Some(Object::Datatype) => Err(PyTypeError::new_err(format!("{path} is no dataset and no group"))),
             Some(object) => Ok(object),
@@ -914,8 +1049,7 @@ impl PyDataset {
 
     #[getter]
     fn attrs(&self) -> PyAttributes {
-        let (file, address) = (self.dataset.file.clone(), self.dataset.about.address);
-        PyAttributes { home: self.home.clone(), attributes: Attributes { file, address } }
+        PyAttributes { home: self.home.clone(), attributes: self.dataset.attributes() }
     }
 
     /// The length of each axis. It is None if the file says that the dataset has no elements at all, not even one.

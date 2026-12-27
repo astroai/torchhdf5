@@ -1,6 +1,9 @@
 //! Datasets: what is in them, and how to read it.
 
+use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::slice::from_ref;
 use std::sync::Arc;
 
 use bolide_base::slow::{Timed, WINDOW, is_slow, wait_for_all};
@@ -16,6 +19,7 @@ use crate::filters::Pipeline;
 use crate::heap::{GlobalHeap, LocalHeap};
 use crate::join::{Joined, Piece};
 use crate::layout::Layout;
+use crate::look::share;
 use crate::object::{Header, kind};
 use crate::read::{Elements, Race, Storage, Where, first, print, read};
 use crate::request::{Axis, Request};
@@ -27,6 +31,8 @@ use crate::virtuals::{Mapping, Selection, are_apart};
 /// What the header of a dataset says.
 pub struct About {
     pub address: u64,
+    /// The version of the file that says so, see [`Store::lasting`](crate::store::Store::lasting).
+    version: Option<u64>,
     pub space: Space,
     pub datatype: Datatype,
     /// The tensors that it makes: one, or one for each part of an element.
@@ -37,6 +43,16 @@ pub struct About {
     /// The bytes of an element that nobody has written. If there are none, they are zeros.
     fill: Vec<u8>,
     outside: Outside,
+}
+
+/// This is the same for two looks at the same dataset, see [`Store::look`](crate::store::Store::look). An axis that can
+/// become longer does not count with its length: some programs add rows all the time, and each length is right for one
+/// moment.
+impl Hash for About {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let Space { most, is_null, .. } = &self.space;
+        (self.address, &self.datatype, most, is_null).hash(state);
+    }
 }
 
 /// Data that is not where the layout says.
@@ -57,6 +73,8 @@ enum Outside {
 pub struct Dataset {
     pub file: Arc<File>,
     pub about: Arc<About>,
+    /// The path from the root, if one has led to it.
+    pub(crate) way: Option<Arc<str>>,
 }
 
 /// A column that somebody wants. Without a type, it is the one of the file.
@@ -66,8 +84,14 @@ pub struct Ask {
     pub dtype: Option<DType>,
 }
 
+impl Hash for Dataset {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.about.hash(state);
+    }
+}
+
 impl About {
-    pub(crate) fn parse(file: &Arc<File>, address: u64, header: &Header) -> Result<Self> {
+    pub(crate) fn parse(file: &Arc<File>, address: u64, header: &Header, version: Option<u64>) -> Result<Self> {
         let store = &file.store;
         let body = |kind| match header.find(kind) {
             Some(message) => Ok(Some(message.body(store)?)),
@@ -114,7 +138,17 @@ impl About {
             },
             _ => Outside::Nothing,
         };
-        Ok(Self { address, space, datatype, columns, pipeline, layout, race: Race::default(), fill, outside })
+        let race = Race::default();
+        Ok(Self { address, version, space, datatype, columns, pipeline, layout, race, fill, outside })
+    }
+
+    /// Whether what somebody wants of an older version of this dataset is still there.
+    pub(crate) fn has_all_of(&self, old: &About) -> bool {
+        let (shape, before) = (self.shape(), old.shape());
+        self.datatype == old.datatype
+            && self.space.is_null == old.space.is_null
+            && shape.len() == before.len()
+            && shape.iter().zip(before).all(|(now, before)| now >= before)
     }
 
     pub fn shape(&self) -> &[u64] {
@@ -281,7 +315,7 @@ impl Segments {
         Ok(Self(parts))
     }
 
-    /// The same as [`Store::read_whole`](crate::store::Store::read_whole) for these files.
+    /// The same as [`Store::look`](crate::store::Store::look) for these files. `print` makes a number of what `work` has read.
     fn read_whole(&self, mut work: impl FnMut() -> Result<()>, print: impl Fn() -> u64) -> Result<()> {
         let is_quiet = || self.0.iter().all(|(_, raw, _)| raw.0.is_unchanged());
         if is_quiet() {
@@ -359,6 +393,7 @@ impl Dataset {
         space.check(about.datatype.size as u64)?;
         let about = About {
             address: about.address,
+            version: about.version,
             space,
             datatype: about.datatype.clone(),
             columns: about.columns.clone(),
@@ -368,7 +403,31 @@ impl Dataset {
             fill: vec![],
             outside: Outside::Joined(joined),
         };
-        Ok(Dataset { file: first.file, about: Arc::new(about) })
+        Ok(Dataset { file: first.file, about: Arc::new(about), way: first.way })
+    }
+
+    /// Whether the file is still the version that says all this about the dataset.
+    pub(crate) fn is_current(&self) -> bool {
+        let version = self.about.version;
+        version.is_some() && version == self.file.store.lasting()
+    }
+
+    /// The dataset as the file has it now, for whoever looks at the file. It may have become longer.
+    pub(crate) fn now(&self) -> Result<Cow<'_, Dataset>> {
+        if self.joined().is_some() || self.is_current() {
+            return Ok(Cow::Borrowed(self));
+        }
+        let About { address, version, .. } = *self.about;
+        let address = self.file.address_now(address, self.way.as_ref(), version)?;
+        match self.file.at(address)? {
+            Object::Dataset(now) if now.about.has_all_of(&self.about) => {
+                Ok(Cow::Owned(Dataset { way: self.way.clone(), ..now }))
+            }
+            _ => {
+                let name = self.way.as_deref().unwrap_or("this dataset");
+                Err(Error::File(format!("another program has made something else of {name}. Open it again")))
+            }
+        }
     }
 
     pub(crate) fn joined(&self) -> Option<&Joined> {
@@ -404,7 +463,8 @@ impl Dataset {
     }
 
     pub fn attributes(&self) -> Attributes {
-        Attributes { file: self.file.clone(), address: self.about.address }
+        let About { address, version, .. } = *self.about;
+        Attributes { file: self.file.clone(), address, version, way: self.way.clone() }
     }
 
     /// Fills one canvas for each column that somebody asks for.
@@ -425,10 +485,17 @@ impl Dataset {
             let Some(column) = self.about.columns.get(ask.column) else { return argument("there is no such column") };
             wants.push(Want::new(column, ask.dtype)?);
         }
-        if let Outside::Mappings(mappings) = &self.about.outside {
-            return self.gather(mappings, requests, asks, &wants, canvases, threads);
-        }
-        self.read_wants(requests, &wants, canvases, threads)
+        let read = |now: &Dataset| match &now.about.outside {
+            Outside::Mappings(mappings) => now.gather(mappings, requests, asks, &wants, canvases, threads),
+            _ => now.read_wants(requests, &wants, canvases, threads),
+        };
+        self.look(read, || print(self.about.shape(), requests, &wants, canvases))
+    }
+
+    /// Calls `read` with the dataset as the file has it now, see [`Store::look`](crate::store::Store::look). `print` makes
+    /// a number of what it has read.
+    fn look(&self, read: impl Fn(&Dataset) -> Result<()>, print: impl Fn() -> u64) -> Result<()> {
+        self.file.store.look_by(|| read(&*self.now()?), |()| print())
     }
 
     /// Reads pairs of whole numbers as complex numbers of this type.
@@ -450,7 +517,10 @@ impl Dataset {
             _ => return argument("pairs of numbers become complex numbers"),
         };
         let Some(column) = pairs(&self.about.datatype) else { return argument("these are no pairs of whole numbers") };
-        self.read_wants(requests, &[Want::new(&column, Some(part))?], std::slice::from_ref(canvas), threads)
+        let want = Want::new(&column, Some(part))?;
+        let (wants, canvases) = (from_ref(&want), from_ref(canvas));
+        let read = |now: &Dataset| now.read_wants(requests, wants, canvases, threads);
+        self.look(read, || print(self.about.shape(), requests, wants, canvases))
     }
 
     /// Says that it is needed soon, or the first part of it, if that is one place in a file.
@@ -475,10 +545,11 @@ impl Dataset {
     /// The same elements with a single axis, if they are in one place in the file.
     pub(crate) fn as_line(&self) -> Option<Dataset> {
         self.place()?;
-        let About { address, space, datatype, columns, pipeline, layout, .. } = &*self.about;
+        let About { address, version, space, datatype, columns, pipeline, layout, .. } = &*self.about;
         let count = space.count();
         let about = About {
             address: *address,
+            version: *version,
             space: Space { shape: vec![count], most: vec![Some(count)], is_null: false },
             datatype: datatype.clone(),
             columns: columns.clone(),
@@ -488,7 +559,7 @@ impl Dataset {
             fill: vec![],
             outside: Outside::Nothing,
         };
-        Some(Dataset { file: self.file.clone(), about: Arc::new(about) })
+        Some(Dataset { file: self.file.clone(), about: Arc::new(about), way: None })
     }
 
     fn read_wants(
@@ -498,11 +569,10 @@ impl Dataset {
         canvases: &[Canvas<'_>],
         threads: Option<usize>,
     ) -> Result<()> {
-        let print = || print(self.about.shape(), requests, wants, canvases);
-        let work = || self.file.store.read_whole(|| self.read_once(requests, wants, canvases, threads), print);
+        let read = || self.read_once(requests, wants, canvases, threads);
         match &self.about.outside {
-            Outside::Files(files) => files.read_whole(work, print),
-            _ => work(),
+            Outside::Files(files) => files.read_whole(read, || print(self.about.shape(), requests, wants, canvases)),
+            _ => read(),
         }
     }
 
@@ -619,9 +689,9 @@ impl Dataset {
             source.read(needed, asks, canvases, Some(1))
         };
         if self.file.store.is_waiting() {
-            return wait_for_all(jobs.len(), read).map(drop);
+            return wait_for_all(jobs.len(), share(read)).map(drop);
         }
-        pool::try_run(jobs.len(), threads, read)
+        pool::try_run(jobs.len(), threads, share(read))
     }
 
     /// The same columns as in another dataset, with the types that they have there.

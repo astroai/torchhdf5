@@ -14,6 +14,7 @@ use crate::columns::{Column, Item};
 use crate::dataset::{Ask, Dataset};
 use crate::error::{Result, argument, unsupported};
 use crate::file::{File, Object, Options};
+use crate::look::share;
 use crate::request::{Axis, List, Request};
 use crate::values::{Part, Texts, Values};
 
@@ -67,15 +68,16 @@ pub(crate) fn for_files<T: Send + Default>(n: usize, work: impl Fn(usize) -> Res
     }
     let first = found.len();
     if is_very_slow() {
-        found.extend(wait_for_all(n - first, |i| work(first + i))?);
+        found.extend(wait_for_all(n - first, share(|i| work(first + i)))?);
         return Ok(found);
     }
     found.resize_with(n, T::default);
     let places = found[first..].iter_mut().enumerate().collect();
-    pool::run_each(places, pool::available(), |(i, place): (usize, &mut T)| {
+    let work = |(i, place): (usize, &mut T)| {
         *place = work(first + i)?;
         Ok::<_, Error>(())
-    })?;
+    };
+    pool::run_each(places, pool::available(), share(work))?;
     Ok(found)
 }
 
@@ -247,12 +249,12 @@ impl Joined {
             read(&self.dataset(*piece, like)?, wanted, threads)
         };
         if like.file.store.is_waiting() {
-            return wait_for_all(parts.len(), |i| work(i, 1)).map(drop);
+            return wait_for_all(parts.len(), share(|i| work(i, 1))).map(drop);
         }
         if parts.len() < threads {
             return (0..parts.len()).try_for_each(|i| work(i, threads));
         }
-        pool::try_run(parts.len(), threads, |i| work(i, 1))
+        pool::try_run(parts.len(), threads, share(|i| work(i, 1)))
     }
 
     /// Reads columns that are not all numbers. What stands for a text or a list leads into the file where it is, so each

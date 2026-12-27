@@ -6,7 +6,7 @@ use crate::error::{Result, damaged, unsupported};
 /// Types inside of types go no deeper than this in any real file.
 const MOST_LEVELS: usize = 32;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Order {
     Little,
     Big,
@@ -15,14 +15,14 @@ pub enum Order {
 }
 
 /// The part of a number that has a meaning: so many bits, from this one on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Bits {
     pub at: u32,
     pub count: u32,
 }
 
 /// How a floating-point number is written.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Float {
     pub order: Order,
     pub sign: u32,
@@ -34,7 +34,7 @@ pub struct Float {
 }
 
 /// What ends a text that is shorter than its place.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Padding {
     /// The first zero, which is always there.
     Zero,
@@ -42,7 +42,7 @@ pub enum Padding {
     Spaces,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Class {
     Integer {
         order: Order,
@@ -77,14 +77,14 @@ pub enum Class {
     Complex(Box<Datatype>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Member {
     pub name: String,
     pub at: usize,
     pub datatype: Datatype,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Datatype {
     /// Bytes of an element.
     pub size: usize,

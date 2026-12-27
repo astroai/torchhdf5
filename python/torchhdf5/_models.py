@@ -3,7 +3,7 @@
 import json
 
 from ._native import Dataset, File
-from ._whole import NOTES, load, save
+from ._whole import NOTES, read_all, save
 
 # Weights that do not go right into the model take no more bytes than this next to it, apart from larger ones.
 AT_ONCE = 256 << 20
@@ -30,29 +30,9 @@ def load_model(model, path, *, group=None, strict=True, threads=None, **options)
 
     state = model.state_dict()
     ties = tied(torch, model)
+    place = (group or "").strip("/")
     with File(path, **options) as file:
-        source = file[group] if group else file
-        if isinstance(source, Dataset):
-            raise ValueError(f"{group} is a dataset, and not a group with weights")
-        group = (group or "").strip("/")
-        names, special = names_in(file, source, group, state)
-        found = {name: load(path, group=f"{group}/{place}".strip("/"), **options) for name, place in special.items()}
-        inside, through, rest = {}, {}, {}
-        for name, (place, dataset) in names.items():
-            own = state.get(name)
-            if not fits(torch, own, dataset):
-                rest[name] = place
-            elif own.device.type == "cpu" and own.dtype == dataset.dtype and own.is_contiguous():
-                inside[place] = own
-            else:
-                through.setdefault(own.device, {})[name] = (place, dataset.nbytes)
-        source.load(out=inside, threads=threads)
-        for device, names_there in through.items():
-            there = source._on(device)
-            for some in batches(names_there):
-                for name, tensor in zip(some, read(there, some.values(), threads)):
-                    state[name].copy_(tensor)
-        found.update(zip(rest, read(source, rest.values(), threads)))
+        names, found = file._steady(lambda: weights(torch, file, place, state, threads))
     # The model has these numbers already, so PyTorch does nothing with them but look at their names.
     found.update((name, state[name]) for name in names if name not in found)
     is_empty = any(isinstance(own, torch.Tensor) and own.is_meta for own in state.values())
@@ -62,6 +42,32 @@ def load_model(model, path, *, group=None, strict=True, threads=None, **options)
             for other, its_name in others:
                 setattr(other, its_name, getattr(module, name))
     return answer
+
+
+def weights(torch, file, group, state, threads):
+    """Reads what it can right into the memory of the model. The answer is where the file has each weight, and all others."""
+    source = file[group] if group else file
+    if isinstance(source, Dataset):
+        raise ValueError(f"{group} is a dataset, and not a group with weights")
+    names, special = names_in(file, source, group, state)
+    found = {name: read_all(file, f"{group}/{place}".strip("/")) for name, place in special.items()}
+    inside, through, rest = {}, {}, {}
+    for name, (place, dataset) in names.items():
+        own = state.get(name)
+        if not fits(torch, own, dataset):
+            rest[name] = place
+        elif own.device.type == "cpu" and own.dtype == dataset.dtype and own.is_contiguous():
+            inside[place] = own
+        else:
+            through.setdefault(own.device, {})[name] = (place, dataset.nbytes)
+    source.load(out=inside, threads=threads)
+    for device, names_there in through.items():
+        there = source._on(device)
+        for some in batches(names_there):
+            for name, tensor in zip(some, read(there, some.values(), threads)):
+                state[name].copy_(tensor)
+    found.update(zip(rest, read(source, rest.values(), threads)))
+    return names, found
 
 
 def names_in(file, source, group, state):

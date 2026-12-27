@@ -3,7 +3,7 @@
 use crate::error::{Result, damaged};
 
 /// How many bytes an address and a length take in this file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Sizes {
     pub offset: usize,
     pub length: usize,

@@ -9,14 +9,15 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 
 use bolide_base::lock::Lock;
 use bolide_base::slow::{Timed, Together, is_slow, is_very_slow};
-use bolide_base::steady::version_at_rest;
+use bolide_base::steady::{self, version_at_rest};
 use bolide_base::{Source, Version};
 
 use crate::cursor::{Cursor, Sizes, is_right};
 use crate::error::{Error, Result, damaged, unsupported};
+use crate::look::{self, Again, Eye, Look, Within};
 use crate::near::{Fetched, Parts, part_of};
 use crate::read::Kept as Chunks;
-use crate::sure::{read_again, until_sure};
+use crate::sure::read_again;
 
 /// Structures are small and lie close together, so they are read in blocks of this size, which stay in memory.
 const BLOCK: u64 = 16 << 10;
@@ -93,7 +94,7 @@ impl Deref for Bytes {
 }
 
 /// What was read lately. When there is too much of it, all of it goes.
-struct Kept<K, V> {
+pub struct Kept<K, V> {
     map: HashMap<K, V>,
     bytes: u64,
 }
@@ -115,11 +116,15 @@ impl<K: Eq + Hash, V> Kept<K, V> {
     }
 }
 
+/// Parts of a file of the same length by their number. Only the last one can be shorter.
+pub type Blocks = Kept<u64, Arc<[u8]>>;
+/// Structures that were looked at and are right, by address, length and kind.
+pub type Structures = Kept<(u64, u64, Kind), Bytes>;
+
 /// What has come from a file.
 #[derive(Default)]
 struct Here {
-    /// Parts of the same length by their number. Only the last one can be shorter.
-    blocks: Lock<Kept<u64, Arc<[u8]>>>,
+    blocks: Lock<Blocks>,
     /// Others for somebody who has asked for them with [`Store::bring`].
     parts: Lock<Arc<Parts>>,
 }
@@ -183,10 +188,28 @@ impl Remote for Seen {
 
 /// What a structure is. In a damaged file, two of different kinds can be at the same place.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Kind {
+pub enum Kind {
     Plain,
     Node,
     Checked(Option<[u8; 4]>),
+}
+
+/// What the superblock says.
+#[derive(Clone, Copy, Hash)]
+pub struct Head {
+    /// Where address 0 is. Some programs put their own bytes in front of the HDF5 file.
+    base: u64,
+    sizes: Sizes,
+    root: u64,
+    /// The object header with messages about the whole file.
+    extension: Option<u64>,
+}
+
+/// Before the superblock is read.
+impl Default for Head {
+    fn default() -> Self {
+        Self { base: 0, sizes: Sizes { offset: 8, length: 8 }, root: 0, extension: None }
+    }
 }
 
 pub struct Store {
@@ -198,14 +221,14 @@ pub struct Store {
     is_near: bool,
     /// This grows with the file.
     size: AtomicU64,
-    /// Where address 0 is. Some programs put their own bytes in front of the HDF5 file.
     base: u64,
     pub sizes: Sizes,
-    pub root: u64,
-    /// The object header with messages about the whole file.
-    pub extension: Option<u64>,
+    /// The superblock when the file had this many `changes`.
+    head: Lock<(u64, Head)>,
     /// Another program has the file open to write, or ended without closing it.
     pub is_open_elsewhere: bool,
+    /// All of the above is known.
+    is_opened: bool,
     here: Arc<Here>,
     /// Decoded chunks by the address of their dataset, and their own one.
     chunks: Lock<Arc<Chunks>>,
@@ -215,8 +238,7 @@ pub struct Store {
     changes: AtomicU64,
     /// So many requests read everything again at the moment, because the file changes.
     careful: AtomicUsize,
-    /// Structures that were looked at and are right, by address, length and kind.
-    structures: Lock<Kept<(u64, u64, Kind), Bytes>>,
+    structures: Lock<Structures>,
     /// The parts of `REMOTE_BLOCK` bytes that came along with others. A question takes time even if the bytes are there.
     asked: Lock<HashSet<u64>>,
 }
@@ -236,10 +258,10 @@ impl Store {
             disk,
             size: AtomicU64::new(len),
             base: 0,
-            sizes: Sizes { offset: 8, length: 8 },
-            root: 0,
-            extension: None,
+            sizes: Head::default().sizes,
+            head: Lock::default(),
             is_open_elsewhere: false,
+            is_opened: false,
             here,
             chunks: Lock::default(),
             seen: Lock::new(seen),
@@ -253,59 +275,122 @@ impl Store {
             store.expect([(0, 1), (len.saturating_sub(1), 1)]);
         }
         store.ask_for_ends();
+        let (head, is_open_elsewhere) = store.look(|| {
+            let (head, end, is_open_elsewhere) = store.read_head()?;
+            if !store.has(end) {
+                let len = store.size();
+                return damaged(format!("it should have {end} bytes and has {len}, so a part of it is missing"));
+            }
+            Ok((head, is_open_elsewhere))
+        })?;
+        store.is_opened = true;
+        (store.base, store.sizes, store.is_open_elsewhere) = (head.base, head.sizes, is_open_elsewhere);
+        store.head = Lock::new((0, head));
+        // The first reads may have shown that it is slow.
+        store.ask_for_ends();
+        Ok(store)
+    }
+
+    /// The superblock, where the file should end, and whether another program has it open to write, or ended without closing
+    /// it.
+    fn read_head(&self) -> Result<(Head, u64, bool)> {
+        let len = self.size();
         let mut start = 0;
-        while start + 8 > len || *store.bytes(start, 8)? != SIGNATURE[..] {
+        while start + 8 > len || *self.raw(start, 8)? != SIGNATURE[..] {
             start = if start == 0 { 512 } else { start * 2 };
             if start + 8 > len {
                 return damaged("this is not an HDF5 file: its signature is missing");
             }
         }
-        let head = store.bytes(start, 128.min(len - start))?;
-        let mut cursor = Cursor::new(&head);
+        let bytes = self.raw(start, 128.min(len - start))?;
+        let mut cursor = Cursor::new(&bytes);
         cursor.skip(8)?;
         let version = cursor.u8()?;
-        let (base, end) = match version {
+        let (head, end, is_open_elsewhere) = match version {
             0 | 1 => {
                 cursor.skip(4)?;
-                store.sizes = sizes_of(cursor.u8()?, cursor.u8()?)?;
+                let sizes = sizes_of(cursor.u8()?, cursor.u8()?)?;
                 // The unused byte, the sizes of nodes, which the nodes say too, and the flags. Version 1 has 4 more.
                 cursor.skip(if version == 0 { 9 } else { 13 })?;
-                let base = cursor.place(store.sizes)?;
-                cursor.address(store.sizes)?;
-                let end = cursor.place(store.sizes)?;
-                if cursor.address(store.sizes)?.is_some() {
+                let base = cursor.place(sizes)?;
+                cursor.address(sizes)?;
+                let end = cursor.place(sizes)?;
+                if cursor.address(sizes)?.is_some() {
                     return unsupported("this file is one part of a file that was written in several parts");
                 }
-                cursor.address(store.sizes)?;
-                store.root = cursor.place(store.sizes)?;
-                (base, end)
+                cursor.address(sizes)?;
+                let root = cursor.place(sizes)?;
+                (Head { base, sizes, root, extension: None }, end, false)
             }
             2 | 3 => {
-                store.sizes = sizes_of(cursor.u8()?, cursor.u8()?)?;
+                let sizes = sizes_of(cursor.u8()?, cursor.u8()?)?;
                 // One flag says that somebody has the file open to write, and another one that others may read meanwhile.
                 let flags = cursor.u8()?;
-                store.is_open_elsewhere = version == 3 && flags & 0b101 != 0;
-                let base = cursor.place(store.sizes)?;
-                store.extension = cursor.address(store.sizes)?;
-                let end = cursor.place(store.sizes)?;
-                store.root = cursor.place(store.sizes)?;
-                let checked = &head[..cursor.at()];
+                let base = cursor.place(sizes)?;
+                let extension = cursor.address(sizes)?;
+                let end = cursor.place(sizes)?;
+                let root = cursor.place(sizes)?;
+                let checked = &bytes[..cursor.at()];
                 if !is_right(checked, cursor.u32()?) {
                     return damaged("the checksum of the superblock is wrong");
                 }
-                (base, end)
+                (Head { base, sizes, root, extension }, end, version == 3 && flags & 0b101 != 0)
             }
             _ => return unsupported(format!("version {version} of the HDF5 file format is not known yet")),
         };
         // If bytes were put in front of the file afterwards, its base is out of date, and the signature is right.
-        store.base = start;
-        let end = end.saturating_sub(base).saturating_add(start);
-        if end > len {
-            return damaged(format!("it should have {end} bytes and has {len}, so a part of it is missing"));
+        let end = end.saturating_sub(head.base).saturating_add(start);
+        Ok((Head { base: start, ..head }, end, is_open_elsewhere))
+    }
+
+    /// What the superblock says, and in which [version](Store::lasting) of the file. For whoever looks at the file, that is
+    /// this one.
+    fn head(&self) -> (Option<u64>, Head) {
+        match self.again() {
+            Some(again) => (None, *again.head.lock()),
+            None => {
+                let (version, head) = *self.head.lock();
+                (Some(version), head)
+            }
         }
-        // The first reads may have shown that it is slow.
-        store.ask_for_ends();
-        Ok(store)
+    }
+
+    /// The address of the root, and in which version of the file it is there.
+    pub fn root(&self) -> (u64, Option<u64>) {
+        let (version, head) = self.head();
+        (head.root, version)
+    }
+
+    /// The object header with messages about the whole file.
+    pub fn extension(&self) -> Option<u64> {
+        self.head().1.extension
+    }
+
+    /// Reads the superblock if the file has changed. Another program can have written a new file into the old one, where the
+    /// root is somewhere else.
+    fn look_at_head(&self) -> Result<()> {
+        if !self.is_opened {
+            return Ok(());
+        }
+        let (again, changes) = (self.again(), self.version());
+        if again.is_none() && self.head.lock().0 == changes {
+            return Ok(());
+        }
+        let head = self.read_head()?.0;
+        if (head.base, head.sizes) != (self.base, self.sizes) {
+            return Err(Error::File("another program has written a new file into this one. Open it again".into()));
+        }
+        match again {
+            Some(again) => *again.head.lock() = head,
+            None => {
+                let mut known = self.head.lock();
+                // Another thread can have seen a newer version meanwhile.
+                if self.version() == changes {
+                    *known = (changes, head);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn ask_for_ends(&self) {
@@ -366,30 +451,121 @@ impl Store {
     }
 
     /// The answer of `work`, which reads something from the file, or None if somebody wrote to the file meanwhile.
-    fn unless_changed(&self, work: impl FnOnce() -> Result<()>) -> Option<Result<()>> {
+    fn unless_changed<T>(&self, work: impl FnOnce() -> Result<T>) -> Option<Result<T>> {
         let changes = self.changes.load(SeqCst);
         let result = work();
         (self.is_unchanged() && self.changes.load(SeqCst) == changes).then_some(result)
     }
 
-    /// Calls `work`, which reads something from the file. If another program writes to the file meanwhile, `work` is
-    /// called again, see [`until_sure`].
-    pub fn read_whole(&self, mut work: impl FnMut() -> Result<()>, print: impl Fn() -> u64) -> Result<()> {
-        // The second question is whether it has settled since the last look.
-        if (self.is_settled() || (!self.is_unchanged() && self.is_settled()))
-            && let Some(result) = self.unless_changed(&mut work)
-        {
-            return result;
+    /// Calls `work`, which may look at many places of the file. Its answer belongs to one version of the file: if another
+    /// program writes to the file meanwhile, `work` is called again, until nobody does, or until its answer is the same for
+    /// a while, see [`steady`]. A look within another one is a part of it.
+    pub fn look<T: Hash>(&self, work: impl FnMut() -> Result<T>) -> Result<T> {
+        self.look_by(work, steady::print)
+    }
+
+    /// The same if `work` has filled memory of somebody else. `print` makes a number of its answer that two different ones
+    /// hardly ever share.
+    pub fn look_by<T>(&self, mut work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> u64) -> Result<T> {
+        if self.disk.is_none() || look::at(self.name()).is_some() {
+            return work();
         }
-        let _careful = Careful::new(&self.careful);
-        until_sure(self.disk.as_deref().as_slice(), work, print)
+        Self::look_at(&[self], work, print)
+    }
+
+    /// The same for several files at once.
+    pub fn look_at_all<T>(stores: &[&Store], work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> u64) -> Result<T> {
+        Self::look_at(&Self::new_ones(stores), work, print)
+    }
+
+    /// The same, but if a program writes to one of the files meanwhile, the answer is None.
+    #[cfg_attr(not(feature = "python"), expect(dead_code, reason = "only Python has a GPU"))]
+    pub fn look_once<T>(stores: &[&Store], work: impl FnMut() -> Result<T>) -> Option<Result<T>> {
+        Self::at_first(&Self::new_ones(stores), work)
+    }
+
+    fn look_at<T>(stores: &[&Store], mut work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> u64) -> Result<T> {
+        if stores.is_empty() {
+            return work();
+        }
+        Self::at_first(stores, &mut work).unwrap_or_else(|| Self::look_again(stores, work, print))
+    }
+
+    /// Those that can change, and at which this thread does not look already.
+    fn new_ones<'a>(stores: &[&'a Store]) -> Vec<&'a Store> {
+        let mut new: Vec<&Store> = stores.to_vec();
+        new.retain(|store| store.disk.is_some() && look::at(store.name()).is_none());
+        new.sort_unstable_by_key(|store| store.name());
+        new.dedup_by_key(|store| store.name());
+        new
+    }
+
+    /// Which one it is, for a [`Look`].
+    fn name(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    fn at_first<T>(stores: &[&Store], mut work: impl FnMut() -> Result<T>) -> Option<Result<T>> {
+        // The second question is whether it has settled since the last look.
+        if !stores.iter().all(|store| store.is_settled() || (!store.is_unchanged() && store.is_settled())) {
+            return None;
+        }
+        let changes: Vec<u64> = stores.iter().map(|store| store.version()).collect();
+        let look = stores.iter().zip(&changes).map(|(store, &changes)| (store.name(), Eye::First(changes)));
+        let within = Within::new(Some(Look::new(look.collect())));
+        let made = stores.iter().try_for_each(|store| store.look_at_head()).and_then(|()| work());
+        drop(within);
+        let is_same = |(store, changes): (&&Store, u64)| store.is_unchanged() && store.version() == changes;
+        stores.iter().zip(changes).all(is_same).then_some(made)
+    }
+
+    fn look_again<T>(stores: &[&Store], mut work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> u64) -> Result<T> {
+        let _careful: Vec<_> = stores.iter().map(|store| Careful::new(&store.careful)).collect();
+        let files: Vec<&fs::File> = stores.iter().filter_map(|store| store.disk.as_deref()).collect();
+        let work = || {
+            // The file may be longer now, and nothing of its old version should stay in memory.
+            stores.iter().for_each(|store| _ = store.is_unchanged());
+            let all = stores.iter().map(|store| (store.name(), Eye::Again(Arc::default())));
+            let _within = Within::new(Some(Look::new(all.collect())));
+            steady::watch(&files, || {
+                stores.iter().try_for_each(|store| store.look_at_head())?;
+                work()
+            })
+        };
+        steady::steady_by(work, print)
+    }
+
+    /// What this look has read, if it is not the first one.
+    fn again(&self) -> Option<Arc<Again>> {
+        // Mostly nobody has to look again.
+        if self.careful.load(SeqCst) == 0 {
+            return None;
+        }
+        if let Some(Eye::Again(again)) = look::at(self.name()) { Some(again) } else { None }
+    }
+
+    /// The version of what may stay in memory for later looks: [`Store::version`]. None if this look reads everything
+    /// itself, or if the file has changed since it began: what it finds now can be a mix of both versions.
+    pub fn lasting(&self) -> Option<u64> {
+        let version = self.version();
+        match look::at(self.name()) {
+            Some(Eye::Again(_)) => None,
+            Some(Eye::First(changes)) if changes != version => None,
+            _ => Some(version),
+        }
     }
 
     /// Reads bytes that may stay in memory.
     fn read_surely(&self, out: &mut [u8], at: u64) -> Result<()> {
         let source = self.source();
-        self.unless_changed(|| source.read_at(out, at))
-            .unwrap_or_else(|| read_again(self.disk.as_deref().as_slice(), source, out, at))
+        if self.again().is_some() {
+            return source.read_at(out, at);
+        }
+        let read = self.unless_changed(|| source.read_at(out, at));
+        // The look finds out as well that the file has changed.
+        let is_part = read.is_none() && look::at(self.name()).is_some();
+        let again = || if is_part { Ok(()) } else { read_again(self.disk.as_deref().as_slice(), source, out, at) };
+        read.unwrap_or_else(again)
     }
 
     /// Whether every read costs a wait at the moment, so that many threads should wait at the same time.
@@ -411,10 +587,20 @@ impl Store {
         self.size().saturating_sub(self.base)
     }
 
+    /// Whether the file has so many bytes by now. Another program can have made it longer.
+    fn has(&self, end: u64) -> bool {
+        if end > self.size()
+            && let Some(Ok(about)) = self.disk.as_ref().map(|disk| disk.metadata())
+        {
+            self.size.fetch_max(about.len(), SeqCst);
+        }
+        end <= self.size()
+    }
+
     /// Where these bytes are in the source, which has all of them.
     pub fn position(&self, address: u64, bytes: u64) -> Result<u64> {
         match address.checked_add(bytes) {
-            Some(end) if end <= self.len() => Ok(self.base + address),
+            Some(end) if end <= self.len() || self.has(self.base.saturating_add(end)) => Ok(self.base + address),
             _ => damaged(format!("{bytes} bytes at {address} would lie behind the end of the file")),
         }
     }
@@ -427,19 +613,25 @@ impl Store {
 
     /// The bytes of a structure. Nothing is allocated for bytes that the file does not have.
     pub fn bytes(&self, address: u64, len: u64) -> Result<Bytes> {
-        let start = self.position(address, len)?;
+        self.raw(self.position(address, len)?, len)
+    }
+
+    /// The same for a place in the source.
+    fn raw(&self, start: u64, len: u64) -> Result<Bytes> {
+        let again = self.again();
+        let again = again.as_deref();
         let size = if let Place::Far(_) = self.place { REMOTE_BLOCK } else { BLOCK };
         let (first, last) = (start / size, (start + len.max(1) - 1) / size);
         if first == last {
             let from = (start % size) as usize;
-            return Ok(Bytes { block: self.block(first, size)?, range: from..from + len as usize });
+            return Ok(Bytes { block: self.block(first, size, again)?, range: from..from + len as usize });
         }
         let mut whole = vec![0; len as usize];
         if last - first > 4 {
             self.read_surely(&mut whole, start)?;
         } else {
             for number in first..=last {
-                let (block, at) = (self.block(number, size)?, number * size);
+                let (block, at) = (self.block(number, size, again)?, number * size);
                 let (from, to) = (start.max(at), (start + len).min(at + size));
                 whole[(from - start) as usize..(to - start) as usize]
                     .copy_from_slice(&block[(from - at) as usize..(to - at) as usize]);
@@ -448,14 +640,17 @@ impl Store {
         Ok(Bytes { range: 0..whole.len(), block: whole.into() })
     }
 
-    fn block(&self, number: u64, size: u64) -> Result<Arc<[u8]>> {
-        let known = self.here.blocks.lock().map.get(&number).cloned();
-        if let Some(block) = known {
+    fn block(&self, number: u64, size: u64, again: Option<&Again>) -> Result<Arc<[u8]>> {
+        let blocks = again.map_or(&self.here.blocks, |again| &again.blocks);
+        let known = blocks.lock().map.get(&number).cloned();
+        let start = number * size;
+        let len = size.min(self.size().saturating_sub(start)) as usize;
+        // The last one of a file that has grown since then is too short.
+        if let Some(block) = known.filter(|block| block.len() >= len) {
             return Ok(block);
         }
         let version = self.changes.load(SeqCst);
-        let start = number * size;
-        let mut block = vec![0; size.min(self.size().saturating_sub(start)) as usize];
+        let mut block = vec![0; len];
         if !self.is_near && is_slow() {
             // What is needed next is often close, and takes no more time.
             let (before, len) = if is_very_slow() { (BEFORE, AROUND) } else { (0, size) };
@@ -464,8 +659,9 @@ impl Store {
         }
         self.read_surely(&mut block, start)?;
         let block: Arc<[u8]> = block.into();
-        let mut blocks = self.here.blocks.lock();
-        let gone = (self.changes.load(SeqCst) == version).then(|| blocks.keep(number, block.clone(), size));
+        let mut blocks = blocks.lock();
+        let is_right = again.is_some() || self.changes.load(SeqCst) == version;
+        let gone = is_right.then(|| blocks.keep(number, block.clone(), size));
         drop(blocks);
         drop(gone);
         Ok(block)
@@ -588,14 +784,17 @@ impl Store {
 
     fn structure(&self, address: u64, len: u64, kind: Kind, read: impl FnOnce() -> Result<Bytes>) -> Result<Bytes> {
         let key = (address, len, kind);
-        let known = self.structures.lock().map.get(&key).cloned();
+        let again = self.again();
+        let structures = again.as_ref().map_or(&self.structures, |again| &again.structures);
+        let known = structures.lock().map.get(&key).cloned();
         if let Some(bytes) = known {
             return Ok(bytes);
         }
         let version = self.changes.load(SeqCst);
         let bytes = read()?;
-        let mut structures = self.structures.lock();
-        let gone = (self.changes.load(SeqCst) == version).then(|| structures.keep(key, bytes.clone(), len));
+        let mut structures = structures.lock();
+        let is_right = again.is_some() || self.changes.load(SeqCst) == version;
+        let gone = is_right.then(|| structures.keep(key, bytes.clone(), len));
         drop(structures);
         drop(gone);
         Ok(bytes)

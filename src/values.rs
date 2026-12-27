@@ -1,11 +1,13 @@
 //! Everything that a dataset or an attribute can have, in memory: tensors of numbers, texts, lists and references.
 
+use std::cell::RefCell;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
 use bolide_base::lock::Lock;
 use bolide_base::slow::{WINDOW, is_slow, wait_for_all};
-use bolide_base::{Array, DType, pool};
+use bolide_base::{Array, DType, pool, steady};
 
 use crate::attribute::Attribute;
 use crate::canvas::Canvas;
@@ -16,6 +18,7 @@ use crate::dataset::{Ask, Dataset, whole};
 use crate::datatype::{Datatype, Padding};
 use crate::error::{Error, Result, argument, damaged, unsupported};
 use crate::heap::{GlobalHeap, GlobalHeaps};
+use crate::look::share;
 use crate::request::{Request, in_a_row};
 use crate::store::Store;
 use crate::together::{self, Plain};
@@ -32,8 +35,19 @@ pub enum Values {
     References(Vec<Option<Pointer>>),
 }
 
+impl Hash for Values {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Values::Numbers(array) => array.bytes().hash(state),
+            Values::Texts(texts) => texts.hash(state),
+            Values::Lists { offsets, values } => (offsets, values).hash(state),
+            Values::References(references) => references.hash(state),
+        }
+    }
+}
+
 /// Many texts, one after the other in memory. Mostly they are UTF-8, but nobody checks what a program writes.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Texts {
     bytes: Vec<u8>,
     ends: Vec<usize>,
@@ -66,6 +80,7 @@ impl Texts {
 }
 
 /// The values of one column.
+#[derive(Hash)]
 pub struct Part {
     /// Its name, if an element has several parts, and those of the parts that it is in.
     pub names: Vec<String>,
@@ -90,9 +105,11 @@ impl Dataset {
             return joined.load(self, requests, shape, asks, threads);
         }
         let at = self.begins_at(requests);
-        load(&self.file.store, columns, asks, shape, at, threads, |canvases| {
-            self.read(requests, asks, canvases, threads)
-        })
+        let store = &self.file.store;
+        let load =
+            || load(store, columns, asks, shape, at, threads, |canvases| self.read(requests, asks, canvases, threads));
+        // Texts and lists are somewhere else in the file than what leads to them.
+        if self.joined().is_some() { load() } else { store.look(load) }
     }
 
     /// Reads all of it.
@@ -148,7 +165,28 @@ const SMALL_AND_SLOW: u64 = 4 << 20;
 const MOST_AT_ONCE: usize = 256;
 
 /// Reads all of many datasets.
+///
+/// Those of one file are from the same version of it, also if another program writes to it meanwhile.
 pub fn load_many(datasets: &[Dataset], threads: Option<usize>) -> Result<Vec<Vec<Part>>> {
+    Store::look_at_all(&stores(datasets), || load_once(&now(datasets)?, threads), steady::print)
+}
+
+/// Their files, each at least once.
+fn stores(datasets: &[Dataset]) -> Vec<&Store> {
+    let files = datasets.chunk_by(|one, next| Arc::ptr_eq(&one.file, &next.file));
+    files.map(|same| &same[0].file.store).collect()
+}
+
+/// These datasets as their files have them now, as far as they have the same shape.
+fn now(datasets: &[Dataset]) -> Result<Vec<Dataset>> {
+    let now = |dataset: &Dataset| {
+        let now = dataset.now()?;
+        Ok(if now.about.shape() == dataset.about.shape() { now.into_owned() } else { dataset.clone() })
+    };
+    datasets.iter().map(now).collect()
+}
+
+fn load_once(datasets: &[Dataset], threads: Option<usize>) -> Result<Vec<Vec<Part>>> {
     let ask = Ask { column: 0, dtype: None };
     let (groups, rest) = sort(datasets, |_| ask)?;
     let mut found: Vec<Vec<Part>> = datasets.iter().map(|_| vec![]).collect();
@@ -171,10 +209,22 @@ pub fn load_many(datasets: &[Dataset], threads: Option<usize>) -> Result<Vec<Vec
 }
 
 /// Reads all of many datasets into memory of the caller, one place for each of them.
+///
+/// Those of one file are from the same version of it, also if another program writes to it meanwhile.
 pub fn load_many_into(datasets: &[Dataset], places: Vec<(&mut [u8], Ask)>, threads: Option<usize>) -> Result<()> {
     if places.len() != datasets.len() {
         return argument("each dataset needs a place");
     }
+    let places = RefCell::new(places);
+    let load = || {
+        let places = &mut *places.borrow_mut();
+        load_into_once(&now(datasets)?, places.iter_mut().map(|(place, ask)| (&mut **place, *ask)).collect(), threads)
+    };
+    let print = |(): &()| steady::print(&places.borrow().iter().map(|(place, _)| &**place).collect::<Vec<_>>());
+    Store::look_at_all(&stores(datasets), load, print)
+}
+
+fn load_into_once(datasets: &[Dataset], places: Vec<(&mut [u8], Ask)>, threads: Option<usize>) -> Result<()> {
     let (places, asks): (Vec<_>, Vec<_>) = places.into_iter().map(|(place, ask)| (Lock::new(place), ask)).unzip();
     let (groups, rest) = sort(datasets, |i| asks[i])?;
     for group in groups {
@@ -199,7 +249,8 @@ fn sort(datasets: &[Dataset], ask: impl Fn(usize) -> Ask) -> Result<(Vec<Group>,
         let (mut group, mut bytes): (Group, u64) = (vec![], 0);
         for (i, dataset) in (start..).zip(some) {
             let (about, ask) = (&dataset.about, ask(i));
-            let place = dataset.place().filter(|place| about.is_plain() && ask.column == 0 && !place.is_empty());
+            let is_plain = about.is_plain() && ask.column == 0 && dataset.is_current();
+            let place = dataset.place().filter(|place| is_plain && !place.is_empty());
             let want = place.is_some().then(|| Want::new(&about.columns[0], ask.dtype)).transpose()?;
             match (place, want) {
                 (Some(place), Some(want)) if want.is_in_place(about.datatype.size) => {
@@ -261,13 +312,14 @@ fn for_many<T: Default + Send>(
         }
         let done = if some.iter().any(|(_, dataset, _)| dataset.file.store.is_waiting()) {
             let numbers: Vec<usize> = some.iter().map(|one| one.2).collect();
-            wait_for_all(some.len(), |i| read(numbers[i], 1))
+            wait_for_all(some.len(), share(|i| read(numbers[i], 1)))
                 .map(|values| some.iter_mut().zip(values).for_each(|((place, ..), value)| **place = value))
         } else {
-            pool::run_each(some.iter_mut().collect(), threads, |(place, _, i)| {
+            let read = |(place, _, i): &mut (&mut T, &Dataset, usize)| {
                 **place = read(*i, 1)?;
                 Ok(())
-            })
+            };
+            pool::run_each(some.iter_mut().collect(), threads, share(read))
         };
         some.iter().for_each(|(_, dataset, _)| dataset.file.store.bring(vec![]));
         done?;
@@ -425,6 +477,9 @@ fn resolve(store: &Store, item: &Item, size: usize, data: &[u8]) -> Result<Value
     }
 }
 
+/// Where a list is in the heaps of the file, and where its elements go.
+type Slot = (u64, u32, Range<usize>);
+
 /// Lists of any length, one after the other. Each slot has their number of elements, and where in the heap they are.
 fn lists(store: &Store, base: &Datatype, size: usize, data: &[u8], threads: Option<usize>) -> Result<Values> {
     let (mut offsets, mut slots, mut total) = (vec![0], vec![], 0_usize);
@@ -474,7 +529,7 @@ fn lists(store: &Store, base: &Datatype, size: usize, data: &[u8], threads: Opti
             rest = others;
             groups.push((slots, out));
         }
-        pool::run_each(groups, threads, |(slots, mut out)| {
+        let copy = |(slots, mut out): (&[Slot], &mut [u8])| {
             let mut heaps = GlobalHeaps::default();
             for (heap, index, range) in slots {
                 let (list, others) = out.split_at_mut(range.len() * base.size);
@@ -482,7 +537,8 @@ fn lists(store: &Store, base: &Datatype, size: usize, data: &[u8], threads: Opti
                 out = others;
             }
             Ok(())
-        })?;
+        };
+        pool::run_each(groups, threads, share(copy))?;
     }
     let values = match converter {
         Some(converter) => {
@@ -498,7 +554,7 @@ fn lists(store: &Store, base: &Datatype, size: usize, data: &[u8], threads: Opti
 const SHORT_LISTS: usize = 256 << 10;
 
 /// Where a reference leads.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Pointer {
     /// The address of an object, see [`File::at`](crate::File::at).
     pub address: u64,

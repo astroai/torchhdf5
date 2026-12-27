@@ -1,8 +1,9 @@
 //! Files, and the objects in them.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use bolide_base::lock::Lock;
 use bolide_base::slow::wait_for_all;
@@ -12,6 +13,7 @@ use crate::attribute;
 use crate::dataset::{About, Dataset};
 use crate::error::{Result, damaged, unsupported};
 use crate::link::{self, Link, Target};
+use crate::look::share;
 use crate::object::{Header, kind};
 use crate::store::{Place, Store};
 use crate::values::Part;
@@ -58,18 +60,24 @@ pub struct File {
     path: Option<PathBuf>,
     options: Options,
     others: Lock<Vec<(PathBuf, Arc<File>)>>,
+    known: Lock<Known>,
+}
+
+/// What is known about one version of the file.
+#[derive(Default)]
+struct Known {
+    version: u64,
     /// Where paths from the root lead, and what is there.
-    paths: Lock<HashMap<String, u64>>,
-    datasets: Lock<HashMap<u64, Arc<About>>>,
-    /// The links of groups that somebody searches more than once, by the address of the group.
-    links: Lock<HashMap<u64, Links>>,
+    paths: HashMap<String, u64>,
+    datasets: HashMap<u64, Arc<About>>,
+    links: HashMap<u64, Links>,
 }
 
 /// Objects by their paths, and more paths of the same objects with their addresses.
-type Found = (Vec<(String, Object)>, Vec<Again>);
+pub(crate) type Found = (Vec<(String, Object)>, Vec<Again>);
 
 /// Another name of an object that was found already.
-#[cfg_attr(not(feature = "python"), expect(dead_code, reason = "only Python asks for them"))]
+#[derive(Hash)]
 pub(crate) struct Again {
     pub path: String,
     pub address: u64,
@@ -77,14 +85,17 @@ pub(crate) struct Again {
     pub before: usize,
 }
 
-/// None for a group that was searched once.
-#[derive(Clone)]
-struct Links {
-    all: Option<Arc<HashMap<Vec<u8>, Target>>>,
-    version: u64,
-}
+/// The path of the root.
+static ROOT: LazyLock<Arc<str>> = LazyLock::new(|| "/".into());
+
+/// The file and the address to which a path leads, or None if it leads nowhere.
+type Somewhere = Option<(Arc<File>, u64)>;
+
+/// The links of a group that somebody searches more than once, or None for one that was searched once.
+type Links = Option<Arc<HashMap<Vec<u8>, Target>>>;
 
 /// A group, a dataset, or a datatype with a name.
+#[derive(Hash)]
 pub enum Object {
     Group(Group),
     Dataset(Dataset),
@@ -120,23 +131,15 @@ impl File {
                     .into(),
             ));
         }
-        if let Some(extension) = store.extension
-            && Header::read(&store, extension)?.find(kind::CACHE_IMAGE).is_some()
-        {
+        let has_image =
+            |extension| store.look(|| Ok(Header::read(&store, extension)?.find(kind::CACHE_IMAGE).is_some()));
+        if store.extension().map_or(Ok(false), has_image)? {
             return unsupported(
                 "the structures of this file are in an image of a cache, which cannot be read yet. The image goes away \
                  when the HDF5 library opens the file to write and closes it",
             );
         }
-        Ok(Arc::new(File {
-            store,
-            path,
-            options,
-            others: Lock::default(),
-            paths: Lock::default(),
-            datasets: Lock::default(),
-            links: Lock::default(),
-        }))
+        Ok(Arc::new(File { store, path, options, others: Lock::default(), known: Lock::default() }))
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -148,38 +151,94 @@ impl File {
     }
 
     pub fn root(self: &Arc<Self>) -> Group {
-        Group { file: self.clone(), address: self.store.root }
+        let (address, version) = self.store.root();
+        Group { file: self.clone(), address, version, way: Some(ROOT.clone()) }
+    }
+
+    fn group(self: &Arc<Self>, address: u64) -> Group {
+        Group { file: self.clone(), address, way: None, version: self.store.lasting() }
     }
 
     /// The object at an address, which a reference has.
     pub fn at(self: &Arc<Self>, address: u64) -> Result<Object> {
-        let known = self.datasets.lock().get(&address).cloned();
-        if let Some(about) = known {
-            return Ok(Object::Dataset(Dataset { file: self.clone(), about }));
+        self.store.look(|| {
+            let version = self.store.lasting();
+            let dataset = |about| Object::Dataset(Dataset { file: self.clone(), about, way: None });
+            if let Some(about) = self.known(|known| known.datasets.get(&address).cloned()).flatten() {
+                return Ok(dataset(about));
+            }
+            let header = Header::read(&self.store, address)?;
+            let has = |kind| header.find(kind).is_some();
+            if has(kind::LAYOUT) {
+                let about = Arc::new(About::parse(self, address, &header, version)?);
+                self.keep(version, |known| insert(&mut known.datasets, address, about.clone()));
+                return Ok(dataset(about));
+            }
+            if [kind::SYMBOL_TABLE, kind::LINK_INFO, kind::LINK, kind::GROUP_INFO].into_iter().any(has) {
+                return Ok(Object::Group(self.group(address)));
+            }
+            if has(kind::DATATYPE) {
+                return Ok(Object::Datatype);
+            }
+            damaged(format!("the object at {address} is neither a group nor a dataset"))
+        })
+    }
+
+    /// Asks what is known about this version of the file. None if a look has to read everything itself.
+    fn known<T>(&self, ask: impl FnOnce(&mut Known) -> T) -> Option<T> {
+        let version = self.store.lasting()?;
+        let mut known = self.known.lock();
+        let gone = (known.version != version).then(|| std::mem::take(&mut *known));
+        known.version = version;
+        let answer = ask(&mut known);
+        drop(known);
+        drop(gone);
+        Some(answer)
+    }
+
+    /// Adds something that was found when the file had this version, if it still has it.
+    fn keep(&self, version: Option<u64>, add: impl FnOnce(&mut Known)) {
+        self.known(|known| {
+            if Some(known.version) == version {
+                add(known);
+            }
+        });
+    }
+
+    /// Where an object is now that was at this address when the file had this version. If its name is known, that counts,
+    /// because another program can write something else to the address.
+    pub(crate) fn address_now(
+        self: &Arc<Self>,
+        address: u64,
+        way: Option<&Arc<str>>,
+        version: Option<u64>,
+    ) -> Result<u64> {
+        let is_same = version.is_some() && version == self.store.lasting();
+        let Some(way) = way.filter(|_| !is_same) else { return Ok(address) };
+        match self.find(way, || self.root().find(way, 0))? {
+            Some((file, address)) if Arc::ptr_eq(&file, self) => Ok(address),
+            _ => Err(Error::File(format!("another program has removed {way} from the file"))),
         }
-        let header = Header::read(&self.store, address)?;
-        let has = |kind| header.find(kind).is_some();
-        if has(kind::LAYOUT) {
-            let about = Arc::new(About::parse(self, address, &header)?);
-            let mut datasets = self.datasets.lock();
-            let gone = (datasets.len() >= MOST_KNOWN).then(|| std::mem::take(&mut *datasets));
-            datasets.insert(address, about.clone());
-            drop(datasets);
-            drop(gone);
-            return Ok(Object::Dataset(Dataset { file: self.clone(), about }));
+    }
+
+    /// Where a path from the root leads: what is known, or what `find` says.
+    fn find(self: &Arc<Self>, way: &str, find: impl FnOnce() -> Result<Somewhere>) -> Result<Somewhere> {
+        if let Some(address) = self.known(|known| known.paths.get(way).copied()).flatten() {
+            return Ok(Some((self.clone(), address)));
         }
-        if [kind::SYMBOL_TABLE, kind::LINK_INFO, kind::LINK, kind::GROUP_INFO].into_iter().any(has) {
-            return Ok(Object::Group(Group { file: self.clone(), address }));
+        let version = self.store.lasting();
+        let found = find()?;
+        if let Some((file, address)) = &found
+            && Arc::ptr_eq(file, self)
+        {
+            self.keep(version, |known| insert(&mut known.paths, way.into(), *address));
         }
-        if has(kind::DATATYPE) {
-            return Ok(Object::Datatype);
-        }
-        damaged(format!("the object at {address} is neither a group nor a dataset"))
+        Ok(found)
     }
 
     /// Calls `work` with every number below `n`, and at the same time if it has to wait for the file.
     pub(crate) fn each<T: Send>(&self, n: usize, work: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
-        if self.store.is_waiting() { wait_for_all(n, work) } else { (0..n).map(work).collect() }
+        if self.store.is_waiting() { wait_for_all(n, share(work)) } else { (0..n).map(work).collect() }
     }
 
     /// Another file that this one names. None means that it is not there, and that this is fine.
@@ -233,20 +292,50 @@ impl File {
     }
 }
 
+/// Adds to a map that has only so much room. When it is full, all of it goes.
+fn insert<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, value: V) {
+    if map.len() >= MOST_KNOWN {
+        map.clear();
+    }
+    map.insert(key, value);
+}
+
 #[derive(Clone)]
 pub struct Group {
     pub file: Arc<File>,
+    /// Where it was when the file had this version.
     pub address: u64,
+    version: Option<u64>,
+    /// The path from the root, if one has led to it.
+    way: Option<Arc<str>>,
+}
+
+impl Hash for Group {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.address.hash(state);
+    }
+}
+
+impl Object {
+    /// The same object, to which this path from the root has led.
+    fn with_way(mut self, new: Arc<str>) -> Self {
+        match &mut self {
+            Object::Group(Group { way, .. }) | Object::Dataset(Dataset { way, .. }) => *way = Some(new),
+            Object::Datatype => {}
+        }
+        self
+    }
 }
 
 impl Group {
-    fn header(&self) -> Result<Header> {
-        Header::read(&self.file.store, self.address)
+    fn address_now(&self) -> Result<u64> {
+        self.file.address_now(self.address, self.way.as_ref(), self.version)
     }
 
     /// Its links: in the order in which they were made, if the group knows it, and otherwise by name.
     pub fn links(&self) -> Result<Vec<Link>> {
-        link::links(&self.file.store, &self.header()?)
+        let store = &self.file.store;
+        store.look(|| link::links(store, &Header::read(store, self.address_now()?)?))
     }
 
     pub fn names(&self) -> Result<Vec<String>> {
@@ -256,6 +345,15 @@ impl Group {
             self.expect(links.iter());
         }
         Ok(links.into_iter().map(|link| crate::cursor::text(&link.name)).collect())
+    }
+
+    /// The names, and what is behind each of them. That is None for a link that leads nowhere.
+    pub fn entries(&self) -> Result<Vec<(String, Option<Object>)>> {
+        self.file.store.look(|| {
+            let names = self.names()?;
+            let objects = self.file.each(names.len(), |i| self.get(&names[i]))?;
+            Ok(names.into_iter().zip(objects).collect())
+        })
     }
 
     /// Says that the objects behind these links are needed soon.
@@ -269,13 +367,33 @@ impl Group {
     /// All objects below this group with their paths, and those closer to it first. Links to other places are not
     /// followed, and an object with several names comes once.
     pub fn walk(&self) -> Result<Vec<(String, Object)>> {
-        self.walk_all().map(|(found, _)| found)
+        let (found, _) = self.walk_all()?;
+        Ok(found.into_iter().map(|(path, object)| (path.clone(), self.named(&path, object))).collect())
+    }
+
+    /// The path from the root to what is at a path below this group, if somebody knows it.
+    fn way_to(&self, path: &str) -> Option<String> {
+        let own = self.way.as_ref()?.trim_end_matches('/');
+        Some(format!("{own}/{}", path.trim_start_matches('/')))
+    }
+
+    /// The object to which a path from this group leads, as [`Group::walk_all`] finds it. If the file changes, the path
+    /// counts, and not where the object was.
+    pub(crate) fn named(&self, path: &str, object: Object) -> Object {
+        match self.way_to(path) {
+            Some(way) => object.with_way(way.into()),
+            None => object,
+        }
     }
 
     /// The same, and the other names of objects that have several.
     pub(crate) fn walk_all(&self) -> Result<Found> {
-        let (mut found, mut others, mut seen) = (vec![], vec![], HashSet::from([self.address]));
-        let mut level = vec![(String::new(), self.clone())];
+        self.file.store.look(|| self.walk_once(self.address_now()?))
+    }
+
+    fn walk_once(&self, start: u64) -> Result<Found> {
+        let (mut found, mut others, mut seen) = (vec![], vec![], HashSet::from([start]));
+        let mut level = vec![(String::new(), self.file.group(start))];
         while !level.is_empty() {
             let links = self.file.each(level.len(), |i| level[i].1.links())?;
             self.expect(links.iter().flatten());
@@ -310,30 +428,23 @@ impl Group {
         if path.is_empty() {
             return Ok(None);
         }
-        let is_from_root = path.starts_with('/') || self.address == self.file.store.root;
-        if is_from_root {
-            let known = self.file.paths.lock().get(path).copied();
-            if let Some(address) = known {
-                return Ok(Some(self.file.at(address)?));
-            }
-        }
-        let Some((file, address)) = self.find(path, 0)? else { return Ok(None) };
-        if is_from_root && Arc::ptr_eq(&file, &self.file) {
-            let mut paths = file.paths.lock();
-            let gone = (paths.len() >= MOST_KNOWN).then(|| std::mem::take(&mut *paths));
-            paths.insert(path.into(), address);
-            drop(paths);
-            drop(gone);
-        }
-        Ok(Some(file.at(address)?))
+        self.file.store.look(|| {
+            let start = if path.starts_with('/') { &self.file.root() } else { self };
+            let find = || self.file.group(start.address_now()?).find(path, 0);
+            let way = start.way_to(path);
+            let found = if let Some(way) = &way { self.file.find(way, find)? } else { find()? };
+            let Some((file, address)) = found else { return Ok(None) };
+            let object = file.at(address)?;
+            let way = way.filter(|_| Arc::ptr_eq(&file, &self.file));
+            Ok(Some(if let Some(way) = way { object.with_way(way.into()) } else { object }))
+        })
     }
 
-    fn find(&self, path: &str, links: usize) -> Result<Option<(Arc<File>, u64)>> {
+    fn find(&self, path: &str, links: usize) -> Result<Somewhere> {
         if links > MOST_LINKS {
             return damaged(format!("the links of {path} lead to each other"));
         }
-        let start = if path.starts_with('/') { self.file.store.root } else { self.address };
-        let mut here = Group { file: self.file.clone(), address: start };
+        let mut here = if path.starts_with('/') { self.file.root() } else { self.clone() };
         for name in path.split('/').filter(|name| !name.is_empty() && *name != ".") {
             let target = match here.link(name)? {
                 None => return Ok(None),
@@ -348,7 +459,7 @@ impl Group {
                 }
             };
             let Some((file, address)) = target else { return Ok(None) };
-            here = Group { file, address };
+            here = file.group(address);
         }
         Ok(Some((here.file, here.address)))
     }
@@ -356,13 +467,13 @@ impl Group {
     /// The link with this name.
     fn link(&self, name: &str) -> Result<Option<Target>> {
         let store = &self.file.store;
-        let version = store.version();
-        let known = self.file.links.lock().get(&self.address).filter(|links| links.version == version).cloned();
-        if let Some(target) = known.as_ref().and_then(|links| links.all.as_ref()?.get(name.as_bytes())) {
+        let version = store.lasting();
+        let known = self.file.known(|known| known.links.get(&self.address).cloned()).flatten();
+        if let Some(target) = known.as_ref().and_then(|links| links.as_ref()?.get(name.as_bytes())) {
             return Ok(Some(target.clone()));
         }
-        let header = self.header()?;
-        if link::is_list(&header) && known.as_ref().is_none_or(|links| links.all.is_none()) {
+        let header = Header::read(store, self.address)?;
+        if link::is_list(&header) && known.as_ref().is_none_or(Option::is_none) {
             let all = if known.is_some() {
                 let mut all = HashMap::new();
                 for link in link::links(store, &header)? {
@@ -372,17 +483,14 @@ impl Group {
             } else {
                 None
             };
-            let mut links = self.file.links.lock();
-            let gone = (links.len() >= MOST_KNOWN).then(|| std::mem::take(&mut *links));
-            links.insert(self.address, Links { all, version });
-            drop(links);
-            drop(gone);
+            self.file.keep(version, |known| insert(&mut known.links, self.address, all));
         }
         link::find(store, &header, name.as_bytes())
     }
 
     pub fn attributes(&self) -> Attributes {
-        Attributes { file: self.file.clone(), address: self.address }
+        let Group { file, address, version, way } = self.clone();
+        Attributes { file, address, version, way }
     }
 }
 
@@ -390,30 +498,45 @@ impl Group {
 #[derive(Clone)]
 pub struct Attributes {
     pub file: Arc<File>,
+    /// Where the object was when the file had this version.
     pub address: u64,
+    pub(crate) version: Option<u64>,
+    pub(crate) way: Option<Arc<str>>,
 }
 
 impl Attributes {
+    /// Calls `work` with the header of the object.
+    fn look<T: Hash>(&self, work: impl Fn(&Store, &Header) -> Result<T>) -> Result<T> {
+        let store = &self.file.store;
+        store.look(|| {
+            let address = self.file.address_now(self.address, self.way.as_ref(), self.version)?;
+            work(store, &Header::read(store, address)?)
+        })
+    }
+
     pub fn names(&self) -> Result<Vec<String>> {
-        attribute::names(&self.file.store, &Header::read(&self.file.store, self.address)?)
+        self.look(attribute::names)
     }
 
     /// All names and values, which takes less time than to get them one by one.
     pub fn load(&self) -> Result<Vec<(String, Vec<Part>)>> {
-        let store = &self.file.store;
-        let all = attribute::load(store, &Header::read(store, self.address)?)?;
-        all.into_iter()
-            .map(|(name, attribute)| {
-                let parts = attribute.and_then(|attribute| attribute.load(store)).map_err(|error| error.at(&name))?;
-                Ok((name, parts))
-            })
-            .collect()
+        self.look(|store, header| {
+            let all = attribute::load(store, header)?;
+            all.into_iter()
+                .map(|(name, attribute)| {
+                    let parts =
+                        attribute.and_then(|attribute| attribute.load(store)).map_err(|error| error.at(&name))?;
+                    Ok((name, parts))
+                })
+                .collect()
+        })
     }
 
     /// The value of an attribute: one part, or one for each column of a compound, or none if it has no value.
     pub fn get(&self, name: &str) -> Result<Option<Vec<Part>>> {
-        let store = &self.file.store;
-        let found = attribute::find(store, &Header::read(store, self.address)?, name.as_bytes())?;
-        found.map(|attribute| attribute.load(store)).transpose()
+        self.look(|store, header| {
+            let found = attribute::find(store, header, name.as_bytes())?;
+            found.map(|attribute| attribute.load(store)).transpose()
+        })
     }
 }
