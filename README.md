@@ -205,18 +205,37 @@ A machine of a cluster with a newer Xeon (Platinum 8568Y+) gave 16 processors:
 
 | question | 16 threads | h5py |
 | --- | --- | --- |
-| Galaxy10 | 192 | 5,140 |
-| GOES-16: a whole image | 79 | 1,590 |
-| LIGO | 70 | 1,260 |
-| NCEP: a year on the whole Earth | 18 | 384 |
-| PBMC | 40 | 981 |
-| Fashion-MNIST | 7.6 | 99 |
-| write 188 MB without compression, with one thread | 48 | 117 |
+| Galaxy10 | 105 | 4,760 |
+| GOES-16: a whole image | 64 | 1,460 |
+| LIGO | 50 | 1,170 |
+| NCEP: a year on the whole Earth | 16 | 350 |
+| PBMC | 32 | 810 |
+| Fashion-MNIST | 4.7 | 64 |
+| Jungfrau, X-rays, bitshuffle and LZ4: 4 images of a detector | 47 | 964 |
+| cells of a mouse, gzip: 2,000 genes of 12,640 cells | 47 | 870 |
+| nanopore sequencing, VBZ: the signals of 200 random molecules | 2.0 | 44 |
+| NCEP packed with ZFP | 37 | 551 |
+| write Fashion-MNIST, plain, with one thread | 5.9 | 18 |
 
-Long arrays are written past the memory of the system where the disk is quicker, as it was there. Over all 55 questions
-of the test bench, most of them with one thread and one processor, torchhdf5 was 6.6 times as fast as h5py there, as the
-geometric mean, and none was slower for certain. The gain is smallest where the system copies plain numbers. The first
-read of a whole plain array from a slow disk takes about as long as with h5py.
+The geometric mean over all questions of the test bench there, most of them with one thread and one processor:
+
+| compared with | questions | times as fast |
+| --- | --- | --- |
+| h5py, arrays, parts, tables, lists of contents and writing | 59 | 6.9 |
+| h5py, files of other fields | 42 | 6.2 |
+| h5py, models | 20 | 5.1 |
+| h5py, training | 10 | 3.2 |
+| h5py, files on a server | 10 | 5.3 |
+| `torch.save` and `torch.load`, models | 15 | 2.1 |
+| safetensors, models | 13 | 1.15 |
+
+Long arrays are written past the memory of the system where the disk is quicker. The gain is smallest where the system
+only copies plain numbers. Two questions of 141 were clearly slower than with h5py
+there, though not on the first machine: with one thread, 64 random windows of images of a robot took 22 and not 8.4 ms, and 4
+random proteins 2.6 and not 1.5. The reason is not known yet. safetensors is quicker for whoever loads a model and looks at
+each number once, because it only shows the file: 11 and not 19 ms for ResNet-18. Here, all numbers are a copy, so that they
+stay what they are when somebody writes to the file. The first read of a whole plain array from a slow disk takes about as
+long as with h5py.
 
 On storage that takes 20 milliseconds to answer, which a small program simulates here, with 4 threads:
 
