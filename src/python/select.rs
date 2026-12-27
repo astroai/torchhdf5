@@ -194,6 +194,26 @@ pub fn crops(starts: &Bound<'_, PyAny>, sizes: &[usize], lengths: &[u64]) -> PyR
     let mut shape = vec![numbers.len() / axes];
     shape.extend(sizes);
     shape.extend(lengths[axes..].iter().map(|&length| length as usize));
+    let leaves = |start: i64, size: usize, axis: usize| {
+        PyIndexError::new_err(format!(
+            "a box from {start} on with the length {size} leaves axis {axis}, which has the length {}",
+            lengths[axis]
+        ))
+    };
+    if let ([size], 1) = (sizes, axes) {
+        let last = lengths[0].checked_sub(*size as u64);
+        let is_inside = |&&start: &&i64| last.is_some_and(|last| (0..=last).contains(&(start as u64)));
+        if let Some(&wrong) = numbers.iter().find(|start| !is_inside(start)) {
+            return Err(leaves(wrong, *size, 0));
+        }
+        let starts = numbers.into_iter().map(i64::cast_unsigned).collect();
+        let inner = lengths[1..].iter().map(|&length| Axis::Range { start: 0, step: 1, count: length as usize });
+        return Ok(Selection {
+            requests: vec![Request::of_pieces(starts, *size, inner.collect())],
+            shape,
+            fields: vec![],
+        });
+    }
     let mut requests = vec![];
     for row in numbers.chunks_exact(axes) {
         let mut picks = vec![];
@@ -204,9 +224,7 @@ pub fn crops(starts: &Bound<'_, PyAny>, sizes: &[usize], lengths: &[u64]) -> PyR
                 Some(&start) => {
                     let size = sizes[axis - single];
                     if start < 0 || (start as u64).saturating_add(size as u64) > length {
-                        return Err(PyIndexError::new_err(format!(
-                            "a box from {start} on with the length {size} leaves axis {axis}, which has the length {length}"
-                        )));
+                        return Err(leaves(start, size, axis));
                     }
                     Axis::Range { start: start as u64, step: 1, count: size }
                 }

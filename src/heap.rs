@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use crate::btree2::{All, Tree, bytes_for};
-use crate::cursor::{Cursor, is_right};
+use crate::cursor::{Cursor, Sizes, is_right};
 use crate::error::{Result, damaged};
 use crate::filters::Pipeline;
 use crate::store::{Bytes, Store};
@@ -35,11 +35,13 @@ impl LocalHeap {
     }
 }
 
+/// The objects in a piece of a shared heap: pairs of an index and where the bytes of the object are, sorted.
+type Objects = Vec<(u16, Range<usize>)>;
+
 /// A piece of the heap that the whole file shares. Text and lists of a variable length are in such pieces.
 pub struct GlobalHeap {
     bytes: Bytes,
-    /// Pairs of an index and where its object is, sorted.
-    objects: Vec<(u16, Range<usize>)>,
+    objects: Objects,
 }
 
 impl GlobalHeap {
@@ -48,16 +50,31 @@ impl GlobalHeap {
 
     pub fn open(store: &Store, address: u64) -> Result<Self> {
         let sizes = store.sizes;
-        let head = store.bytes(address, 8 + sizes.length as u64)?;
-        let mut cursor = Cursor::new(&head);
+        let head = store.bytes(address, Self::head(sizes))?;
+        let bytes = store.bytes(address, Self::len(&head, sizes)?)?;
+        let mut objects = vec![];
+        Self::list(&bytes, sizes, &mut objects)?;
+        Ok(Self { bytes, objects })
+    }
+
+    /// The bytes that say how long a piece is.
+    fn head(sizes: Sizes) -> u64 {
+        8 + sizes.length as u64
+    }
+
+    fn len(head: &[u8], sizes: Sizes) -> Result<u64> {
+        let mut cursor = Cursor::new(head);
         cursor.signature(b"GCOL")?;
         cursor.skip(4)?;
-        let len = cursor.length(sizes)?;
-        let bytes = store.bytes(address, len)?;
-        let mut cursor = Cursor::new(&bytes);
-        cursor.skip(head.len())?;
+        cursor.length(sizes)
+    }
+
+    /// Finds the objects in the bytes of a piece.
+    fn list(bytes: &[u8], sizes: Sizes, objects: &mut Objects) -> Result<()> {
+        objects.clear();
+        let mut cursor = Cursor::new(bytes);
+        cursor.skip(Self::head(sizes) as usize)?;
         cursor.align();
-        let mut objects = vec![];
         while cursor.left() >= 8 + sizes.length {
             let index = cursor.u16()?;
             cursor.skip(6)?;
@@ -71,16 +88,21 @@ impl GlobalHeap {
             objects.push((index, start..cursor.at()));
             cursor.align();
         }
-        objects.sort_by_key(|object| object.0);
-        Ok(Self { bytes, objects })
+        if !objects.is_sorted_by_key(|object| object.0) {
+            objects.sort_by_key(|object| object.0);
+        }
+        Ok(())
+    }
+
+    fn find<'a>(bytes: &'a [u8], objects: &Objects, index: u32) -> Result<&'a [u8]> {
+        match objects.binary_search_by_key(&index, |object| object.0.into()) {
+            Ok(at) => Ok(&bytes[objects[at].1.clone()]),
+            Err(_) => damaged("an object is missing in the heap of the file"),
+        }
     }
 
     pub fn get(&self, index: u32) -> Result<&[u8]> {
-        let found = self.objects.binary_search_by_key(&index, |object| object.0.into());
-        match found {
-            Ok(at) => Ok(&self.bytes[self.objects[at].1.clone()]),
-            Err(_) => damaged("an object is missing in the heap of the file"),
-        }
+        Self::find(&self.bytes, &self.objects, index)
     }
 }
 
@@ -90,44 +112,119 @@ pub struct GlobalHeaps {
     known: HashMap<u64, Rc<GlobalHeap>>,
     last: Option<(u64, Rc<GlobalHeap>)>,
     bytes: usize,
+    row: InARow,
+}
+
+/// A long part of a file whose pieces of the shared heap somebody needs one after the other. To read all of it at once and
+/// look for each object there takes a fraction of the time.
+#[derive(Default)]
+struct InARow {
+    /// Where the last piece ends, no matter how somebody has read it.
+    end: u64,
+    /// The address of the first byte.
+    start: u64,
+    bytes: Vec<u8>,
+    /// The address of the piece that somebody looks at now, and where it is in these bytes.
+    piece: Option<(u64, Range<usize>)>,
+    objects: Objects,
+}
+
+impl InARow {
+    /// So many bytes are read at once, at first and later. That still finds room in the caches of a processor.
+    const FIRST: usize = 64 << 10;
+    const MOST: usize = 512 << 10;
+    /// Pieces are close to each other if there are fewer bytes between them.
+    const GAP: u64 = 16 << 10;
+
+    fn is_next(&self, address: u64) -> bool {
+        self.end > 0 && address.checked_sub(self.end).is_some_and(|gap| gap <= Self::GAP)
+    }
+
+    /// Bytes of the file, if they are here.
+    fn place(&self, address: u64, len: u64) -> Option<Range<usize>> {
+        let start = usize::try_from(address.checked_sub(self.start)?).ok()?;
+        let end = start.checked_add(usize::try_from(len).ok()?)?;
+        (end <= self.bytes.len()).then_some(start..end)
+    }
+
+    /// Finds the piece with this address, and reads the next part of the file if it begins there. The answer is false if it
+    /// is somewhere else, or too long.
+    fn show(&mut self, store: &Store, address: u64) -> Result<bool> {
+        if self.piece.as_ref().is_some_and(|piece| piece.0 == address) {
+            return Ok(true);
+        }
+        let sizes = store.sizes;
+        let head = GlobalHeap::head(sizes);
+        let find = |row: &Self| -> Result<Option<Range<usize>>> {
+            let Some(place) = row.place(address, head) else { return Ok(None) };
+            Ok(row.place(address, GlobalHeap::len(&row.bytes[place], sizes)?))
+        };
+        let mut piece = find(self)?;
+        if piece.is_none() && self.is_next(address) && !store.is_waiting() {
+            let size = (2 * self.bytes.len()).clamp(Self::FIRST, Self::MOST) as u64;
+            let size = size.min(store.len().saturating_sub(address)) as usize;
+            self.piece = None;
+            self.start = address;
+            self.bytes.resize(size, 0);
+            store.read_into(&mut self.bytes, address)?;
+            piece = find(self)?;
+        }
+        let Some(piece) = piece else { return Ok(false) };
+        GlobalHeap::list(&self.bytes[piece.clone()], sizes, &mut self.objects)?;
+        self.end = address + piece.len() as u64;
+        self.piece = Some((address, piece));
+        Ok(true)
+    }
 }
 
 impl GlobalHeaps {
     const KEPT: usize = 32 << 20;
     /// Another read costs less than another copy of so many bytes.
     const LONG: usize = 16 << 10;
+    const LONG_IN_A_ROW: usize = 64 << 10;
 
     /// Fills `out` with the first bytes of an object.
     pub fn copy(&mut self, store: &Store, address: u64, index: u32, out: &mut [u8]) -> Result<()> {
-        if out.len() >= Self::LONG && !store.is_waiting() && !self.known.contains_key(&address) {
+        let long = if self.row.is_next(address) { Self::LONG_IN_A_ROW } else { Self::LONG };
+        if out.len() >= long && !store.is_waiting() && !self.known.contains_key(&address) {
             // Mostly a long object is the first one of its piece, and alone there.
             let sizes = store.sizes;
             let head = store.bytes(address, 2 * (8 + sizes.length as u64).next_multiple_of(8))?;
+            let all = GlobalHeap::len(&head, sizes)?;
             let mut cursor = Cursor::new(&head);
-            cursor.signature(b"GCOL")?;
-            cursor.skip(4)?;
-            let all = cursor.length(sizes)?;
+            cursor.skip(GlobalHeap::head(sizes) as usize)?;
             cursor.align();
             let first = cursor.u16()?;
             cursor.skip(6)?;
             let len = cursor.length(sizes)?;
             let wanted = out.len() as u64;
             if u32::from(first) == index && len >= wanted && all >= head.len() as u64 + wanted {
+                self.row.end = address.saturating_add(all);
                 return store.read_into(out, address + head.len() as u64);
             }
         }
-        match self.get(store, address)?.get(index)?.get(..out.len()) {
+        match self.object(store, address, index)?.get(..out.len()) {
             Some(bytes) => out.copy_from_slice(bytes),
             None => return damaged("a list is longer than its place in the heap"),
         }
         Ok(())
     }
 
-    pub fn get(&mut self, store: &Store, address: u64) -> Result<Rc<GlobalHeap>> {
-        if let Some((last, heap)) = &self.last
-            && *last == address
+    /// The bytes of an object.
+    pub fn object(&mut self, store: &Store, address: u64, index: u32) -> Result<&[u8]> {
+        if self.row.show(store, address)?
+            && let Some((_, piece)) = &self.row.piece
         {
-            return Ok(heap.clone());
+            return GlobalHeap::find(&self.row.bytes[piece.clone()], &self.row.objects, index);
+        }
+        self.get(store, address)?;
+        let Some((_, heap)) = &self.last else { return damaged("a heap is missing") };
+        heap.get(index)
+    }
+
+    fn get(&mut self, store: &Store, address: u64) -> Result<()> {
+        if self.last.as_ref().is_some_and(|last| last.0 == address) {
+            return Ok(());
         }
         let heap = match self.known.get(&address) {
             Some(heap) => heap.clone(),
@@ -142,8 +239,9 @@ impl GlobalHeaps {
                 heap
             }
         };
-        self.last = Some((address, heap.clone()));
-        Ok(heap)
+        self.row.end = address.saturating_add(heap.bytes.len() as u64);
+        self.last = Some((address, heap));
+        Ok(())
     }
 }
 

@@ -35,10 +35,9 @@ class Ragged:
         return _part(self.values, part)
 
     def __iter__(self):
-        ends = self.offsets.tolist()
         if hasattr(self.values, "split_with_sizes"):  # PyTorch makes all parts with one call
-            return iter(self.values.split_with_sizes([end - start for start, end in pairwise(ends)]))
-        return (_part(self.values, slice(start, end)) for start, end in pairwise(ends))
+            return iter(self.values.split_with_sizes(self.offsets.diff().tolist()))
+        return (_part(self.values, slice(start, end)) for start, end in pairwise(self.offsets.tolist()))
 
     def to_nested(self):
         """The lists as a nested tensor of PyTorch, without a copy."""

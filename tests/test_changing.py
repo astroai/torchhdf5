@@ -84,6 +84,8 @@ def change(path, copy, libver):
         file["longer"] = np.full((3, 1000), 1)
         file["texts"] = ["one"] * 2000
         file["other"] = np.full(100, 1)
+        for i in range(6):
+            file[f"both/{i}"] = np.full((100, 1000), 1)
     shutil.copy(path, copy)
     with h5py.File(copy, "r+", libver=libver) as file:
         for i in range(0, 150, 7):
@@ -92,6 +94,8 @@ def change(path, copy, libver):
             file[f"many/of them/more {i}"] = np.full(20, 1000 + i)
         file["few/one more"] = file["few/name 000"]
         file["few"].attrs.update({"version": 2, "text": "two", **{f"number {i}": 2 for i in range(12)}})
+        for one in file["both"].values():
+            one[...] = 2
         for name, new in {"longer": np.full((5, 1000), 2), "texts": ["two"] * 2000, "other": np.full(7, 2.5)}.items():
             del file[name]
             file[name] = new
@@ -105,6 +109,10 @@ def plain(thing):
     return tuple(thing) if isinstance(thing, list) else thing
 
 
+def numbers_of(tensors):
+    return [number for tensor in tensors for number in tensor.unique().tolist()]
+
+
 LOOKS = {
     "names": lambda file: file["many/of them"].keys(),
     "walk": lambda file: [(name, getattr(thing, "shape", None)) for name, thing in file.walk(all_names=True)],
@@ -114,6 +122,9 @@ LOOKS = {
     "texts": lambda file: file["texts"][:],
     "everything": lambda file: file.load(),
     "some": lambda file: file.load(["texts", "few", "longer", "other"]),
+    "samples": lambda file: numbers_of(h5.Samples({name: file[f"both/{name}"] for name in file["both"]})[:].values()),
+    "joined": lambda file: numbers_of([h5.join([file[f"both/{name}"] for name in file["both"]])[:]]),
+    "joined texts": lambda file: list(set(h5.join([file["texts"], file["texts"]])[:])),
 }
 
 
@@ -213,6 +224,8 @@ def test_a_file_that_grows_all_the_time(tmp_path, is_swmr, stays_open):
                 rows = file["log/rows"]
                 last = rows[-20:]
                 assert last.eq(torch.arange(len(rows) - 20, len(rows))[:, None]).all()
+                batch = h5.Samples(one=rows, other=rows, window=3)[[900, 5, 40]]
+                assert all(found[:, 0, 0].tolist() == [900, 5, 40] for found in batch.values())
                 log = file["log"].load()
                 for name, found in log.items():
                     if name == "names":

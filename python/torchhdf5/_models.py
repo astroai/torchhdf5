@@ -2,7 +2,7 @@
 
 import json
 
-from ._native import Dataset, File
+from ._native import Dataset, File, _steadily
 from ._whole import NOTES, read_all, save
 
 # Weights that do not go right into the model take no more bytes than this next to it, apart from larger ones.
@@ -32,7 +32,7 @@ def load_model(model, path, *, group=None, strict=True, threads=None, **options)
     ties = tied(torch, model)
     place = (group or "").strip("/")
     with File(path, **options) as file:
-        names, found = file._steady(lambda: weights(torch, file, place, state, threads))
+        names, found = _steadily([file], lambda: weights(torch, file, place, state, threads))
     # The model has these numbers already, so PyTorch does nothing with them but look at their names.
     found.update((name, state[name]) for name in names if name not in found)
     is_empty = any(isinstance(own, torch.Tensor) and own.is_meta for own in state.values())

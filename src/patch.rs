@@ -183,7 +183,9 @@ pub struct Grid<'a> {
 }
 
 impl<'a> Grid<'a> {
+    /// The request is for one box, see [`apart`](crate::request::apart).
     pub fn new(request: &'a Request, chunk: &'a [u64]) -> Self {
+        assert!(request.starts.is_none(), "a grid is for one box");
         let (cells, parts) = request.axes.iter().zip(chunk).map(|(axis, &chunk)| axis.split(chunk)).unzip();
         Grid { request, chunk, cells, parts }
     }

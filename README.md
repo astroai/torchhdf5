@@ -139,8 +139,8 @@ after so many batches. If your `transform` is slow, let a loader call it in seve
 `DataLoader(samples.batches(64), batch_size=None, num_workers=4)`.
 
 Small samples gain most from it, also without compression, because the `DataLoader` takes each batch apart and puts it
-together again. With four processors, a row of 21 numbers in two datasets takes 0.2 µs, and a window of 16 such rows 0.7.
-The `DataLoader` needs 2.7 µs for each row.
+together again. With four processors, a row of 21 numbers in two datasets takes 0.2 µs, and a window of 16 such rows 0.3.
+The `DataLoader` needs 2.9 µs for each row.
 
 ## If you know h5py
 

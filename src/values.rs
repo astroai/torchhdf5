@@ -102,14 +102,15 @@ impl Dataset {
         if let Some(joined) = self.joined()
             && asks.iter().any(|ask| !matches!(columns.get(ask.column), Some(Column { item: Item::Number(_), .. })))
         {
-            return joined.load(self, requests, shape, asks, threads);
+            let load = || joined.load(self, requests, shape, asks, threads);
+            return self.look_by(load, steady::print);
         }
         let at = self.begins_at(requests);
         let store = &self.file.store;
         let load =
             || load(store, columns, asks, shape, at, threads, |canvases| self.read(requests, asks, canvases, threads));
         // Texts and lists are somewhere else in the file than what leads to them.
-        if self.joined().is_some() { load() } else { store.look(load) }
+        self.look_by(load, steady::print)
     }
 
     /// Reads all of it.
@@ -463,8 +464,7 @@ fn resolve(store: &Store, item: &Item, size: usize, data: &[u8]) -> Result<Value
                     (1, None) => Ok(None),
                     // The heap has the address of the dataset, and which part of it is meant.
                     (1, Some(heap)) => {
-                        let heap = heaps.get(store, heap)?;
-                        let mut region = Cursor::new(heap.get(cursor.u32()?)?);
+                        let mut region = Cursor::new(heaps.object(store, heap, cursor.u32()?)?);
                         let address = region.address(store.sizes)?;
                         let region = Some(region.rest().into());
                         Ok(address.map(|address| Pointer { address, region }))
@@ -568,8 +568,7 @@ fn follow(store: &Store, heaps: &mut GlobalHeaps, slot: &[u8], size: usize, out:
     let count = cursor.u32()? as usize;
     let (heap, index) = (cursor.address(store.sizes)?, cursor.u32()?);
     let (Some(heap @ 1..), 1..) = (heap, count) else { return Ok(()) };
-    let heap = heaps.get(store, heap)?;
-    let object = heap.get(index)?;
+    let object = heaps.object(store, heap, index)?;
     match count.checked_mul(size).and_then(|len| object.get(..len)) {
         Some(bytes) => append(out, bytes),
         None => damaged("a list is longer than its place in the heap"),

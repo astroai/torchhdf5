@@ -22,9 +22,9 @@ use crate::layout::Layout;
 use crate::look::share;
 use crate::object::{Header, kind};
 use crate::read::{Elements, Race, Storage, Where, first, print, read};
-use crate::request::{Axis, Request};
+use crate::request::{Axis, Request, apart};
 use crate::space::Space;
-use crate::store::Place;
+use crate::store::{Place, Store};
 use crate::sure::until_sure;
 use crate::virtuals::{Mapping, Selection, are_apart};
 
@@ -475,17 +475,15 @@ impl Dataset {
         canvases: &[Canvas<'_>],
         threads: Option<usize>,
     ) -> Result<()> {
-        if let Some(joined) = self.joined() {
-            let read =
-                |dataset: &Dataset, wanted: &[Request], threads| dataset.read(wanted, asks, canvases, Some(threads));
-            return joined.each(self, requests, threads, read);
-        }
         let mut wants = vec![];
         for ask in asks {
             let Some(column) = self.about.columns.get(ask.column) else { return argument("there is no such column") };
             wants.push(Want::new(column, ask.dtype)?);
         }
         let read = |now: &Dataset| match &now.about.outside {
+            Outside::Joined(joined) => joined.each(now, requests, threads, |dataset, wanted, threads| {
+                dataset.read(wanted, asks, canvases, Some(threads))
+            }),
             Outside::Mappings(mappings) => now.gather(mappings, requests, asks, &wants, canvases, threads),
             _ => now.read_wants(requests, &wants, canvases, threads),
         };
@@ -495,7 +493,21 @@ impl Dataset {
     /// Calls `read` with the dataset as the file has it now, see [`Store::look`](crate::store::Store::look). `print` makes
     /// a number of what it has read.
     fn look(&self, read: impl Fn(&Dataset) -> Result<()>, print: impl Fn() -> u64) -> Result<()> {
-        self.file.store.look_by(|| read(&*self.now()?), |()| print())
+        self.look_by(|| read(&*self.now()?), |()| print())
+    }
+
+    /// The same for any answer.
+    pub(crate) fn look_by<T>(&self, work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> u64) -> Result<T> {
+        match self.joined() {
+            Some(joined) => Store::look_at_all(&joined.stores(), work, print),
+            None => self.file.store.look_by(work, print),
+        }
+    }
+
+    /// The files of which an answer has to be of one version.
+    #[cfg_attr(not(feature = "python"), expect(dead_code, reason = "only samples have several datasets"))]
+    pub(crate) fn stores(&self) -> Vec<&Store> {
+        self.joined().map_or_else(|| vec![&self.file.store], Joined::stores)
     }
 
     /// Reads pairs of whole numbers as complex numbers of this type.
@@ -506,11 +518,6 @@ impl Dataset {
         canvas: &Canvas<'_>,
         threads: Option<usize>,
     ) -> Result<()> {
-        if let Some(joined) = self.joined() {
-            return joined.each(self, requests, threads, |dataset, wanted, threads| {
-                dataset.read_pairs(wanted, dtype, canvas, Some(threads))
-            });
-        }
         let part = match dtype {
             DType::Complex64 => DType::Float32,
             DType::Complex128 => DType::Float64,
@@ -519,7 +526,12 @@ impl Dataset {
         let Some(column) = pairs(&self.about.datatype) else { return argument("these are no pairs of whole numbers") };
         let want = Want::new(&column, Some(part))?;
         let (wants, canvases) = (from_ref(&want), from_ref(canvas));
-        let read = |now: &Dataset| now.read_wants(requests, wants, canvases, threads);
+        let read = |now: &Dataset| match &now.about.outside {
+            Outside::Joined(joined) => joined.each(now, requests, threads, |dataset, wanted, threads| {
+                dataset.read_pairs(wanted, dtype, canvas, Some(threads))
+            }),
+            _ => now.read_wants(requests, wants, canvases, threads),
+        };
         self.look(read, || print(self.about.shape(), requests, wants, canvases))
     }
 
@@ -651,6 +663,7 @@ impl Dataset {
         canvases: &[Canvas<'_>],
         threads: Option<usize>,
     ) -> Result<()> {
+        let requests = &apart(requests)[..];
         // Which parts of the other datasets are needed.
         let is_needed = |mapping: &&Mapping| {
             mapping.here != Selection::Nothing && requests.iter().any(|request| mapping.touches(request))

@@ -68,8 +68,14 @@ impl Flow {
             return Ok(None);
         };
         let size = Want::new(column, ask.dtype)?.size;
-        let is_inside = request.axes.iter().zip(about.shape()).all(|(axis, &length)| axis.is_inside(length));
-        if store.is_waiting() || request.count() == 0 || size == 0 || size > most || !is_inside {
+        let is_inside = request.is_inside(about.shape());
+        if store.is_waiting()
+            || request.count() == 0
+            || request.starts.is_some()
+            || size == 0
+            || size > most
+            || !is_inside
+        {
             return Ok(None);
         }
         let flow = |dataset, axes, row, reads, lengths| Flow {

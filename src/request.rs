@@ -93,7 +93,7 @@ impl Axis {
     }
 }
 
-/// A box of a dataset.
+/// A box of a dataset, or many boxes of the same shape that begin at different places of the first axis.
 ///
 /// The output has its first element at `base`, and the next one along each axis `steps` elements further on. Boxes that
 /// are read at the same time have no place of the output in common.
@@ -102,6 +102,9 @@ pub struct Request {
     pub(crate) axes: Vec<Axis>,
     pub(crate) base: usize,
     pub(crate) steps: Vec<usize>,
+    /// If there are many, each is `axes` so many elements further on, and so many boxes are before it in the output. They
+    /// are in the order of the dataset, and can have elements in common.
+    pub(crate) starts: Option<Vec<(u64, usize)>>,
 }
 
 impl Request {
@@ -111,15 +114,72 @@ impl Request {
         for axis in (1..axes.len()).rev() {
             steps[axis - 1] = steps[axis] * axes[axis].count();
         }
-        Request { axes, base: 0, steps }
+        Request { axes, base: 0, steps, starts: None }
+    }
+
+    /// So many rows from each of these places on, one piece after the other. On the other axes, all of them want the same.
+    /// For very many pieces, this takes much less memory and time than a request for each.
+    pub fn of_pieces(starts: Vec<u64>, rows: usize, inner: Vec<Axis>) -> Self {
+        let mut starts: Vec<(u64, usize)> = starts.into_iter().zip(0..).collect();
+        if !starts.is_sorted() {
+            starts.sort_unstable();
+        }
+        let mut axes = inner;
+        axes.insert(0, Axis::Range { start: 0, step: 1, count: rows });
+        Request { starts: Some(starts), ..Request::new(axes) }
     }
 
     pub fn count(&self) -> usize {
+        self.of_each() * self.starts.as_ref().map_or(1, Vec::len)
+    }
+
+    /// The elements of each box.
+    fn of_each(&self) -> usize {
         self.axes.iter().map(Axis::count).product()
     }
 
-    /// Its elements as one row, if they are next to each other in an array of this shape, and in the output as well.
-    pub(crate) fn only_row(&self, shape: &[u64]) -> Option<Row> {
+    pub(crate) fn is_inside(&self, shape: &[u64]) -> bool {
+        let last = match &self.starts {
+            None => 0,
+            Some(starts) => match starts.last() {
+                None => return true,
+                Some(last) => last.0,
+            },
+        };
+        let lengths = shape.iter().enumerate().map(|(axis, &length)| match axis {
+            0 => length.checked_sub(last),
+            _ => Some(length),
+        });
+        self.axes.iter().zip(lengths).all(|(axis, length)| length.is_some_and(|length| axis.is_inside(length)))
+    }
+
+    /// The box that begins there, if there are many.
+    pub(crate) fn piece(&self, (start, place): (u64, usize)) -> Request {
+        let mut axes = self.axes.clone();
+        if let Some(Axis::Range { start: first, .. }) = axes.first_mut() {
+            *first += start;
+        }
+        Request { axes, base: self.base + place * self.of_each(), steps: self.steps.clone(), starts: None }
+    }
+
+    /// Adds each box as a row, if its elements are next to each other in an array of this shape, and in the output as well.
+    pub(crate) fn rows(&self, shape: &[u64], rows: &mut Vec<Row>) -> bool {
+        let Some(row) = self.only_row(shape) else { return false };
+        let Some(starts) = &self.starts else {
+            rows.push(row);
+            return true;
+        };
+        let inner = shape[1..].iter().product::<u64>() as usize;
+        rows.extend(starts.iter().map(|&(start, place)| Row {
+            from: row.from + start as usize * inner,
+            to: row.to + place * row.count,
+            ..row
+        }));
+        true
+    }
+
+    /// The first box as a row.
+    fn only_row(&self, shape: &[u64]) -> Option<Row> {
         let (mut from, mut run, mut inner) = (0, 1, 1);
         for ((axis, &length), &to) in self.axes.iter().zip(shape).zip(&self.steps).rev() {
             let &Axis::Range { start, step, count } = axis else { return None };
@@ -136,6 +196,21 @@ impl Request {
     }
 }
 
+/// The same boxes, with a request for each.
+pub fn apart(requests: &[Request]) -> Cow<'_, [Request]> {
+    if requests.iter().all(|request| request.starts.is_none()) {
+        return Cow::Borrowed(requests);
+    }
+    let mut boxes = vec![];
+    for request in requests {
+        match &request.starts {
+            None => boxes.push(request.clone()),
+            Some(starts) => boxes.extend(starts.iter().map(|&start| request.piece(start))),
+        }
+    }
+    Cow::Owned(boxes)
+}
+
 /// Puts boxes one after the other into the output, which has room for so many elements.
 pub fn in_a_row(requests: &[Request], room: usize) -> Result<Cow<'_, [Request]>> {
     let mut all = 0usize;
@@ -144,7 +219,8 @@ pub fn in_a_row(requests: &[Request], room: usize) -> Result<Cow<'_, [Request]>>
         if request.base != all {
             placed.to_mut()[i].base = all;
         }
-        let count = request.axes.iter().try_fold(1usize, |count, axis| count.checked_mul(axis.count()));
+        let boxes = request.starts.as_ref().map_or(1, Vec::len);
+        let count = request.axes.iter().try_fold(boxes, |count, axis| count.checked_mul(axis.count()));
         all = count.and_then(|count| all.checked_add(count)).unwrap_or(usize::MAX);
     }
     if all != room {

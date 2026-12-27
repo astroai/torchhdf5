@@ -15,7 +15,8 @@ use crate::dataset::{Ask, Dataset};
 use crate::error::{Result, argument, unsupported};
 use crate::file::{File, Object, Options};
 use crate::look::share;
-use crate::request::{Axis, List, Request};
+use crate::request::{Axis, List, Request, apart};
+use crate::store::Store;
 use crate::values::{Part, Texts, Values};
 
 /// So many files stay open for one of these. Many systems allow no more than 256 for a process.
@@ -41,6 +42,8 @@ pub(crate) struct Joined {
     chunks: Vec<Option<Vec<u64>>>,
     /// Those that were opened last.
     open: Lock<Vec<(usize, Dataset)>>,
+    /// The files of those that were open already.
+    files: Vec<Arc<File>>,
 }
 
 impl Piece {
@@ -120,6 +123,11 @@ impl Joined {
     pub(crate) fn new(pieces: Vec<Piece>) -> Result<(Self, Dataset)> {
         let Some(first) = pieces.first() else { return argument("there are no datasets to join") };
         let first = first.open()?;
+        let files = pieces.iter().filter_map(|piece| match piece {
+            Piece::Open(dataset) => Some((Arc::as_ptr(&dataset.file), dataset.file.clone())),
+            Piece::Closed { .. } => None,
+        });
+        let files = files.collect::<BTreeMap<_, _>>().into_values().collect();
         // An open file for each would be too many, so only the length stays.
         let open = Lock::new(vec![]);
         let known = for_files(pieces.len(), |i| {
@@ -142,7 +150,12 @@ impl Joined {
             all = all.saturating_add(length);
             all
         });
-        Ok((Self { ends: ends.collect(), pieces, chunks, open }, first))
+        Ok((Self { ends: ends.collect(), pieces, chunks, open, files }, first))
+    }
+
+    /// The files of which an answer has to be of one version. Any other has only one of the datasets, which looks at it.
+    pub(crate) fn stores(&self) -> Vec<&Store> {
+        self.files.iter().map(|file| &file.store).collect()
     }
 
     /// The shape of the chunks, if all of them have the same.
@@ -205,7 +218,14 @@ impl Joined {
         let mut parts: BTreeMap<usize, Vec<Request>> = BTreeMap::new();
         for request in requests {
             let Some(axis) = request.axes.first() else { continue };
+            if request.count() == 0 {
+                continue;
+            }
             let mut at = 0;
+            if let Some(starts) = &request.starts {
+                self.split_pieces(request, starts, &mut parts);
+                continue;
+            }
             while at < axis.count() {
                 let element = match axis {
                     Axis::Range { start, step, .. } => start + at as u64 * step,
@@ -232,6 +252,29 @@ impl Joined {
             }
         }
         parts
+    }
+
+    /// The same for a request with many boxes.
+    fn split_pieces(&self, all: &Request, starts: &[(u64, usize)], parts: &mut BTreeMap<usize, Vec<Request>>) {
+        let length = all.axes[0].count() as u64;
+        let mut next = 0;
+        while let Some(&piece) = starts.get(next) {
+            let i = self.ends.partition_point(|&end| end <= piece.0);
+            let (first, end) = (self.start(i), self.ends[i]);
+            let count = starts[next..].partition_point(|piece| piece.0 + length <= end);
+            if count == 0 {
+                // It goes on in the next dataset.
+                for (i, mut part) in self.split(&[all.piece(piece)]) {
+                    parts.entry(i).or_default().append(&mut part);
+                }
+                next += 1;
+                continue;
+            }
+            let here = starts[next..next + count].iter().map(|&(start, place)| (start - first, place)).collect();
+            let (axes, steps) = (all.axes.clone(), all.steps.clone());
+            parts.entry(i).or_default().push(Request { axes, base: all.base, steps, starts: Some(here) });
+            next += count;
+        }
     }
 
     /// Calls `read` with each dataset of which something is wanted, that part of it, and how many threads it can have.
@@ -267,6 +310,7 @@ impl Joined {
         asks: &[Ask],
         threads: Option<usize>,
     ) -> Result<Vec<Part>> {
+        let requests = &apart(requests)[..];
         let found = Lock::new(vec![]);
         self.each(like, requests, threads, |dataset, wanted, threads| {
             let places: Vec<usize> = wanted.iter().flat_map(places).collect();

@@ -11,6 +11,8 @@ mod encode;
 mod jpegls;
 mod lz;
 mod shuffle;
+#[allow(unsafe_code)]
+mod squares;
 mod vbz;
 #[allow(unsafe_code)]
 pub mod wide;

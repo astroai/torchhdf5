@@ -4,7 +4,7 @@ import os
 from collections.abc import Mapping
 from itertools import accumulate
 
-from ._native import Dataset, Group, _load_files, _Windows, join
+from ._native import Dataset, Group, _load_files, _steadily, _Windows, join
 from ._ragged import Ragged
 
 
@@ -70,7 +70,10 @@ class Samples:
         return samples if self.transform is None else [self.transform(sample) for sample in samples]
 
     def _read(self, i):
-        """One sample, or several as a batch, before anything transforms them."""
+        """One sample, or several as a batch, before anything transforms them. All of it is of one version of each file."""
+        return _steadily(list(self.datasets.values()), lambda: self._read_each(i))
+
+    def _read_each(self, i):
         types = {name: self.dtypes.get(name) for name in self.datasets}
         if self.windows is None:
             return {name: dataset.read(i, dtype=types[name]) for name, dataset in self.datasets.items()}

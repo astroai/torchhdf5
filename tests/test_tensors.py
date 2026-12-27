@@ -282,6 +282,12 @@ def test_many_pieces_of_a_table(tmp_path, threads):
         file["narrow"] = values[:, 0]
     values = values.astype("i2")
     file, dice = h5.File(tmp_path / "file.h5"), np.random.default_rng(1)
+    with pytest.raises(IndexError, match="a box from 29990 on with the length 11 leaves axis 0"):
+        file["flat"].crops([3, 29_990], (11,))
+    with pytest.raises(IndexError, match="a box from -1 on"):
+        file["flat"].crops([-1], (11,))
+    assert file["flat"].crops([3, 30_000], (0,)).shape == (2, 0, 7)
+    assert file["flat"].crops(torch.tensor([], dtype=torch.int64), (4,)).shape == (0, 4, 7)
     for length in (1, 16, 3000):
         starts = dice.integers(0, len(values) - length + 1, 100_000 // length)
         for name in file:
@@ -291,6 +297,11 @@ def test_many_pieces_of_a_table(tmp_path, threads):
                 assert np.array_equal(file[name].crops(given, (length,), threads=threads), expected)
             found = file[name].crops(starts, (length,), dtype="float32", threads=threads)
             assert found.dtype == torch.float32 and np.array_equal(found, expected)
+        for name in "flat", "packed":
+            parts = h5.join([file[name], file["flat"], file["chunks"]])
+            across = np.concatenate([starts[:50] + len(values), 2 * len(values) - np.arange(1, min(length, 40) + 1)])
+            expected = [np.concatenate([values] * 3)[start : start + length] for start in across]
+            assert np.array_equal(parts.crops(across, (length,), threads=threads), expected)
         rows = np.stack([values[start : start + length, 2:6] for start in starts])
         both = np.stack([starts, np.full(len(starts), 2)], 1)
         assert np.array_equal(file["flat"].crops(both, (length, 4), threads=threads), rows)
@@ -699,8 +710,10 @@ def test_lists_of_all_lengths(tmp_path, kind):
             ragged = file["x"].read(threads=threads)
             assert len(ragged) == len(lists)
             assert all(np.array_equal(ours.numpy(), numbers) for ours, numbers in zip(ragged, lists, strict=True))
-        some = file["x"][torch.tensor([6, 2, 1500, 0])]
-        assert all(np.array_equal(ours.numpy(), lists[i]) for ours, i in zip(some, (6, 2, 1500, 0), strict=True))
+        # Whatever the order is, and with holes between them.
+        for some in ([6, 2, 1500, 0], dice.permutation(len(lists)), np.arange(0, len(lists), 40)):
+            found = file["x"][torch.as_tensor(some)]
+            assert all(np.array_equal(ours.numpy(), lists[i]) for ours, i in zip(found, some, strict=True))
 
 
 @pytest.mark.parametrize("threads", [1, 4])

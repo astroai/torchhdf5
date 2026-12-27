@@ -46,7 +46,7 @@ server.serve_forever()
 
 # Each case is a process of its own, because it can hang.
 CASE = """
-import gc, os, sys
+import faulthandler, gc, os, signal, sys
 import fsspec.implementations.http
 import torch, torchhdf5 as h5
 from torch.utils.data import DataLoader
@@ -54,9 +54,18 @@ from torch.utils.data import DataLoader
 # After a fork, PyTorch hangs with more.
 torch.set_num_threads(1)
 
+# If a process waits without end, it says where and ends. A new process has no alarm from the old one.
+def wait_no_longer_than(seconds):
+    if hasattr(signal, "alarm"):
+        faulthandler.register(signal.SIGALRM, chain=True)
+        signal.alarm(seconds)
+
+wait_no_longer_than(35)
+
 def ask(work):
     if child := os.fork():
         return os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+    wait_no_longer_than(30)
     code = 1
     try:
         code = 0 if work() else 2

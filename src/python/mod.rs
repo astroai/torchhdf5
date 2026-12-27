@@ -48,6 +48,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_join, module)?)?;
     module.add_function(wrap_pyfunction!(_load_files, module)?)?;
     module.add_function(wrap_pyfunction!(_shuffle, module)?)?;
+    module.add_function(wrap_pyfunction!(_steadily, module)?)?;
     module.add_function(wrap_pyfunction!(_open, module)?)
 }
 
@@ -256,6 +257,55 @@ fn _shuffle(py: Python<'_>, numbers: PyBuffer<i64>, seed: u64) -> PyResult<()> {
     numbers.copy_from_slice(py, &mixed)
 }
 
+/// The answer of `work`, which reads several of these groups and datasets. All of it is of one version of each file: if
+/// another program writes to one of them meanwhile, `work` is called again.
+#[pyfunction]
+fn _steadily(py: Python<'_>, sources: Vec<Bound<'_, PyAny>>, work: Py<PyAny>) -> PyResult<Py<PyAny>> {
+    let mut stores = vec![];
+    for source in &sources {
+        if let Ok(dataset) = source.cast::<PyDataset>() {
+            stores.extend(dataset.get().dataset.stores());
+        } else if let Ok(group) = source.cast::<PyGroup>() {
+            stores.push(&group.get().group.file.store);
+        }
+    }
+    let mut tries = 0;
+    let work = || {
+        tries += 1;
+        Ok((tries, Python::attach(|py| work.call0(py))))
+    };
+    // What cannot be compared counts as another answer each time.
+    let print = |(tries, made): &(u64, PyResult<Py<PyAny>>)| {
+        let made = made.as_ref().ok();
+        made.and_then(|made| Python::attach(|py| print_of(made.bind(py)))).unwrap_or(*tries)
+    };
+    py.detach(|| Store::look_at_all(&stores, work, print))?.1
+}
+
+/// A number for some values that two different ones hardly ever share. None for all that is not in memory, or that comes
+/// from no file.
+fn print_of(made: &Bound<'_, PyAny>) -> Option<u64> {
+    if let Ok(dict) = made.cast::<PyDict>() {
+        return print_of(dict.items().as_any());
+    }
+    if let Ok(items) = made.cast::<PyList>() {
+        let prints: Option<Vec<u64>> = items.iter().map(|item| print_of(&item)).collect();
+        return Some(steady::print(&prints?));
+    }
+    if let Ok(items) = made.cast::<PyTuple>() {
+        return print_of(items.to_list().as_any());
+    }
+    if let Ok(text) = made.cast::<PyString>() {
+        return Some(steady::print(text.to_str().ok()?));
+    }
+    if let Ok(view) = View::of(made) {
+        return Some(steady::print(&(view.shape(), view.bytes().ok()?)));
+    }
+    // Lists of different lengths.
+    let part = |name| print_of(&made.getattr(name).ok()?);
+    Some(steady::print(&[part("values")?, part("offsets")?]))
+}
+
 /// How a file was opened, for another process.
 type Choices = (bool, u8, bool, bool);
 /// The library and the device of its tensors.
@@ -452,19 +502,6 @@ impl PyGroup {
                 Ok(whole[0].clone().cast_into()?)
             }
         }
-    }
-
-    /// The answer of `work`, which reads several things of this file. All of them are of one version of it: if another
-    /// program writes to the file meanwhile, `work` is called again.
-    fn _steady(&self, py: Python<'_>, work: Py<PyAny>) -> PyResult<Py<PyAny>> {
-        let mut tries = 0;
-        let work = || {
-            tries += 1;
-            Ok((tries, Python::attach(|py| work.call0(py))))
-        };
-        // Nobody can compare the answers here, so each of them counts as another one.
-        let look = || self.home.file.store.look_by(work, |(tries, _)| *tries);
-        py.detach(look)?.1
     }
 
     /// The same group, with tensors on another device.

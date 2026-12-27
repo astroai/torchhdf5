@@ -1,18 +1,35 @@
 //! Codecs that copy what came before.
 
+use crate::wide::{Work, pick, run};
 use crate::{Result, damaged};
 
 /// One block of lz4, without the head of a file. The decoder of `lz4_flex` copies single bytes where numbers of 2 to
 /// 8 bytes repeat, as weights and masks do all the time. This one is up to 20 times as fast there, and takes short
 /// lengths as that one does.
 pub fn lz4(packed: &[u8], out: &mut [u8]) -> Result<usize> {
-    match unpack(packed, out) {
+    let mut answer = None;
+    run(Lz4 { packed, out, answer: &mut answer });
+    match answer {
         Some(n) => Ok(n),
         None => damaged("a chunk is not what lz4 writes, or longer than it should be"),
     }
 }
 
-/// None means that bytes are missing, or that there is no room for them.
+/// The answer of `unpack` is None if bytes are missing, or if there is no room for them.
+struct Lz4<'a> {
+    packed: &'a [u8],
+    out: &'a mut [u8],
+    answer: &'a mut Option<usize>,
+}
+
+impl Work for Lz4<'_> {
+    #[inline(always)]
+    fn run(self) {
+        *self.answer = unpack(self.packed, self.out);
+    }
+}
+
+#[inline(always)]
 fn unpack(packed: &[u8], out: &mut [u8]) -> Option<usize> {
     /// The first 4 bits of a head say how many bytes come as they are, and the others how many are a copy. Both go on
     /// behind the head if they have this value.
@@ -22,24 +39,16 @@ fn unpack(packed: &[u8], out: &mut [u8]) -> Option<usize> {
         let (&head, after) = rest.split_first()?;
         rest = after;
         let (plain, copied) = (head >> 4, head & 15);
-        // Mostly both are short. Then more bytes are taken than there are, and what comes next overwrites them.
-        if plain < LONG && copied < LONG && rest.len() >= 18 && out.len() - to >= 34 {
-            let (plain, copied) = (usize::from(plain), usize::from(copied) + 4);
+        // Mostly few bytes come as they are. Then more are taken than there are, and what comes next overwrites them.
+        if plain < LONG && rest.len() >= 18 && out.len() - to >= 16 {
+            let plain = usize::from(plain);
             let near: &[u8; 16] = rest.first_chunk()?;
             *out[to..].first_chunk_mut()? = *near;
             to += plain;
             rest = &rest[plain + 2..];
-            let distance = usize::from(u16::from_le_bytes([near[plain], near[plain + 1]]));
-            if distance < copied {
-                to = repeat(out, to, distance, copied)?;
-                continue;
-            }
-            let from = to.checked_sub(distance)?;
-            out[..to + 16].copy_within(from..from + 16, to);
-            if copied > 16 {
-                copy_two(out, from + 16, to + 16);
-            }
-            to += copied;
+            let distance = u16::from_le_bytes([near[plain], near[plain + 1]]);
+            let copied = if copied < LONG { copied.into() } else { length(copied, &mut rest)? };
+            to = repeat(out, to, distance.into(), copied + 4)?;
             continue;
         }
         let plain = length(plain, &mut rest)?;
@@ -66,13 +75,6 @@ fn length(first: u8, rest: &mut &[u8]) -> Option<usize> {
         n += usize::from(last);
     }
     Some(n)
-}
-
-/// Few copies are that long, and the others are quicker without this.
-#[cold]
-#[inline(never)]
-fn copy_two(out: &mut [u8], from: usize, to: usize) {
-    out.copy_within(from..from + 2, to);
 }
 
 /// The codec that h5py brings along.
@@ -115,30 +117,57 @@ pub fn lzf(packed: &[u8], out: &mut [u8]) -> Result<usize> {
 /// Longer copies have time to look for the quickest way.
 const SHORT: usize = 128;
 
+/// For each distance: which bytes from there on are the next 16. If it is short, some of them come again and again.
+const AGAIN: [[u8; 16]; 17] = {
+    let mut orders = [[0; 16]; 17];
+    let mut distance = 1;
+    while distance <= 16 {
+        let mut i = 0;
+        while i < 16 {
+            orders[distance][i] = (i % distance) as u8;
+            i += 1;
+        }
+        distance += 1;
+    }
+    orders
+};
+
+/// For the same distances: a longer one with the same bytes, so that 16 of them do not overlap.
+const LONGER: [u8; 17] = [0, 16, 16, 18, 16, 20, 18, 21, 16, 18, 20, 22, 24, 26, 28, 30, 16];
+
 /// Copies `n` bytes from `distance` bytes before, which can be bytes that this copy has just written. The answer is
-/// where the next byte goes. None means that the bytes are not there.
+/// where the next byte goes. None means that the bytes are not there. This is quick inside of [`run`].
 #[inline(always)]
 pub fn repeat(out: &mut [u8], to: usize, distance: usize, n: usize) -> Option<usize> {
     let from = to.checked_sub(distance).filter(|_| distance > 0)?;
     let end = to.checked_add(n).filter(|&end| end <= out.len())?;
-    if distance >= 16 && n <= SHORT && end + 16 <= out.len() {
+    let mut done = 0;
+    let mut distance = distance;
+    if end + 16 <= out.len() {
         // A few bytes too many do not matter, because the next copy overwrites them.
-        let mut done = 0;
-        while done < n {
-            out.copy_within(from + done..from + done + 16, to + done);
-            done += 16;
+        let next = pick(*out[from..].first_chunk()?, &AGAIN[distance.min(16)]);
+        *out[to..].first_chunk_mut()? = next;
+        if n <= 16 {
+            return Some(end);
         }
-    } else if distance == 1 {
-        let byte = out[from];
-        out[to..end].fill(byte);
-    } else {
-        // What is there already gets longer with each copy.
-        let mut done = 0;
-        while done < n {
-            let part = (n - done).min(distance + done);
-            out.copy_within(from..from + part, to + done);
-            done += part;
+        distance = distance.max(LONGER[distance.min(16)].into());
+        done = 16;
+        if n <= SHORT {
+            while done < n {
+                let from = to + done - distance;
+                out.copy_within(from..from + 16, to + done);
+                done += 16;
+            }
+            return Some(end);
         }
+    }
+    // What is there already gets longer with each copy.
+    let (first, mut there) = (to + done - distance, distance);
+    while done < n {
+        let part = (n - done).min(there);
+        out.copy_within(first..first + part, to + done);
+        done += part;
+        there += part;
     }
     Some(end)
 }
@@ -150,8 +179,8 @@ mod tests {
     #[test]
     fn copies_can_overlap() {
         for distance in 1..40 {
-            for n in 0..70 {
-                let mut out: Vec<u8> = (0..150).collect();
+            for n in (0..70).chain([127, 128, 129, 200, 206, 207, 208, 215]) {
+                let mut out: Vec<u8> = (0..=255).collect();
                 let mut slow = out.clone();
                 assert_eq!(repeat(&mut out, 40, distance, n), Some(40 + n));
                 for i in 40..40 + n {

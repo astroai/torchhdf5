@@ -5,6 +5,7 @@ mod direct;
 mod gzip;
 mod shown;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fs;
 use std::ops::Range;
@@ -25,7 +26,7 @@ use crate::index::{Cells, Place, find};
 use crate::layout::Chunks;
 use crate::near::{Ahead, Fetched};
 use crate::patch::{Grid, Patch, Pieces, Row};
-use crate::request::Request;
+use crate::request::{Request, apart};
 use crate::store::{Place as From, Remote, Store};
 use gzip::Plan;
 pub use gzip::Race;
@@ -184,8 +185,11 @@ pub fn read(
     canvases: &[Canvas<'_>],
     threads: Option<usize>,
 ) -> Result<()> {
+    // Only what has no chunks is quicker with pieces as they are.
+    let has_no_chunks = matches!(elements.storage, Storage::Flat(..));
+    let requests = &if has_no_chunks { Cow::Borrowed(requests) } else { apart(requests) }[..];
     for request in requests {
-        if !request.axes.iter().zip(elements.shape).all(|(axis, &length)| axis.is_inside(length)) {
+        if !request.is_inside(elements.shape) {
             return argument("the selection leaves the dataset");
         }
     }
@@ -218,7 +222,7 @@ pub fn read(
 /// A number for what [`read`] has made, which two different results hardly ever share.
 pub fn print(shape: &[u64], requests: &[Request], wants: &[Want], canvases: &[Canvas<'_>]) -> u64 {
     let mut all = 0u64;
-    for request in requests.iter().filter(|request| request.count() > 0) {
+    for request in apart(requests).iter().filter(|request| request.count() > 0) {
         let whole = Grid::new(request, shape);
         let done = whole.patch(0, |_, _| ()).rows(&mut |row| {
             for (want, canvas) in wants.iter().zip(canvases) {
@@ -236,7 +240,11 @@ pub fn print(shape: &[u64], requests: &[Request], wants: &[Want], canvases: &[Ca
 
 /// Where the first wanted element of an array is that lies in the file as it is, counted in elements.
 pub fn first(request: &Request, shape: &[u64]) -> u64 {
-    if request.count() == 0 { 0 } else { Grid::new(request, shape).patch(0, |_, _| ()).from as u64 }
+    if request.count() == 0 || request.starts.is_some() {
+        0
+    } else {
+        Grid::new(request, shape).patch(0, |_, _| ()).from as u64
+    }
 }
 
 struct Job<'a> {
@@ -364,11 +372,16 @@ impl Job<'_> {
 
     /// Data in one piece, which is split here so that several threads can read it.
     fn flat(&self, source: &dyn Source, base: u64, place: Where<'_>, requests: &[&Request]) -> Result<()> {
-        if requests.len() > 1 && !matches!(place, Where::Far(_)) {
-            let rows = requests.iter().map(|request| request.only_row(self.elements.shape));
-            if let Some(rows) = rows.collect() {
+        let has_pieces = requests.iter().any(|request| request.starts.is_some());
+        if (requests.len() > 1 || has_pieces) && !matches!(place, Where::Far(_)) {
+            let mut rows = vec![];
+            if requests.iter().all(|request| request.rows(self.elements.shape, &mut rows)) {
                 return self.spread(source, base, rows);
             }
+        }
+        if has_pieces {
+            let requests: Vec<Request> = requests.iter().map(|&request| request.clone()).collect();
+            return self.flat(source, base, place, &apart(&requests).iter().collect::<Vec<_>>());
         }
         if let (Where::Disk(disk, is_near), [request]) = (place, requests)
             && (direct::flat(self, disk, base, request)? || is_near && shown::flat(self, source, disk, base, request)?)
@@ -445,7 +458,8 @@ impl Job<'_> {
         let size = self.size() as u64;
         let bytes = rows.iter().map(|row| row.count as u64 * size).sum();
         let threads = self.threads.min(bytes as usize / FOR_A_THREAD + rows.len() / 1024 + 1);
-        let at_once = rows.len().div_ceil(threads * 8);
+        // What two threads read may be the same part of the file, so none has less than it takes to read that.
+        let at_once = rows.len().div_ceil(if threads > 1 { threads * 8 } else { 1 });
         let ranges = |number: usize, work: &mut dyn FnMut(Range<u64>)| {
             let start = base + rows[number].from as u64 * size;
             work(start..start + rows[number].count as u64 * size);

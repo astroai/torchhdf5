@@ -1,7 +1,7 @@
 //! Filters that sort the bytes or the bits of numbers, so that similar ones are next to each other.
 
 use crate::wide::{Work, run};
-use crate::{Buffer, Result, damaged};
+use crate::{Buffer, Result, damaged, squares};
 
 /// So many numbers are put together at once. Their bytes fit into the registers and the nearest cache.
 const AT_ONCE: usize = 64;
@@ -21,10 +21,15 @@ pub fn unshuffle(size: usize, sorted: &[u8], out: &mut [u8]) -> Result<usize> {
     match size {
         2 => run(Two { sorted, out }),
         4 => run(Four { sorted, out }),
-        8 => run(Eight { sorted, out }),
+        8 => unshuffle_8(sorted, out),
         _ => gather(size, sorted, out),
     }
     Ok(whole + rest.len())
+}
+
+/// Numbers of 8 bytes.
+pub fn unshuffle_8(sorted: &[u8], out: &mut [u8]) {
+    run(Eight { sorted, out });
 }
 
 /// Any size, one plane of bytes after the other, in pieces that stay in the cache.
@@ -115,32 +120,13 @@ pub fn bits(size: usize, sorted: &[u8], out: &mut [u8], room: &mut Buffer) -> Re
     if whole == 0 {
         return Ok(rest.len());
     }
-    // Each plane of bytes has 8 rows with one bit of every number. Put next to each other, they are squares of 8 x 8.
+    // Each plane of bytes has 8 rows with one bit of every number.
     let room = room.sized(whole)?;
     for (bytes, rows) in room.chunks_exact_mut(whole / size).zip(sorted.chunks_exact(whole / size)) {
-        run(Eight { sorted: rows, out: bytes });
-        run(Turn(bytes));
+        squares::turn(rows, bytes);
     }
     unshuffle(size, room, out)?;
     Ok(whole + rest.len())
-}
-
-/// Exchanges the rows and the columns in squares of 8 x 8 bits.
-struct Turn<'a>(&'a mut [u8]);
-
-impl Work for Turn<'_> {
-    #[inline(always)]
-    fn run(self) {
-        for square in self.0.as_chunks_mut::<8>().0 {
-            let mut x = u64::from_le_bytes(*square);
-            for (shift, mask) in [(7, 0x00aa_00aa_00aa_00aa), (14, 0x0000_cccc_0000_cccc), (28, 0x0000_0000_f0f0_f0f0)]
-            {
-                let swap = (x ^ x >> shift) & mask;
-                x ^= swap ^ swap << shift;
-            }
-            *square = x.to_le_bytes();
-        }
-    }
 }
 
 #[cfg(test)]

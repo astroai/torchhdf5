@@ -129,6 +129,7 @@ impl Mapping {
     /// What of the other dataset goes to a box of this one. A place that cannot be described without lists of single
     /// elements is not supported.
     pub fn requests(&self, request: &Request, shape: &[u64], source_shape: &[u64]) -> Result<Vec<Request>> {
+        assert!(request.starts.is_none(), "this is for one box");
         let (Some(here), Some(source)) = (self.here.slabs(shape), self.source.slabs(source_shape)) else {
             return Ok(vec![]);
         };
@@ -150,6 +151,7 @@ impl Mapping {
             axes: source.iter().map(|slab| Axis::Range { start: slab.start, step: 1, count: 1 }).collect(),
             base: request.base,
             steps: vec![0; source.len()],
+            starts: None,
         }];
         if source_short.iter().any(|&axis| source[axis].start >= source_shape[axis]) {
             return Ok(vec![]);
