@@ -11,6 +11,7 @@
 """
 
 from ._native import Array, Attributes, Dataset, File, Group, Reference, Writer, keep_unpacked
+from .models import load_model, save_model
 from .ragged import Ragged
 from .samples import Samples
 from .whole import load, save
@@ -27,6 +28,8 @@ __all__ = [
     "Writer",
     "keep_unpacked",
     "load",
+    "load_model",
     "save",
+    "save_model",
 ]
 __version__ = "0.1.0"

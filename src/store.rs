@@ -398,6 +398,11 @@ impl Store {
         matches!(self.place, Place::Far(_)) || is_very_slow()
     }
 
+    /// Another number whenever the file is seen to have changed.
+    pub fn version(&self) -> u64 {
+        self.changes.load(SeqCst)
+    }
+
     fn size(&self) -> u64 {
         self.size.load(SeqCst)
     }

@@ -24,6 +24,8 @@ pub mod kind {
     pub const SYMBOL_TABLE: u16 = 0x11;
     pub const SHARED_TABLE: u16 = 0x0f;
     pub const ATTRIBUTE_INFO: u16 = 0x15;
+    /// How many names an object has, if that is not one.
+    pub const REFERENCE_COUNT: u16 = 0x16;
     pub const CACHE_IMAGE: u16 = 0x18;
 }
 

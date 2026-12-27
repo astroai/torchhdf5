@@ -52,6 +52,8 @@ pub struct Writer {
 }
 
 struct Object {
+    /// How many names it has.
+    names: u32,
     /// Names, and the messages without them.
     attributes: Vec<(String, Vec<u8>)>,
     body: Body,
@@ -76,7 +78,7 @@ enum Storage {
 
 impl Object {
     fn group() -> Self {
-        Self { attributes: vec![], body: Body::Group { links: vec![], places: HashMap::new() } }
+        Self { names: 1, attributes: vec![], body: Body::Group { links: vec![], places: HashMap::new() } }
     }
 }
 
@@ -181,16 +183,33 @@ impl Writer {
         Ok(())
     }
 
+    /// Gives a dataset one more name. Both names lead to the same numbers, which are in the file once.
+    pub fn link(&mut self, path: &str, target: &str) -> Result<()> {
+        let Some(id) = self.find(target)?.filter(|&id| matches!(self.objects[id].body, Body::Dataset(_))) else {
+            return argument(format!("there is no dataset {target} in this file"));
+        };
+        let (group, name) = self.free(path)?;
+        self.objects[id].names += 1;
+        self.name(group, name, id);
+        Ok(())
+    }
+
     /// Completes the file, and gives it its name.
     pub fn finish(mut self) -> Result<()> {
         self.sink.check()?;
-        // What is in a group comes behind it, so its address is known when the group needs it.
+        // What is in a group comes behind it, so its address is known when the group needs it. A dataset can be in groups
+        // that come later too, so all of them are first.
         let mut addresses = vec![0; self.objects.len()];
-        for (id, object) in std::mem::take(&mut self.objects).into_iter().enumerate().rev() {
+        let objects = std::mem::take(&mut self.objects).into_iter().enumerate().rev();
+        let (datasets, groups): (Vec<_>, Vec<_>) = objects.partition(|(_, it)| matches!(it.body, Body::Dataset(_)));
+        for (id, object) in datasets.into_iter().chain(groups) {
             let mut messages = match object.body {
                 Body::Group { links, .. } => self.links(&links, &addresses)?,
                 Body::Dataset(dataset) => self.dataset(*dataset)?,
             };
+            if object.names > 1 {
+                messages.push((kind::REFERENCE_COUNT, Pen(vec![0]).u32(object.names).0));
+            }
             if !object.attributes.is_empty() {
                 let count = object.attributes.len() as u16;
                 messages.push((kind::ATTRIBUTE_INFO, Pen(vec![0, 1]).u16(count).all(&[NOWHERE; 2]).0));
@@ -269,7 +288,7 @@ impl Writer {
             };
             id = match places.get(name) {
                 Some(&next) => next,
-                None => self.link(id, check(name)?, Object::group()),
+                None => self.put(id, check(name)?, Object::group()),
             };
         }
         match self.objects[id].body {
@@ -290,17 +309,21 @@ impl Writer {
     }
 
     fn add(&mut self, group: usize, name: &str, dataset: Dataset) -> usize {
-        self.link(group, name, Object { attributes: vec![], body: Body::Dataset(dataset.into()) })
+        self.put(group, name, Object { names: 1, attributes: vec![], body: Body::Dataset(dataset.into()) })
     }
 
-    fn link(&mut self, group: usize, name: &str, object: Object) -> usize {
+    fn put(&mut self, group: usize, name: &str, object: Object) -> usize {
         let id = self.objects.len();
         self.objects.push(object);
+        self.name(group, name, id);
+        id
+    }
+
+    fn name(&mut self, group: usize, name: &str, id: usize) {
         if let Body::Group { links, places } = &mut self.objects[group].body {
             links.push((name.into(), id));
             places.insert(name.into(), id);
         }
-        id
     }
 
     /// The type and the bytes of elements in the file. Text and lists of any length go there right away.

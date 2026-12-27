@@ -72,6 +72,11 @@ pub fn links(store: &Store, header: &Header) -> Result<Vec<Link>> {
     Ok(links)
 }
 
+/// Whether a search would look at one link after the other, and there are several.
+pub fn is_list(header: &Header) -> bool {
+    header.find(kind::SYMBOL_TABLE).is_none() && header.all(kind::LINK).nth(8).is_some()
+}
+
 /// Whether an object can have links. If it is nothing at all, it was damaged.
 fn is_group(header: &Header) -> Result<bool> {
     let has = |kinds: &[u16]| kinds.iter().any(|&kind| header.find(kind).is_some());

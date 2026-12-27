@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use bolide_base::lock::Lock;
 use bolide_base::slow::{WINDOW, wait_for_all};
 use bolide_base::{Array, DType, pool};
 
@@ -138,41 +139,64 @@ const MOST_AT_ONCE: usize = 256;
 
 /// Reads all of many datasets.
 pub fn load_many(datasets: &[Dataset], threads: Option<usize>) -> Result<Vec<Vec<Part>>> {
+    for_many(datasets, threads, |i, threads| datasets[i].load_whole(Some(threads)))
+}
+
+/// Reads all of many datasets into memory of the caller, one place for each of them.
+pub fn load_many_into(datasets: &[Dataset], places: Vec<(&mut [u8], Ask)>, threads: Option<usize>) -> Result<()> {
+    if places.len() != datasets.len() {
+        return argument("each dataset needs a place");
+    }
+    let (places, asks): (Vec<_>, Vec<_>) = places.into_iter().map(|(place, ask)| (Lock::new(place), ask)).unzip();
+    let read = |i: usize, threads| {
+        let request = whole(datasets[i].about.shape());
+        datasets[i].load_into(&mut places[i].lock(), &[request], asks[i], Some(threads))
+    };
+    for_many(datasets, threads, read).map(drop)
+}
+
+/// Calls `read` with the number of each dataset, and how many threads it can have.
+fn for_many<T: Default + Send>(
+    datasets: &[Dataset],
+    threads: Option<usize>,
+    read: impl Fn(usize, usize) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
     let threads = threads.unwrap_or_else(pool::available).max(1);
-    let mut found: Vec<Vec<Part>> = datasets.iter().map(|_| vec![]).collect();
+    let mut found: Vec<T> = datasets.iter().map(|_| T::default()).collect();
     let (mut small, mut large) = (vec![], vec![]);
-    for (place, dataset) in found.iter_mut().zip(datasets) {
+    for (i, (place, dataset)) in found.iter_mut().zip(datasets).enumerate() {
         let most = if dataset.file.store.is_waiting() { SMALL_AND_SLOW } else { SMALL };
-        if dataset.about.bytes() < most { &mut small } else { &mut large }.push((place, dataset));
+        if dataset.about.bytes() < most { &mut small } else { &mut large }.push((place, dataset, i));
     }
     for some in small.chunks_mut(MOST_AT_ONCE) {
-        some.iter().for_each(|(_, dataset)| dataset.prepare());
+        some.iter().for_each(|(_, dataset, _)| dataset.prepare());
         // Those of one file are next to each other.
         for same in some.chunk_by(|one, next| Arc::ptr_eq(&one.1.file, &next.1.file)) {
-            same[0].1.file.store.bring(same.iter().filter_map(|(_, dataset)| dataset.place()).collect());
+            same[0].1.file.store.bring(same.iter().filter_map(|(_, dataset, _)| dataset.place()).collect());
         }
-        let done = if some.iter().any(|(_, dataset)| dataset.file.store.is_waiting()) {
-            wait_for_all(some.len(), |i| some[i].1.load_whole(Some(1)))
-                .map(|parts| some.iter_mut().zip(parts).for_each(|((place, _), parts)| **place = parts))
+        let done = if some.iter().any(|(_, dataset, _)| dataset.file.store.is_waiting()) {
+            let numbers: Vec<usize> = some.iter().map(|one| one.2).collect();
+            wait_for_all(some.len(), |i| read(numbers[i], 1))
+                .map(|values| some.iter_mut().zip(values).for_each(|((place, ..), value)| **place = value))
         } else {
-            pool::run_each(some.iter_mut().collect(), threads, |(place, dataset)| {
-                **place = dataset.load_whole(Some(1))?;
+            pool::run_each(some.iter_mut().collect(), threads, |(place, _, i)| {
+                **place = read(*i, 1)?;
                 Ok(())
             })
         };
-        some.iter().for_each(|(_, dataset)| dataset.file.store.bring(vec![]));
+        some.iter().for_each(|(_, dataset, _)| dataset.file.store.bring(vec![]));
         done?;
     }
     // The first one that nobody has asked for, and how many bytes were, and were read.
     let (mut next, mut asked, mut done) = (0, 0, 0);
-    let sizes: Vec<u64> = large.iter().map(|(_, dataset)| dataset.about.bytes()).collect();
+    let sizes: Vec<u64> = large.iter().map(|(_, dataset, _)| dataset.about.bytes()).collect();
     for i in 0..large.len() {
         while next < sizes.len() && (next <= i || asked - done < WINDOW) {
             large[next].1.prepare();
             asked += sizes[next];
             next += 1;
         }
-        *large[i].0 = large[i].1.load_whole(Some(threads))?;
+        *large[i].0 = read(large[i].2, threads)?;
         done += sizes[i];
     }
     Ok(found)

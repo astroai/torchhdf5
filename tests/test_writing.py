@@ -127,16 +127,18 @@ def test_plain_values(tmp_path):
         "numbers": [[1, 2], [3, 4]],
         "mixed": [1, 2.5],
         "from numpy": np.array(["one", "zwei"]),
-        "scalars": [np.int64(3), torch.tensor(4)],
+        "scalars": [np.int64(3), np.int64(4)],
+        "tensors": [torch.tensor(3.5), torch.tensor(4.5)],
         "nothing": None,
     }
     h5.save(path, {"data": values}, attrs=values)
     file = h5.File(path)
-    expected = values | {"from numpy": ["one", "zwei"], "scalars": [3, 4]}
-    assert file.attrs.items() == list(expected.items())
+    expected = values | {"from numpy": ["one", "zwei"], "scalars": [3, 4], "tensors": [3.5, 4.5]}
+    assert file.attrs.items()[1:] == list(expected.items())
     for name, value in expected.items():
         read = file["data"][name][...]
         assert (read.tolist() if isinstance(read, torch.Tensor) else read) == value, name
+    assert repr(h5.load(path)["data"]) == repr(expected | {"tensors": values["tensors"]})
     with h5py.File(path) as theirs:
         assert theirs.attrs["text"] == "Größe" and theirs.attrs["texts"].tolist() == ["a", "", "bcd"]
         assert theirs["data/uneven"].asstr()[()].tolist() == values["uneven"]

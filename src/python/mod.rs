@@ -18,7 +18,7 @@ use pyo3::types::{PyBytes, PyDict, PyIterator, PyList, PySlice, PyString, PyTupl
 use crate::columns::Item;
 use crate::error::Error;
 use crate::store::{Place, Remote};
-use crate::values::{Part, Pointer};
+use crate::values::{Part, Pointer, load_many_into};
 use crate::virtuals::boxes;
 use crate::{Ask, Attributes, Dataset, File, Group, Object, Options, Others, Request, Target, load_many};
 use give::{give, plain};
@@ -351,9 +351,20 @@ impl PyGroup {
     }
 
     /// The paths of all groups and datasets below this one, each with its object, and those closer to it first. Links to
-    /// other places are not followed, and an object with several names comes once.
-    fn walk(&self, py: Python<'_>) -> PyResult<Vec<(String, Py<PyAny>)>> {
-        let found = py.detach(|| self.group.walk())?;
+    /// other places are not followed. An object with several names comes once, or with `all_names` once for each name of a
+    /// dataset.
+    #[pyo3(signature = (*, all_names=false))]
+    fn walk(&self, py: Python<'_>, all_names: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        let (mut found, others) = py.detach(|| self.group.walk_all())?;
+        if all_names && !others.is_empty() {
+            let datasets = found.iter().filter_map(|(_, object)| match object {
+                Object::Dataset(dataset) => Some((dataset.about.address, dataset.clone())),
+                _ => None,
+            });
+            let datasets: HashMap<u64, Dataset> = datasets.collect();
+            let others = others.into_iter().filter_map(|(path, address)| Some((path, datasets.get(&address)?.clone())));
+            found.extend(others.map(|(path, dataset)| (path, Object::Dataset(dataset))));
+        }
         let objects = found.into_iter().filter(|(_, object)| !matches!(object, Object::Datatype));
         objects
             .map(|(path, object)| {
@@ -364,45 +375,24 @@ impl PyGroup {
     }
 
     /// Everything that `walk` finds, in memory: a dict for each group, with what `dataset[...]` is for each dataset.
-    /// Many small datasets are read at the same time.
-    #[pyo3(signature = (*, threads=None))]
-    fn load<'py>(&self, py: Python<'py>, threads: Option<usize>) -> PyResult<Bound<'py, PyDict>> {
-        let found = py.detach(|| self.group.walk())?;
-        let datasets: Vec<Dataset> = found
-            .iter()
-            .filter_map(|(_, object)| if let Object::Dataset(dataset) = object { Some(dataset.clone()) } else { None })
-            .collect();
-        let bytes = datasets.iter().map(|dataset| dataset.about.bytes()).fold(0, u64::saturating_add);
-        let threads = threads.or_else(|| give::is_worker(py, bytes as usize).then_some(1));
-        let mut parts = py.detach(|| load_many(&datasets, threads))?.into_iter();
-        let whole = PyDict::new(py);
-        let mut groups = HashMap::from([(String::new(), whole.clone())]);
-        for (path, object) in found {
-            // Only a damaged file has a slash in a name.
-            let (group, name) = match path.rsplit_once('/') {
-                Some((group, name)) if groups.contains_key(group) => (groups[group].clone(), name.to_string()),
-                _ => (whole.clone(), path.clone()),
-            };
-            match object {
-                Object::Datatype => {}
-                Object::Group(_) => {
-                    let dict = PyDict::new(py);
-                    group.set_item(name, &dict)?;
-                    groups.insert(path, dict);
-                }
-                Object::Dataset(dataset) => {
-                    let parts = parts.next().unwrap_or_default();
-                    if dataset.about.space.is_null {
-                        group.set_item(name, py.None())?;
-                        continue;
-                    }
-                    let refer = |pointer| Reference::new(&self.home, &dataset.file, pointer);
-                    let is_one = dataset.about.shape().is_empty();
-                    group.set_item(name, give(py, parts, self.home.library, is_one, &refer)?)?;
-                }
-            }
+    /// Many small datasets are read at the same time. A dataset with several names is the same tensor under each of them.
+    ///
+    /// With a list of paths, only these datasets come, in a dict with the paths. `out` is such a dict with tensors, and
+    /// each dataset is read into its tensor.
+    #[pyo3(signature = (paths=None, *, out=None, threads=None))]
+    fn load<'py>(
+        &self,
+        py: Python<'py>,
+        paths: Option<Vec<String>>,
+        out: Option<Bound<'py, PyDict>>,
+        threads: Option<usize>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        match (paths, out) {
+            (Some(_), Some(_)) => Err(PyTypeError::new_err("out has the paths already")),
+            (Some(paths), None) => self.load_some(py, paths, threads),
+            (None, Some(out)) => self.load_into(py, out, threads),
+            (None, None) => self.load_all(py, threads),
         }
-        Ok(whole)
     }
 
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Again<'py>> {
@@ -421,7 +411,121 @@ impl PyGroup {
     }
 }
 
+/// How many threads read these.
+fn threads_for(py: Python<'_>, datasets: &[Dataset], threads: Option<usize>) -> Option<usize> {
+    let bytes = datasets.iter().map(|dataset| dataset.about.bytes()).fold(0, u64::saturating_add);
+    threads.or_else(|| give::is_worker(py, bytes as usize).then_some(1))
+}
+
 impl PyGroup {
+    fn load_all<'py>(&self, py: Python<'py>, threads: Option<usize>) -> PyResult<Bound<'py, PyDict>> {
+        let (found, others) = py.detach(|| self.group.walk_all())?;
+        let datasets: Vec<Dataset> = found
+            .iter()
+            .filter_map(|(_, object)| if let Object::Dataset(dataset) = object { Some(dataset.clone()) } else { None })
+            .collect();
+        let threads = threads_for(py, &datasets, threads);
+        let mut parts = py.detach(|| load_many(&datasets, threads))?.into_iter();
+        let whole = PyDict::new(py);
+        let mut groups = HashMap::from([(String::new(), whole.clone())]);
+        // Only a damaged file has a slash in a name.
+        let place = |groups: &HashMap<String, Bound<'py, PyDict>>, path: &str| match path.rsplit_once('/') {
+            Some((group, name)) if groups.contains_key(group) => (groups[group].clone(), name.to_string()),
+            _ => (whole.clone(), path.to_string()),
+        };
+        let mut known = HashMap::new();
+        for (path, object) in found {
+            let (group, name) = place(&groups, &path);
+            match object {
+                Object::Datatype => {}
+                Object::Group(_) => {
+                    let dict = PyDict::new(py);
+                    group.set_item(name, &dict)?;
+                    groups.insert(path, dict);
+                }
+                Object::Dataset(dataset) => {
+                    let value = self.give(py, &dataset, parts.next().unwrap_or_default())?;
+                    group.set_item(name, &value)?;
+                    if !others.is_empty() {
+                        known.insert(dataset.about.address, value);
+                    }
+                }
+            }
+        }
+        for (path, address) in others {
+            if let Some(value) = known.get(&address) {
+                let (group, name) = place(&groups, &path);
+                group.set_item(name, value)?;
+            }
+        }
+        Ok(whole)
+    }
+
+    /// The datasets at some paths.
+    fn datasets(&self, py: Python<'_>, paths: &[String]) -> PyResult<Vec<Dataset>> {
+        let found = py.detach(|| self.group.file.each(paths.len(), |i| self.group.get(&paths[i])))?;
+        let dataset = |(object, path): (Option<Object>, &String)| match object {
+            Some(Object::Dataset(dataset)) => Ok(dataset),
+            Some(_) => Err(PyTypeError::new_err(format!("{path} is no dataset"))),
+            None => Err(PyKeyError::new_err(path.clone())),
+        };
+        found.into_iter().zip(paths).map(dataset).collect()
+    }
+
+    fn load_some<'py>(
+        &self,
+        py: Python<'py>,
+        paths: Vec<String>,
+        threads: Option<usize>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let datasets = self.datasets(py, &paths)?;
+        let threads = threads_for(py, &datasets, threads);
+        let parts = py.detach(|| load_many(&datasets, threads))?;
+        let whole = PyDict::new(py);
+        for ((path, dataset), parts) in paths.into_iter().zip(&datasets).zip(parts) {
+            whole.set_item(path, self.give(py, dataset, parts)?)?;
+        }
+        Ok(whole)
+    }
+
+    fn load_into<'py>(
+        &self,
+        py: Python<'py>,
+        out: Bound<'py, PyDict>,
+        threads: Option<usize>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let paths = out.keys().extract::<Vec<String>>()?;
+        let datasets = self.datasets(py, &paths)?;
+        let mut views = out.values().iter().map(|out| View::of(&out)).collect::<PyResult<Vec<_>>>()?;
+        let mut places = vec![];
+        for ((path, dataset), view) in paths.iter().zip(&datasets).zip(&mut views) {
+            let at = |text: String| PyValueError::new_err(format!("{path}: {text}"));
+            let about = &dataset.about;
+            let [column] = &about.columns[..] else { return Err(at("the elements have several parts".into())) };
+            let whole: Vec<usize> = about.shape().iter().map(|&length| length as usize).chain(column.shape()).collect();
+            if about.space.is_null || view.shape() != whole {
+                return Err(at(format!("out has the shape {:?}, and the dataset has {whole:?}", view.shape())));
+            }
+            if view.is_swapped() {
+                return Err(at("out has numbers in the other order of bytes".into()));
+            }
+            let ask = Ask { column: 0, dtype: Some(view.dtype()) };
+            places.push((view.bytes_mut().map_err(|error| at(error.to_string()))?, ask));
+        }
+        let threads = threads_for(py, &datasets, threads);
+        py.detach(|| load_many_into(&datasets, places, threads))?;
+        Ok(out)
+    }
+
+    /// What was read of a dataset, as an object of Python.
+    fn give<'py>(&self, py: Python<'py>, dataset: &Dataset, parts: Vec<Part>) -> PyResult<Bound<'py, PyAny>> {
+        if dataset.about.space.is_null {
+            return Ok(py.None().into_bound(py));
+        }
+        let refer = |pointer| Reference::new(&self.home, &dataset.file, pointer);
+        give(py, parts, self.home.library, dataset.about.shape().is_empty(), &refer)
+    }
+
     fn item(&self, py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
         self.get(py, path, None)?.ok_or_else(|| PyKeyError::new_err(path.to_string()))
     }

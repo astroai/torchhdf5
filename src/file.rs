@@ -61,6 +61,18 @@ pub struct File {
     /// Where paths from the root lead, and what is there.
     paths: Lock<HashMap<String, u64>>,
     datasets: Lock<HashMap<u64, Arc<About>>>,
+    /// The links of groups that somebody searches more than once, by the address of the group.
+    links: Lock<HashMap<u64, Links>>,
+}
+
+/// Objects by their paths, and more paths of the same objects with their addresses.
+type Found = (Vec<(String, Object)>, Vec<(String, u64)>);
+
+/// None for a group that was searched once.
+#[derive(Clone)]
+struct Links {
+    all: Option<Arc<HashMap<Vec<u8>, Target>>>,
+    version: u64,
 }
 
 /// A group, a dataset, or a datatype with a name.
@@ -113,6 +125,7 @@ impl File {
             others: Lock::default(),
             paths: Lock::default(),
             datasets: Lock::default(),
+            links: Lock::default(),
         }))
     }
 
@@ -246,7 +259,12 @@ impl Group {
     /// All objects below this group with their paths, and those closer to it first. Links to other places are not
     /// followed, and an object with several names comes once.
     pub fn walk(&self) -> Result<Vec<(String, Object)>> {
-        let (mut found, mut seen) = (vec![], HashSet::from([self.address]));
+        self.walk_all().map(|(found, _)| found)
+    }
+
+    /// The same, and the other names of objects that have several, each with an address.
+    pub(crate) fn walk_all(&self) -> Result<Found> {
+        let (mut found, mut others, mut seen) = (vec![], vec![], HashSet::from([self.address]));
         let mut level = vec![(String::new(), self.clone())];
         while !level.is_empty() {
             let links = self.file.each(level.len(), |i| level[i].1.links())?;
@@ -254,11 +272,10 @@ impl Group {
             let mut paths = vec![];
             for ((group, _), links) in level.iter().zip(links) {
                 for link in links {
-                    if let Target::Object(address) = link.target
-                        && seen.insert(address)
-                    {
+                    if let Target::Object(address) = link.target {
                         let name = crate::cursor::text(&link.name);
-                        paths.push((if group.is_empty() { name } else { format!("{group}/{name}") }, address));
+                        let path = if group.is_empty() { name } else { format!("{group}/{name}") };
+                        if seen.insert(address) { &mut paths } else { &mut others }.push((path, address));
                     }
                 }
             }
@@ -271,7 +288,7 @@ impl Group {
                 found.push((path, object));
             }
         }
-        Ok(found)
+        Ok((found, others))
     }
 
     /// The object to which a path leads, or None if there is none. A path that begins with a slash begins at the root.
@@ -304,8 +321,7 @@ impl Group {
         let start = if path.starts_with('/') { self.file.store.root } else { self.address };
         let mut here = Group { file: self.file.clone(), address: start };
         for name in path.split('/').filter(|name| !name.is_empty() && *name != ".") {
-            let header = here.header()?;
-            let target = match link::find(&here.file.store, &header, name.as_bytes())? {
+            let target = match here.link(name)? {
                 None => return Ok(None),
                 Some(Target::Object(address)) => Some((here.file.clone(), address)),
                 Some(Target::Path(path)) => here.find(&path, links + 1)?,
@@ -321,6 +337,34 @@ impl Group {
             here = Group { file, address };
         }
         Ok(Some((here.file, here.address)))
+    }
+
+    /// The link with this name.
+    fn link(&self, name: &str) -> Result<Option<Target>> {
+        let store = &self.file.store;
+        let version = store.version();
+        let known = self.file.links.lock().get(&self.address).filter(|links| links.version == version).cloned();
+        if let Some(target) = known.as_ref().and_then(|links| links.all.as_ref()?.get(name.as_bytes())) {
+            return Ok(Some(target.clone()));
+        }
+        let header = self.header()?;
+        if link::is_list(&header) && known.as_ref().is_none_or(|links| links.all.is_none()) {
+            let all = if known.is_some() {
+                let mut all = HashMap::new();
+                for link in link::links(store, &header)? {
+                    all.entry(link.name).or_insert(link.target);
+                }
+                Some(Arc::new(all))
+            } else {
+                None
+            };
+            let mut links = self.file.links.lock();
+            let gone = (links.len() >= MOST_KNOWN).then(|| std::mem::take(&mut *links));
+            links.insert(self.address, Links { all, version });
+            drop(links);
+            drop(gone);
+        }
+        link::find(store, &header, name.as_bytes())
     }
 
     pub fn attributes(&self) -> Attributes {

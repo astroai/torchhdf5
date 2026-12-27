@@ -94,6 +94,11 @@ impl PyWriter {
         attrs.map_or(Ok(()), |attrs| self.set_attrs(name, attrs))
     }
 
+    /// Gives a dataset one more name. Both names lead to the same numbers, which are in the file once.
+    fn link(&self, py: Python<'_>, name: &str, target: &str) -> PyResult<()> {
+        self.with(py, |writer| writer.link(name, target))
+    }
+
     /// Gives attributes to a dataset or a group. The name of the file itself is "/".
     fn set_attrs(&self, name: &str, attrs: &Bound<'_, PyDict>) -> PyResult<()> {
         for (key, value) in attrs {
