@@ -117,7 +117,8 @@ def test_a_file_that_is_cut_off_and_whole_again_at_once(tmp_path):
                 file.truncate(place)
                 file.seek(place)
                 file.write(whole[place:])
-                time.sleep(3e-5)
+                # Few reads get through without a longer rest now and then.
+                time.sleep(dice.choice([3e-5] * 20 + [0.03]))
     """
     whole, right = path.read_bytes(), {"plain": 0, "chunks": 0, "again": 0, "names": 0, "values": 0}
     kept = h5.File(path)
