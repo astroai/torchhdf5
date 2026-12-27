@@ -37,13 +37,48 @@ file["features"].shape  # (160, 8)
 Without them, a dataset is in one piece, which is the quickest to read and to write.
 
 - `compression` is `"gzip"`, `"zstd"`, `"lz4"` or `"lzf"`, with a `level` for the first two. Every program with the HDF5
-  library reads gzip, h5py also reads lzf, and the others need a plugin there. Chunks are packed on all processors.
+  library reads gzip, h5py also reads lzf, and the others need a plugin there, such as those of the package hdf5plugin.
+  Chunks are packed on all processors.
+- `"bitshuffle"`, `"bitshuffle-zstd"`, `"blosc"`, `"blosc-zstd"`, `"blosc-zlib"`, `"blosc-snappy"` and `"bzip2"` are there
+  for programs that want them. Others are [below](#other-filters).
 - For numbers, the levels 1 to 4 of gzip are the same: about as small as level 4 of zlib, and much quicker.
 - `chunks` is a shape, a number of rows, or True. Without it, compressed data has chunks of about 256 KB. Chunks of one
   batch are best for training, and those of the shape of a crop for crops.
 - The bytes of numbers are sorted before they are packed (`shuffle`), which makes most numbers smaller.
 - `checksum=True` gives each chunk a checksum. A chunk that has changed on a disk is an error then, and not wrong
   numbers.
+
+### Other filters
+
+A filter that torchhdf5 does not have can be two functions in Python. Its number stands in the file, and everybody who reads
+it needs the filter. HDF5 has the numbers from 256 to 511 for tests, and gives others to those who publish a filter:
+
+```python
+import lzma
+
+h5.register_filter(
+    300,
+    decode=lambda data, options, size: lzma.decompress(data),
+    encode=lambda data, options: lzma.compress(data),
+    name="lzma",
+)
+h5.save("small.h5", {"x": torch.zeros(1000, 1000)}, compression="lzma")
+h5.load("small.h5")["x"].shape  # (1000, 1000)
+```
+
+Plugins that somebody wrote in C for the HDF5 library work too. They are found after `import hdf5plugin`, in the folders of
+the variable `HDF5_PLUGIN_PATH`, or with `h5.load_filters(path)`. So the package hdf5plugin adds SZ, SZ3, SPERR and HTJ2K for
+reading, and these, ZFP, Blosc2 and FCIDECOMP for writing. To write with them, h5py has to be installed, because they ask the
+HDF5 library about the dataset:
+
+```python
+import hdf5plugin
+
+with h5.File("lossy.h5", "w") as file:
+    file.write("x", torch.rand(100, 100), chunks=True, compression=hdf5plugin.Zfp(accuracy=0.01))
+```
+
+What torchhdf5 can do itself, it still does itself, on all processors. Plugins and functions in Python take turns.
 
 ## Change a file
 

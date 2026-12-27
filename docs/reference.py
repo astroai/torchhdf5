@@ -19,6 +19,7 @@ KINDS = [
         "Links, axes and virtual datasets",
         ["SoftLink", "ExternalLink", "HardLink", "Axes", "Axis", "VirtualLayout", "VirtualSource"],
     ),
+    ("Filters", ["register_filter", "forget_filter", "load_filters"]),
     ("Settings", ["keep_unpacked", "UNLIMITED"]),
 ]
 # What Python calls by itself, and says nothing new.

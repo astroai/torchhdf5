@@ -2,10 +2,12 @@
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList};
+use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
 
+use super::filter::list_of;
 use super::value::{Value, known_kind};
 use crate::datatype::Class;
+use crate::filters::{id, own};
 use crate::{Codec, Datatype, Error, FillTime, Packing, Split, Type};
 
 /// How somebody wants a dataset to be stored.
@@ -54,7 +56,8 @@ impl How<'_> {
             None => None,
         };
         let most = self.most.as_ref().map(|most| most.iter().map(|most| most.map(|most| most as u64)).collect());
-        let How { codec, shuffle, checksum, forgets_order, more: More { fill_time, time, scale }, .. } = *self;
+        let How { shuffle, checksum, forgets_order, more: More { fill_time, time, scale }, .. } = *self;
+        let codec = self.codec.clone();
         let is_float = matches!(Datatype::parse(&kind.message())?.class, Class::Float(_));
         if is_float && scale == Some(None) {
             return Err(PyValueError::new_err("scaleoffset for floats is the number of decimal places that stay"));
@@ -73,24 +76,49 @@ pub fn axes<T: for<'a, 'py> FromPyObject<'a, 'py, Error = PyErr>>(shape: &Bound<
     }
 }
 
-pub fn codec(name: Option<&str>, level: Option<i32>) -> PyResult<Option<Codec>> {
+fn codec_with_name(name: &str, level: Option<i32>) -> PyResult<Codec> {
     let wrong = |most: i32| PyValueError::new_err(format!("the level goes from 0 to {most}"));
-    match name {
-        None if level.is_some() => Err(PyValueError::new_err("a level needs the name of a compression")),
-        None => Ok(None),
-        Some("gzip") => {
+    Ok(match name {
+        "gzip" => {
             let level = u8::try_from(level.unwrap_or(4)).ok().filter(|&level| level <= 9);
-            Ok(Some(Codec::Gzip(level.ok_or_else(|| wrong(9))?)))
+            Codec::Gzip(level.ok_or_else(|| wrong(9))?)
         }
-        Some("zstd") => Ok(Some(Codec::Zstd(level.unwrap_or(3)))),
-        Some("lz4") if level.is_some() => Err(PyValueError::new_err("lz4 has no levels")),
-        Some("lz4") => Ok(Some(Codec::Lz4)),
-        Some("lzf") if level.is_some() => Err(PyValueError::new_err("lzf has no levels")),
-        Some("lzf") => Ok(Some(Codec::Lzf)),
-        Some(name) => {
-            let text = format!("there is no compression {name:?} for new files, only gzip, zstd, lz4 and lzf");
-            Err(PyValueError::new_err(text))
-        }
+        "zstd" => Codec::Zstd(level.unwrap_or(3)),
+        "lz4" | "lzf" if level.is_some() => return Err(PyValueError::new_err(format!("{name} has no levels"))),
+        "lz4" => Codec::Lz4,
+        "lzf" => Codec::Lzf,
+        "bzip2" => Codec::Other(id::BZIP2, vec![positive(level.unwrap_or(9))?]),
+        // The codecs of these are 2 for lz4 and 3 for zstd.
+        "bitshuffle" if level.is_some() => return Err(PyValueError::new_err("bitshuffle-zstd has levels")),
+        "bitshuffle" | "bitshuffle-lz4" => Codec::Other(id::BITSHUFFLE, vec![0, 2]),
+        "bitshuffle-zstd" => Codec::Other(id::BITSHUFFLE, vec![0, 3, level.unwrap_or(3) as u32]),
+        name => match (codec_of_blosc(name), own::id_of(name)) {
+            // It sorts the bytes of numbers itself.
+            (Some(codec), _) => Codec::Other(id::BLOSC, vec![0, 0, 0, 0, positive(level.unwrap_or(5))?, 1, codec]),
+            (None, Some(id)) => Codec::Other(id, level.map(|level| level as u32).into_iter().collect()),
+            (None, None) => {
+                return Err(PyValueError::new_err(format!(
+                    "there is no compression {name:?} for new files. There are gzip, zstd, lz4, lzf, bzip2, bitshuffle, \
+                     bitshuffle-zstd, blosc, blosc-zstd, blosc-zlib, blosc-snappy and those of `register_filter`"
+                )));
+            }
+        },
+    })
+}
+
+fn positive(level: i32) -> PyResult<u32> {
+    u32::try_from(level).map_err(|_| PyValueError::new_err("a level is not negative"))
+}
+
+/// The number that blosc gives to a codec.
+fn codec_of_blosc(name: &str) -> Option<u32> {
+    match name {
+        "blosc-blosclz" => Some(0),
+        "blosc" | "blosc-lz4" => Some(1),
+        "blosc-snappy" => Some(3),
+        "blosc-zlib" => Some(4),
+        "blosc-zstd" => Some(5),
+        _ => None,
     }
 }
 
@@ -172,39 +200,50 @@ impl How<'_> {
     }
 }
 
-/// The same as [`codec`] with the arguments of h5py: the name of a compression, a level of gzip, True, or what the package
-/// hdf5plugin has for it, which is the number of a filter and its options.
-pub fn codec_of_h5py(name: Option<&Bound<'_, PyAny>>, more: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Codec>> {
+/// How somebody wants chunks to be packed: with the name of a compression, a level of gzip, True, the number of a filter, or
+/// what the package hdf5plugin has for it. `more` is a level, or the options of the filter.
+pub fn codec(name: Option<&Bound<'_, PyAny>>, more: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Codec>> {
     let Some(name) = name else {
         return match more {
             None => Ok(None),
-            Some(_) => Err(PyValueError::new_err("compression_opts needs a compression")),
+            Some(_) => Err(PyValueError::new_err("a level needs a compression")),
         };
     };
-    let level = |more: Option<&Bound<'_, PyAny>>| {
-        let more = more.map(|more| more.extract::<i32>().or_else(|_| more.get_item(0)?.extract()));
-        // Some have no options at all.
-        PyResult::Ok(more.transpose().unwrap_or(None))
+    let level = |more: Option<&Bound<'_, PyAny>>| match more.map(|more| (more, more.extract::<i32>())) {
+        None => Ok(None),
+        Some((_, Ok(level))) => Ok(Some(level)),
+        // It is the first of a list of options, which can be empty.
+        Some((more, Err(_))) => more.try_iter()?.next().map(|first| first?.extract::<i32>()).transpose(),
     };
     if let Ok(name) = name.extract::<String>() {
-        return codec(Some(&name), level(more)?);
+        return codec_with_name(&name, level(more)?).map(Some);
     }
     if let Ok(is_wanted) = name.cast::<PyBool>() {
         return Ok(is_wanted.is_true().then_some(Codec::Gzip(4)));
     }
     match name.extract::<i32>() {
-        Ok(level @ 0..=9) => codec(Some("gzip"), Some(level)),
+        Ok(level @ 0..=9) => codec_with_name("gzip", Some(level)).map(Some),
         Ok(32000) => Ok(Some(Codec::Lzf)),
-        Ok(32004) => Ok(Some(Codec::Lz4)),
-        Ok(32015) => codec(Some("zstd"), level(more)?),
+        Ok(32015) => codec_with_name("zstd", level(more)?).map(Some),
         Ok(number) => {
-            let text = format!("filter {number} is not there for new datasets, only gzip, zstd, lz4 and lzf");
-            Err(Error::Unsupported(text).into())
+            let Ok(number) = u16::try_from(number) else {
+                return Err(PyValueError::new_err(format!("{number} is no number of a filter")));
+            };
+            let options = more.map_or(Ok(vec![]), |more| match more.extract::<i64>() {
+                Ok(_) => list_of(PyTuple::new(more.py(), [more])?.as_any()),
+                Err(_) => list_of(more),
+            })?;
+            // Without options, this one writes everything as one block.
+            Ok(Some(if number == id::LZ4 && options.iter().all(|&option| option == 0) {
+                Codec::Lz4
+            } else {
+                Codec::Other(number, options)
+            }))
         }
         Err(_) => {
             let options = name.getattr_opt("compression_opts")?;
             match name.getattr_opt("compression")?.or(name.getattr_opt("filter_id")?) {
-                Some(number) => codec_of_h5py(Some(&number), options.as_ref()),
+                Some(number) => codec(Some(&number), options.as_ref()),
                 None => Err(PyTypeError::new_err("compression is the name of one, or a level of gzip")),
             }
         }

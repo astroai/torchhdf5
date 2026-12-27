@@ -5,6 +5,7 @@ mod change;
 mod dataset;
 mod datatype;
 mod file;
+mod filter;
 mod give;
 mod goal;
 mod group;
@@ -103,6 +104,9 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(raw::_stored, module)?)?;
     module.add_function(wrap_pyfunction!(raw::_describe, module)?)?;
     module.add_function(wrap_pyfunction!(raw::_named_type, module)?)?;
+    module.add_function(wrap_pyfunction!(filter::_register_filter, module)?)?;
+    module.add_function(wrap_pyfunction!(filter::_search_filters, module)?)?;
+    module.add_function(wrap_pyfunction!(filter::_knows_filter, module)?)?;
     let flush = wrap_pyfunction!(_flush_all, module)?;
     let py = module.py();
     py.import("atexit")?.call_method1("register", (&flush,))?;

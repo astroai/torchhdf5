@@ -132,6 +132,7 @@ pub fn bits(size: usize, sorted: &[u8], out: &mut [u8], room: &mut Buffer) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shuffle_bits;
 
     #[test]
     fn bytes_find_their_numbers() {
@@ -168,6 +169,8 @@ mod tests {
                 let mut out = vec![0; numbers.len()];
                 assert_eq!(unshuffle_bits(size, &sorted, &mut out).unwrap(), numbers.len());
                 assert_eq!(out, numbers, "{count} numbers of {size} bytes");
+                shuffle_bits(size, &numbers, &mut out).unwrap();
+                assert_eq!(out, sorted, "{count} numbers of {size} bytes");
             }
         }
     }

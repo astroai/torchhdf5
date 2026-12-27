@@ -3,7 +3,7 @@ name = "torchhdf5-codecs"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Decoders for chunks of arrays: gzip, zstd, lz4, lzf, bzip2, blosc, and the filters that sort bytes and bits"
+description = "Encoders and decoders for chunks of arrays: gzip, zstd, lz4, lzf, bzip2, blosc, and the filters that sort bytes and bits"
 license = "MIT"
 
 [dependencies]
@@ -12,6 +12,7 @@ bolide-pack = { workspace = true }
 bzip2 = "0.6.1"
 libdeflater = "1.27.1"
 lz4_flex = { version = "1.0.0", default-features = false, features = ["std"] }
+snap = "1.1.2"
 zstd-safe = { version = "8.5.0", default-features = false }
 
 [lints]

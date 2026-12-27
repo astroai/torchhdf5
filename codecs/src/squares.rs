@@ -25,6 +25,11 @@ fn turn_from(done: usize, rows: &[u8], out: &mut [u8]) {
     }
 }
 
+/// Does the same with squares whose rows are together. Twice is the same as not at all.
+pub fn turn_here(squares: &mut [u8]) {
+    run(InPlace(squares));
+}
+
 struct InPlace<'a>(&'a mut [u8]);
 
 impl Work for InPlace<'_> {

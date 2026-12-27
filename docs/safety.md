@@ -19,6 +19,9 @@ bit in a plain number, cannot be seen by anybody. Write with `checksum=True` if 
 
 There is no code in what `h5.save` writes, and `h5.load` runs none.
 
+Plugins for the HDF5 library are written in C, and what they do with damaged data is up to them. torchhdf5 only loads them if
+a program asks for it: with `import hdf5plugin`, with `h5.load_filters`, or with the variable `HDF5_PLUGIN_PATH`.
+
 A file can lead to other files. By default, those are only files in its own folder, see [Links](reading.md#links).
 
 This is tested with a fuzzer, with many thousands of files that were damaged on purpose, and with the damaged files that

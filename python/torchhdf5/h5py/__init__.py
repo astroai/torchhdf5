@@ -101,7 +101,7 @@ _selector = _module("_selector", MultiBlockSlice=MultiBlockSlice)
 filters = _module(
     "filters",
     decode=("gzip", "shuffle", "fletcher32", "lzf", "szip", "scaleoffset", "nbit"),
-    encode=("gzip", "shuffle", "fletcher32", "lzf"),
+    encode=("gzip", "shuffle", "fletcher32", "lzf", "scaleoffset"),
     Gzip=_new.Gzip,
     FilterRefBase=_new.FilterRefBase,
     guess_chunk=_dataset.guess_chunk,

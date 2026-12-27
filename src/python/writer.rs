@@ -48,9 +48,13 @@ impl PyWriter {
     /// Writes a tensor, a number, a text, lists of them, or a dict of all these, which becomes a group. With `table`, a dict
     /// becomes one dataset, whose elements have a part for each name. A structured array of NumPy does so in any case.
     ///
-    /// `compression` is "gzip", "zstd", "lz4" or "lzf". `chunks` is a shape, the number of rows, or True for a shape that
-    /// suits most uses. `shuffle` sorts the bytes of numbers before they are compressed, which it does unless it is False.
-    /// With `checksum`, a chunk that has changed on a disk is an error for everybody who reads it.
+    /// `compression` is "gzip", "zstd", "lz4", "lzf", "bzip2", "bitshuffle", "bitshuffle-zstd", "blosc", "blosc-zstd",
+    /// "blosc-zlib" or "blosc-snappy", and most of them have a `level`. It can also be the name or the number of a filter
+    /// that somebody registered, with a list of options as its level, or an object of the package hdf5plugin.
+    ///
+    /// `chunks` is a shape, the number of rows, or True for a shape that suits most uses. `shuffle` sorts the bytes of
+    /// numbers before they are compressed, which gzip, zstd, lz4 and lzf do unless it is False. With `checksum`, a chunk
+    /// that has changed on a disk is an error for everybody who reads it.
     ///
     /// `dtype` is what the file has, if that is not the type of the data. `maxshape` says how long each axis can get, where
     /// None is no limit, and then `append` adds rows. Without `data`, a `shape` and a `dtype` make a dataset full of
@@ -65,8 +69,8 @@ impl PyWriter {
         py: Python<'py>,
         name: &str,
         data: Option<&Bound<'py, PyAny>>,
-        compression: Option<&str>,
-        level: Option<i32>,
+        compression: Option<&Bound<'_, PyAny>>,
+        level: Option<&Bound<'_, PyAny>>,
         chunks: Option<Bound<'py, PyAny>>,
         shuffle: Option<bool>,
         checksum: bool,
@@ -107,8 +111,8 @@ impl PyWriter {
         &self,
         name: &str,
         data: &Bound<'_, PyAny>,
-        compression: Option<&str>,
-        level: Option<i32>,
+        compression: Option<&Bound<'_, PyAny>>,
+        level: Option<&Bound<'_, PyAny>>,
         chunks: Option<Bound<'_, PyAny>>,
         shuffle: Option<bool>,
         checksum: bool,

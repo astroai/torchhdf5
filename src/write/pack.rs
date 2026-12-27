@@ -14,7 +14,7 @@ use crate::filters::{Desk, Filter, Packed, Pipeline, id, scaleoffset};
 use crate::virtuals::new::VirtualSource;
 
 /// How the chunks become smaller.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Codec {
     /// The level is from 0 to 9. Every HDF5 library has this one. For most numbers, 1 to 4 are the same.
     Gzip(u8),
@@ -24,6 +24,8 @@ pub enum Codec {
     Lz4,
     /// h5py has this one. It is quick, and packs less than the others.
     Lzf,
+    /// Any other filter: its number, and the options that a program gives.
+    Other(u16, Vec<u32>),
 }
 
 /// Whether a dataset is split into chunks.
@@ -134,21 +136,24 @@ impl Packing {
             filters.push(scaleoffset::of(&Datatype::parse(&kind.message())?, scale, chunk.iter().product(), fill)?);
         }
         // Text and addresses in the heap are no numbers with similar bytes.
-        let helps = self.codec.is_some() && self.scale.is_none() && kind.is_number() && size > 1;
+        let is_common = matches!(self.codec, Some(Codec::Gzip(_) | Codec::Zstd(_) | Codec::Lz4 | Codec::Lzf));
+        let helps = is_common && self.scale.is_none() && kind.is_number() && size > 1;
         if self.shuffle.unwrap_or(helps) {
             filters.push(Filter::new(id::SHUFFLE, vec![size]));
         }
-        filters.extend(self.codec.map(|codec| match codec {
+        let codec = self.codec.as_ref().map(|codec| match codec {
             // Other libraries only know levels up to 9.
-            Codec::Gzip(level) => Filter::new(id::DEFLATE, vec![level.min(9).into()]),
-            Codec::Zstd(level) => Filter::new(id::ZSTD, vec![level as u32]),
-            Codec::Lz4 => Filter::new(id::LZ4, vec![0]),
+            Codec::Gzip(level) => Ok(Filter::new(id::DEFLATE, vec![(*level).min(9).into()])),
+            Codec::Zstd(level) => Ok(Filter::new(id::ZSTD, vec![*level as u32])),
+            Codec::Lz4 => Ok(Filter::new(id::LZ4, vec![0])),
             Codec::Lzf => {
                 // The versions of the filter and of the codec, and how many bytes a chunk has.
                 let bytes = chunk.iter().product::<u64>() as u32 * size;
-                Filter { name: "lzf".into(), ..Filter::new(id::LZF, vec![4, 0x0105, bytes]) }
+                Ok(Filter { name: "lzf".into(), ..Filter::new(id::LZF, vec![4, 0x0105, bytes]) })
             }
-        }));
+            Codec::Other(id, options) => Filter::for_new(*id, options.clone(), &kind.message(), chunk),
+        });
+        filters.extend(codec.transpose()?);
         if self.checksum {
             filters.push(Filter::new(id::FLETCHER32, vec![]));
         }

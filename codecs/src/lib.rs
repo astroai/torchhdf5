@@ -5,6 +5,7 @@
 //! after an error can be anything.
 
 mod blosc;
+mod blosc_encode;
 mod buffer;
 mod checksum;
 mod encode;
@@ -23,10 +24,11 @@ pub mod streams {
     pub use bolide_pack::deflate::{AT_ONCE, Job, Jobs, SPARE, Trouble, Unpacker, Wrapper};
 }
 
+pub use blosc_encode::{Blosc, BloscCodec, Sort};
 pub use bolide_base::{Error, Result};
 pub use buffer::Buffer;
 pub use checksum::fletcher32;
-pub use encode::{Encoder, shuffle};
+pub use encode::{Encoder, shuffle, shuffle_bits, shuffle_bits_into};
 pub use jpegls::jpegls;
 pub use lz::{lz4, lzf};
 pub use shuffle::{unshuffle, unshuffle_bits};

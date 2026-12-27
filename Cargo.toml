@@ -12,7 +12,7 @@ name = "torchhdf5"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Reads HDF5 files straight into the memory of tensors, without the HDF5 library"
+description = "Reads HDF5 files straight into the memory of tensors, and writes and changes them, without the HDF5 library"
 license = "MIT"
 include = ["/src", "/README.md", "/docs/rust.md", "/LICENSE"]
 

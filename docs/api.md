@@ -88,7 +88,7 @@ A group of datasets and of other groups. It is used like a dict.
   Makes a group, and those that it is in. With `track_order`, it knows in which order its names were given. If that is false, it does not know that of its attributes either.
 - **`require_group(name: str) -> Group`**  
   The group with this name, which is made if it is not there.
-- **`create_dataset(name: str, shape: Shape | None=None, dtype: Any=None, data: Any=None, *, chunks: Chunks=None, maxshape: int | Sequence[int | None] | None=None, compression: AnyCodec=None, compression_opts: Any=None, shuffle: bool | None=None, fletcher32: bool | None=None, fillvalue: Any=None, attrs: dict[str, Any] | None=None, track_order: bool | None=None, **options: Any) -> Dataset`**  
+- **`create_dataset(name: str, shape: Shape | None=None, dtype: Any=None, data: Any=None, *, chunks: Chunks=None, maxshape: int | Sequence[int | None] | None=None, compression: Codec=None, compression_opts: Any=None, shuffle: bool | None=None, fletcher32: bool | None=None, fillvalue: Any=None, attrs: dict[str, Any] | None=None, track_order: bool | None=None, **options: Any) -> Dataset`**  
   Makes a dataset, with the arguments of h5py: from `data`, or with a `shape` and a `dtype`, full of `fillvalue`.
 - **`create_virtual_dataset(name: str, layout: VirtualLayout | Dataset, fillvalue: Any=None, track_order: bool | None=None) -> Dataset`**  
   Makes a dataset whose elements are in other ones, as a `VirtualLayout` says. It also takes a dataset that `join` has made. What has no part has the `fillvalue`.
@@ -96,9 +96,9 @@ A group of datasets and of other groups. It is used like a dict.
   Makes a virtual dataset with a `with` block, which gives the `VirtualLayout` that is to be filled.
 - **`require_dataset(name: str, shape: Shape, dtype: Any, exact: bool=False, **options: Any) -> Dataset`**  
   The dataset with this name, which is made if it is not there. If it is, it has to have this shape, and a type to which this one can be converted, or exactly this type with `exact`.
-- **`write(name: str, data: Any=None, *, compression: Codec=None, level: int | None=None, chunks: Chunks=None, shuffle: bool | None=None, checksum: bool=False, attrs: dict[str, Any] | None=None, table: bool=False, dtype: Any=None, shape: Shape | None=None, maxshape: int | Sequence[int | None] | None=None, fillvalue: Any=None) -> None`**  
+- **`write(name: str, data: Any=None, *, compression: Codec=None, level: int | Sequence[int] | None=None, chunks: Chunks=None, shuffle: bool | None=None, checksum: bool=False, attrs: dict[str, Any] | None=None, table: bool=False, dtype: Any=None, shape: Shape | None=None, maxshape: int | Sequence[int | None] | None=None, fillvalue: Any=None) -> None`**  
   Writes a tensor, a number, a text, lists of them, or a dict of all these, which becomes a group. The arguments are those of `Writer.write`.
-- **`append(name: str, data: Any, *, compression: Codec=None, level: int | None=None, chunks: Chunks=None, shuffle: bool | None=None, checksum: bool=False, dtype: Any=None) -> None`**  
+- **`append(name: str, data: Any, *, compression: Codec=None, level: int | Sequence[int] | None=None, chunks: Chunks=None, shuffle: bool | None=None, checksum: bool=False, dtype: Any=None) -> None`**  
   Adds rows at the end of a dataset. If it is not there, it is made, and these are its first rows. The arguments are those of `Writer.append`.
 - **`update(values: dict[str, Any]) -> None`**  
   Does `group[name] = value` for all of them.
@@ -241,9 +241,9 @@ with h5.Writer("data.h5") as file:
         file.append("features", batch, compression="zstd")
 ```
 
-- **`write(name: str, data: Any=None, *, compression: Codec=None, level: int | None=None, chunks: Chunks=None, shuffle: bool | None=None, checksum: bool=False, attrs: dict[str, Any] | None=None, table: bool=False, dtype: Any=None, shape: Shape | None=None, maxshape: int | Sequence[int | None] | None=None, fillvalue: Any=None) -> None`**  
+- **`write(name: str, data: Any=None, *, compression: Codec=None, level: int | Sequence[int] | None=None, chunks: Chunks=None, shuffle: bool | None=None, checksum: bool=False, attrs: dict[str, Any] | None=None, table: bool=False, dtype: Any=None, shape: Shape | None=None, maxshape: int | Sequence[int | None] | None=None, fillvalue: Any=None) -> None`**  
   Writes a tensor, a number, a text, lists of them, or a dict of all these, which becomes a group. With `table`, a dict becomes one dataset, whose elements have a part for each name. A structured array of NumPy does so in any case.
-- **`append(name: str, data: Any, *, compression: Codec=None, level: int | None=None, chunks: Chunks=None, shuffle: bool | None=None, checksum: bool=False, dtype: Any=None) -> None`**  
+- **`append(name: str, data: Any, *, compression: Codec=None, level: int | Sequence[int] | None=None, chunks: Chunks=None, shuffle: bool | None=None, checksum: bool=False, dtype: Any=None) -> None`**  
   Adds rows at the end of a dataset. The first call makes it, and says how it is packed. An empty list has no type, so it adds nothing. A dict adds rows to a table.
 - **`group(name: str, attrs: dict[str, Any] | None=None) -> None`**  
   Makes an empty group, unless there is one.
@@ -654,6 +654,45 @@ or in the name is a number, which counts the steps of such a slice: each of them
   The shape of what is selected.
 - **`maxshape: tuple[int | None, ...]`**
 - **`dtype: Any`**
+
+## Filters
+
+### `h5.register_filter`
+
+```python
+register_filter(number, decode=None, encode=None, *, prepare=None, name=None)
+```
+
+Teaches this process the filter with a number, which stands in the files that use it.
+
+`decode(data, options, size)` gets the bytes of a chunk, the numbers that the dataset has for the filter, and how many
+bytes the elements of the chunk need, and it returns those bytes. `encode(data, options)` is the way back. If it returns
+None, the chunk stays as it is. Without one of them, there is only reading or only writing.
+
+New datasets get the filter with `compression=number, compression_opts=options`, or with `compression=name`.
+`prepare(options, dtype, chunks)` returns the options that the dataset gets, for filters that want to know something about
+the elements. The type is what NumPy calls it, such as "<f4".
+
+The functions can run on several threads at once. What torchhdf5 can read or write itself, it still does itself.
+
+### `h5.forget_filter`
+
+```python
+forget_filter(number)
+```
+
+Forgets a filter that somebody registered or loaded. The answer is whether there was one.
+
+### `h5.load_filters`
+
+```python
+load_filters(path)
+```
+
+Loads filters that were written in C for the HDF5 library: one file, or all of a folder. Returns their numbers and names.
+
+Nobody has to call it for a folder in `HDF5_PLUGIN_PATH`, or for the package hdf5plugin once it is imported. Their filters
+are loaded when something needs them.
 
 ## Settings
 

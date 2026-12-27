@@ -11,6 +11,7 @@
 """
 
 from ._axes import Axes, Axis
+from ._filters import forget_filter, load_filters, register_filter
 from ._keras import keras_layers, load_keras
 from ._models import load_model, save_model
 from ._native import (
@@ -56,13 +57,16 @@ __all__ = [
     "VirtualLayout",
     "VirtualSource",
     "Writer",
+    "forget_filter",
     "is_hdf5",
     "join",
     "keep_unpacked",
     "keras_layers",
     "load",
+    "load_filters",
     "load_keras",
     "load_model",
+    "register_filter",
     "save",
     "save_model",
 ]

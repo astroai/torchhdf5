@@ -221,8 +221,8 @@ impl PyGroup {
 
     /// Makes a dataset, with the arguments of h5py: from `data`, or with a `shape` and a `dtype`, full of `fillvalue`.
     ///
-    /// `compression` is "gzip", "zstd", "lz4", "lzf", or a level of gzip. A dict becomes a table with a part for each name.
-    /// `write` does the same, and has the names of this library.
+    /// `compression` is a level of gzip, or what `write` takes, which does the same with the names of this library. A dict
+    /// becomes a table with a part for each name.
     #[pyo3(signature = (
         name, shape=None, dtype=None, data=None, *, chunks=None, maxshape=None, compression=None, compression_opts=None,
         shuffle=None, fletcher32=None, fillvalue=None, attrs=None, track_order=None, **options,
@@ -248,7 +248,7 @@ impl PyGroup {
     ) -> PyResult<Py<PyAny>> {
         let more = how::more_of_h5py(options)?;
         let how = How {
-            codec: how::codec_of_h5py(compression, compression_opts)?,
+            codec: how::codec(compression, compression_opts)?,
             chunks,
             shuffle,
             checksum: fletcher32.unwrap_or(false),
@@ -332,8 +332,8 @@ impl PyGroup {
         py: Python<'py>,
         name: &str,
         data: Option<&Bound<'py, PyAny>>,
-        compression: Option<&str>,
-        level: Option<i32>,
+        compression: Option<&Bound<'_, PyAny>>,
+        level: Option<&Bound<'_, PyAny>>,
         chunks: Option<Bound<'py, PyAny>>,
         shuffle: Option<bool>,
         checksum: bool,
@@ -368,8 +368,8 @@ impl PyGroup {
         &self,
         name: &str,
         data: &Bound<'_, PyAny>,
-        compression: Option<&str>,
-        level: Option<i32>,
+        compression: Option<&Bound<'_, PyAny>>,
+        level: Option<&Bound<'_, PyAny>>,
         chunks: Option<Bound<'_, PyAny>>,
         shuffle: Option<bool>,
         checksum: bool,

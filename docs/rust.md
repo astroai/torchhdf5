@@ -64,4 +64,41 @@ file.close()?;
 # }
 ```
 
+A filter that is missing here can be one of your own:
+
+```rust
+use std::sync::Arc;
+use torchhdf5::{Codec, DType, Data, OwnFilter, Packing, Result, Split, Writer, register_filter};
+
+/// Turns all bits around, which makes nothing smaller.
+struct Turned;
+
+impl OwnFilter for Turned {
+    fn name(&self) -> &str {
+        "turned bits"
+    }
+
+    fn undo(&self, _options: &[u32], packed: &[u8], _len: usize) -> Result<Vec<u8>> {
+        Ok(packed.iter().map(|byte| !byte).collect())
+    }
+
+    fn apply(&self, _options: &[u32], plain: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(Some(plain.iter().map(|byte| !byte).collect()))
+    }
+}
+
+# fn main() -> Result<()> {
+register_filter(301, Some(Arc::new(Turned)));
+let packing = Packing { codec: Some(Codec::Other(301, vec![])), split: Split::Into(vec![2]), ..Packing::default() };
+# let path = std::env::temp_dir().join(format!("turned-{}.h5", std::process::id()));
+let mut file = Writer::create(&path, false, None)?;
+file.write("numbers", Data::Numbers(DType::UInt8, &[1, 2, 3, 4]), &[4], &packing)?;
+file.finish()?;
+# let bytes = std::fs::read(&path)?;
+# assert!(bytes.windows(2).any(|two| two == [254, 253]) && bytes.windows(11).any(|name| name == b"turned bits"));
+# std::fs::remove_file(path)?;
+# Ok(())
+# }
+```
+
 `codecs/` is a crate of its own with the encoders and decoders, for other formats that use the same ones, such as Zarr.

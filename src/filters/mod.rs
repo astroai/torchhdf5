@@ -4,6 +4,8 @@ mod apply;
 mod bits;
 mod blocks;
 mod lossy;
+mod options;
+pub mod own;
 pub mod scaleoffset;
 mod szip;
 
@@ -13,7 +15,7 @@ pub use apply::{Desk, Packed};
 use torchhdf5_codecs::{Buffer, Decoder, Vbz, fletcher32, jpegls, lzf, unshuffle};
 
 use crate::cursor::{Cursor, text};
-use crate::error::{Result, damaged, unsupported};
+use crate::error::{Error, Result, damaged, unsupported};
 
 /// Numbers that the HDF Group has given to filters.
 pub mod id {
@@ -79,8 +81,9 @@ impl Filter {
         known.into()
     }
 
-    fn is_known(&self) -> bool {
-        self.id <= id::SCALEOFFSET && self.id > 0
+    /// Whether torchhdf5 itself can undo it.
+    pub fn is_built_in(id: u16) -> bool {
+        (id::DEFLATE..=id::SCALEOFFSET).contains(&id)
             || [
                 id::BZIP2,
                 id::LZF,
@@ -93,7 +96,17 @@ impl Filter {
                 id::VBZ,
                 id::FCIDECOMP,
             ]
-            .contains(&self.id)
+            .contains(&id)
+    }
+
+    /// Whether torchhdf5 itself can apply it.
+    pub fn is_written(id: u16) -> bool {
+        [id::DEFLATE, id::SHUFFLE, id::FLETCHER32, id::SCALEOFFSET, id::BZIP2].contains(&id)
+            || [id::LZF, id::BLOSC, id::LZ4, id::BITSHUFFLE, id::ZSTD].contains(&id)
+    }
+
+    fn is_known(&self) -> bool {
+        Self::is_built_in(self.id) || own::find(self.id).is_some_and(|filter| filter.can_undo())
     }
 
     /// How many bytes it makes of so many when it is applied, if that is always the same.
@@ -112,6 +125,18 @@ impl Filter {
 
     /// Undoes it. The answer is how many bytes of `out` it has filled.
     fn undo(&self, packed: &[u8], out: &mut [u8], decoder: &mut Decoder) -> Result<usize> {
+        let done = self.undo_here(packed, out, decoder);
+        // Some filters have codecs that are not here, and somebody may have brought a filter that knows them.
+        let Err(Error::Unsupported(_)) = done else { return done };
+        let Some(filter) = own::find(self.id).filter(|filter| filter.can_undo()) else { return done };
+        let bytes = filter.undo(&self.params, packed, out.len())?;
+        let Some(out) = out.get_mut(..bytes.len()) else { return damaged("a chunk is longer than it should be") };
+        out.copy_from_slice(&bytes);
+        Ok(bytes.len())
+    }
+
+    /// Undoes it without the filters that somebody brings along.
+    fn undo_here(&self, packed: &[u8], out: &mut [u8], decoder: &mut Decoder) -> Result<usize> {
         match self.id {
             id::DEFLATE => decoder.zlib(packed, out),
             id::SHUFFLE => unshuffle(self.param(0)?, packed, out),
@@ -171,7 +196,8 @@ impl Pipeline {
     pub fn check(&self) -> Result<()> {
         match self.0.iter().find(|filter| !filter.is_known()) {
             Some(filter) => unsupported(format!(
-                "this data was written with the filter {} (number {}), which torchhdf5 cannot undo",
+                "this data was written with the filter {} (number {}), which torchhdf5 does not have. After \
+                 `import hdf5plugin`, it finds the filters of that package, and `register_filter` teaches it others",
                 filter.title(),
                 filter.id
             )),

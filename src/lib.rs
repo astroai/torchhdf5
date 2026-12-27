@@ -43,6 +43,7 @@ pub use columns::{Column, Item};
 pub use dataset::{About, Ask, Dataset, whole};
 pub use datatype::{Class, Datatype};
 pub use file::{Attributes, File, Group, NamedType, Object, Options, Others};
+pub use filters::own::{Own as OwnFilter, register as register_filter, search_with as search_filters};
 pub use flow::Flow;
 pub use join::Piece;
 pub use link::{Link, Target};

@@ -2,7 +2,7 @@
 
 use torchhdf5_codecs::{Buffer, Encoder, fletcher32, shuffle};
 
-use super::{Filter, Pipeline, id};
+use super::{Filter, Pipeline, blocks, id, options, own};
 use crate::error::Result;
 
 /// Up to this level of gzip, numbers have a quick way of their own. Higher ones are for those who have the time.
@@ -14,6 +14,8 @@ pub struct Desk {
     encoder: Encoder,
     front: Buffer,
     back: Buffer,
+    /// For blocks whose bits are sorted, and on the way there.
+    sorting: [Buffer; 3],
 }
 
 /// A chunk as it goes to the file. A bit in the mask stands for a filter that has not run.
@@ -39,11 +41,11 @@ impl Packed {
 impl Pipeline {
     /// Applies the filters to a chunk. `is_number` says that the elements are numbers.
     ///
-    /// Only LZF is left out if it does not make a chunk smaller, as in h5py. If the others were, the HDF5 library could
+    /// Only LZF and Blosc are left out if they make a chunk longer, as in h5py. If the others were, the HDF5 library could
     /// read a wrong number later: when it writes new elements to a chunk that then has exactly as many bytes as before, it
     /// keeps the old mask.
     pub fn apply(&self, plain: &[u8], is_number: bool, desk: &mut Desk, out: &mut Packed) -> Result<()> {
-        let Desk { encoder, front, back } = desk;
+        let Desk { encoder, front, back, sorting } = desk;
         out.mask = 0;
         // Where the bytes are after the filters so far. The first ones are only borrowed.
         let mut is_plain = true;
@@ -71,17 +73,15 @@ impl Pipeline {
                 },
                 id::ZSTD => Some(encoder.zstd(filter.params.first().map_or(3, |&level| level as i32), input, back)?),
                 id::LZF => encoder.lzf(input, back)?,
-                id::LZ4 => {
-                    // This filter puts the size of everything, that of a block, and that of each packed block in front.
-                    let packed = encoder.lz4(input, &mut out.bytes)?.map(|len| &out.bytes.bytes()[..len]);
-                    // A block with the same size is there as it is.
-                    let packed = packed.unwrap_or(input);
-                    let bytes = back.sized(16 + packed.len())?;
-                    bytes[..8].copy_from_slice(&(len as u64).to_be_bytes());
-                    bytes[8..12].copy_from_slice(&(len as u32).to_be_bytes());
-                    bytes[12..16].copy_from_slice(&(packed.len() as u32).to_be_bytes());
-                    bytes[16..].copy_from_slice(packed);
-                    Some(bytes.len())
+                id::LZ4 => Some(blocks::pack_lz4(&filter.params, input, back, encoder, &mut out.bytes)?),
+                id::BITSHUFFLE => Some(blocks::pack_bitshuffle(filter, input, back, encoder, sorting)?),
+                // The library of blosc does not make a chunk longer.
+                id::BLOSC => {
+                    Some(encoder.blosc(&options::blosc(&filter.params)?, input, back)?).filter(|&made| made <= len)
+                }
+                id::BZIP2 => {
+                    let level = filter.params.first().map_or(9, |&level| level);
+                    Some(encoder.bzip2(level, input, back)?)
                 }
                 id::FLETCHER32 => {
                     let sum = fletcher32(input).to_le_bytes();
@@ -94,7 +94,16 @@ impl Pipeline {
                     is_sorted = false;
                     super::scaleoffset::apply(filter, input, back)?
                 }
-                _ => None,
+                id => match own::find(id) {
+                    Some(filter) => match filter.apply(&self.0[i].params, input)? {
+                        Some(bytes) => {
+                            back.sized(bytes.len())?.copy_from_slice(&bytes);
+                            Some(bytes.len())
+                        }
+                        None => None,
+                    },
+                    None => None,
+                },
             };
             match made {
                 Some(len) => {
@@ -126,8 +135,8 @@ impl Pipeline {
             } else {
                 name.clear();
             }
-            // Reading works without it if it did not run, which 1 stands for.
-            message.extend(1u16.to_le_bytes());
+            // Chunks can be there without a filter, which 1 stands for, but never without the checksum.
+            message.extend(u16::from(*id != id::FLETCHER32).to_le_bytes());
             message.extend((params.len() as u16).to_le_bytes());
             message.extend(name);
             params.iter().for_each(|param| message.extend(param.to_le_bytes()));

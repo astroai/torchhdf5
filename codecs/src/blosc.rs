@@ -6,12 +6,12 @@ use bolide_base::pool;
 
 use crate::{Buffer, Decoder, Result, damaged, lz, shuffle, unsupported};
 
-const SHUFFLED: u8 = 1;
-const IS_COPY: u8 = 2;
-const BITS_SHUFFLED: u8 = 4;
-const IS_ONE_STREAM: u8 = 16;
+pub const SHUFFLED: u8 = 1;
+pub const IS_COPY: u8 = 2;
+pub const BITS_SHUFFLED: u8 = 4;
+pub const IS_ONE_STREAM: u8 = 16;
 /// Blosc 1 splits a block only if each of its streams has so many bytes.
-const LEAST_STREAM: usize = 128;
+pub const LEAST_STREAM: usize = 128;
 /// Smaller chunks are done before another thread is awake.
 const FOR_THREADS: usize = 256 << 10;
 
@@ -210,7 +210,10 @@ impl Head {
                 1 => lz::lz4(bytes, stream)?,
                 3 => decoder.zlib(bytes, stream)?,
                 4 => decoder.zstd(bytes, stream)?,
-                2 => return unsupported("blosc with the codec snappy cannot be read yet"),
+                2 => match snap::raw::Decoder::new().decompress(bytes, stream) {
+                    Ok(len) => len,
+                    Err(_) => return damaged("a chunk is not what snappy writes"),
+                },
                 _ => return unsupported("blosc with a codec of somebody else cannot be read"),
             };
             if n != stream.len() {
@@ -366,7 +369,9 @@ fn undo_file(packed: &[u8], out: &mut [u8], decoder: &mut Decoder, threads: usiz
         Some(bytes.iter().fold(0usize, |number, &byte| number << 8 | usize::from(byte)))
     };
     let (Some(head), Some(all), Some(len)) = (number(11, 4), number(30, 8), number(39, 8)) else { return short() };
-    if all > out.len() {
+    let blocks = Blocks::find(&packed[..head.min(packed.len())]);
+    let room = blocks.as_ref().map_or(Ok(out.len()), |blocks| blocks.room(out.len()))?;
+    if all > room {
         return damaged("a chunk is longer than it should be");
     }
     let mut place = [0; 8];
@@ -376,18 +381,19 @@ fn undo_file(packed: &[u8], out: &mut [u8], decoder: &mut Decoder, threads: usiz
         return unsupported("a chunk has a file of blosc2 with several chunks, which cannot be read yet");
     }
     if place[7] & 0x80 != 0 {
+        let len = out.len();
         match place[7] & 7 {
-            1 | 4 => out[..all].fill(0),
+            1 | 4 => out[..all.min(len)].fill(0),
             _ => return unsupported("this chunk of blosc2 has a kind of values that is not known"),
         }
-        return Ok(all);
+        return Ok(all.min(len));
     }
     let start = usize::try_from(u64::from_le_bytes(place)).ok().and_then(|at| at.checked_add(head));
     let Some(chunk) = start.and_then(|at| packed.get(at..)) else { return short() };
-    match Blocks::find(&packed[..head.min(packed.len())]) {
+    match blocks {
         Some(blocks) => {
             let mut sorted = Buffer::default();
-            let sorted = sorted.sized(out.len())?;
+            let sorted = sorted.sized(room)?;
             let n = undo(chunk, sorted, decoder, threads)?;
             blocks.put(&sorted[..n], out)
         }
@@ -417,21 +423,35 @@ impl Blocks {
         Some(Blocks { chunk: list(chunk)?, block: list(chunk + 1 + 5 * axes)? })
     }
 
-    fn put(&self, sorted: &[u8], out: &mut [u8]) -> Result<usize> {
+    /// How many blocks there are along each axis, and how many bytes all of them have together for a chunk with `len` bytes.
+    /// The blocks at the ends of the axes are as long as the others, so that can be more.
+    fn sizes(&self, len: usize) -> Option<(Vec<usize>, usize)> {
         let product = |lengths: &[usize]| lengths.iter().try_fold(1usize, |all, &length| all.checked_mul(length));
-        let wrong = || damaged("blosc2 describes a chunk of another shape");
-        let axes = self.chunk.len();
-        if axes == 0 || self.block.contains(&0) {
-            return wrong();
+        let mut lengths = self.block.iter().zip(&self.chunk);
+        if self.chunk.is_empty() || !lengths.all(|(block, chunk)| (1..=*chunk).contains(block)) {
+            return None;
         }
         let counts: Vec<usize> =
             self.chunk.iter().zip(&self.block).map(|(chunk, block)| chunk.div_ceil(*block)).collect();
-        let sizes = (product(&self.chunk), product(&self.block), product(&counts));
-        let (Some(numbers @ 1..), Some(block), Some(count)) = sizes else { return wrong() };
-        let size = out.len() / numbers;
-        if size == 0 || size * numbers != out.len() || block.checked_mul(count * size) != Some(sorted.len()) {
-            return wrong();
+        let numbers = product(&self.chunk).filter(|&numbers| numbers > 0 && len.is_multiple_of(numbers))?;
+        let all = product(&self.block)?.checked_mul(product(&counts)?)?.checked_mul(len / numbers)?;
+        (all > 0).then_some((counts, all))
+    }
+
+    /// The bytes that the blocks need. They need less than twice as many for each axis, so a damaged file could ask for a lot.
+    fn room(&self, len: usize) -> Result<usize> {
+        match self.sizes(len) {
+            Some((_, all)) if all <= 16 * len.max(1 << 22) => Ok(all),
+            _ => damaged("blosc2 describes a chunk of another shape"),
         }
+    }
+
+    fn put(&self, sorted: &[u8], out: &mut [u8]) -> Result<usize> {
+        let axes = self.chunk.len();
+        let found = self.sizes(out.len()).filter(|(_, all)| *all == sorted.len());
+        let Some((counts, all)) = found else { return damaged("blosc2 describes a chunk of another shape") };
+        let block = self.block.iter().product::<usize>();
+        let size = all / counts.iter().product::<usize>() / block;
         let row = self.block[axes - 1];
         for (i, block) in sorted.chunks_exact(block * size).enumerate() {
             for (j, row_bytes) in block.chunks_exact(row * size).enumerate() {

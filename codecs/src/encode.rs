@@ -3,6 +3,7 @@
 use bolide_pack::deflate::{Packer, Wrapper};
 use libdeflater::{Adler32, CompressionLvl, Compressor};
 
+use crate::squares::turn_here;
 use crate::wide::{Work, run};
 use crate::{Buffer, Error, Result};
 
@@ -16,6 +17,9 @@ pub struct Encoder {
     numbers: Packer,
     zstd: Option<zstd_safe::CCtx<'static>>,
     seen: Vec<u32>,
+    pub(crate) snappy: Option<snap::raw::Encoder>,
+    /// For the blocks of a chunk: sorted, on the way there, and packed.
+    pub(crate) blocks: [Buffer; 3],
 }
 
 impl Encoder {
@@ -55,21 +59,48 @@ impl Encoder {
 
     /// One block of LZ4, without its size.
     pub fn lz4(&mut self, bytes: &[u8], out: &mut Buffer) -> Result<Option<usize>> {
+        Ok(Some(self.lz4_block(bytes, out)?).filter(|&len| len < bytes.len()))
+    }
+
+    /// The same, but also if it gets a little longer than the bytes.
+    pub fn lz4_block(&mut self, bytes: &[u8], out: &mut Buffer) -> Result<usize> {
         let most = lz4_flex::block::get_maximum_output_size(bytes.len());
         let len = lz4_flex::block::compress_into(bytes, out.sized(most)?);
-        Ok(len.ok().filter(|&len| len < bytes.len()))
+        len.map_err(|error| Error::Internal(format!("lz4 failed: {error}")))
     }
 
     /// The codec that h5py brings along.
     pub fn lzf(&mut self, bytes: &[u8], out: &mut Buffer) -> Result<Option<usize>> {
-        self.seen.clear();
+        self.copies(LZF, bytes, out)
+    }
+
+    /// The codec that blosc brings along.
+    pub fn blosclz(&mut self, bytes: &[u8], out: &mut Buffer) -> Result<Option<usize>> {
+        self.copies(BLOSCLZ, bytes, out)
+    }
+
+    fn copies(&mut self, format: Format, bytes: &[u8], out: &mut Buffer) -> Result<Option<usize>> {
         if bytes.is_empty() {
             return Ok(None);
         }
         // What an earlier chunk left there must not change the bytes of this one.
         self.seen.clear();
         self.seen.resize(1 << SEEN, 0);
-        Ok(lzf_into(bytes, out.sized(bytes.len().saturating_sub(1))?, &mut self.seen))
+        Ok(copies_into(format, bytes, out.sized(bytes.len().saturating_sub(1))?, &mut self.seen))
+    }
+
+    /// The size of the blocks is from 1 to 9 times 100 KB.
+    pub fn bzip2(&mut self, level: u32, bytes: &[u8], out: &mut Buffer) -> Result<usize> {
+        if !(1..=9).contains(&level) {
+            return argument("the level of bzip2 goes from 1 to 9");
+        }
+        let mut state = bzip2::Compress::new(bzip2::Compression::new(level), 0);
+        // This is what bzip2 promises for bytes that do not get shorter.
+        let room = out.sized(bytes.len() + bytes.len() / 100 + 600)?;
+        match state.compress(bytes, room, bzip2::Action::Finish) {
+            Ok(bzip2::Status::StreamEnd) => Ok(state.total_out() as usize),
+            other => Err(Error::Internal(format!("bzip2 failed: {other:?}"))),
+        }
     }
 }
 
@@ -99,12 +130,24 @@ fn stored(bytes: &[u8], out: &mut Buffer) -> Result<usize> {
 /// So many bits say where three bytes were seen last.
 const SEEN: u32 = 14;
 
+/// Two codecs that only differ in how they write a copy of bytes that came before.
+#[derive(Clone, Copy)]
+struct Format {
+    /// The most bytes of a copy, and how far away it can be.
+    most: usize,
+    far: usize,
+    is_blosc: bool,
+}
+
+const LZF: Format = Format { most: 264, far: 1 << 13, is_blosc: false };
+/// The last distance stands for a longer one, which has two bytes more.
+const BLOSCLZ: Format = Format { most: usize::MAX, far: (1 << 13) - 1, is_blosc: true };
+
 /// None if `out` is too short.
-fn lzf_into(bytes: &[u8], out: &mut [u8], seen: &mut [u32]) -> Option<usize> {
-    // The most bytes that are written as they are, the most that are repeated, and how far away those can be.
+fn copies_into(format: Format, bytes: &[u8], out: &mut [u8], seen: &mut [u32]) -> Option<usize> {
+    /// The most bytes that are written as they are.
     const PLAIN: usize = 32;
-    const AGAIN: usize = 264;
-    const FAR: usize = 1 << 13;
+    let Format { most, far, is_blosc } = format;
     let mut to = 0;
     let mut put = |piece: &[u8]| {
         out.get_mut(to..to + piece.len())?.copy_from_slice(piece);
@@ -117,15 +160,17 @@ fn lzf_into(bytes: &[u8], out: &mut [u8], seen: &mut [u32]) -> Option<usize> {
             put(piece)
         })
     };
+    // Blosc cannot read a copy as the very last thing.
+    let end = bytes.len() - usize::from(is_blosc);
     let (mut at, mut start) = (0, 0);
-    while let Some(&[a, b, c]) = bytes.get(at..).and_then(<[u8]>::first_chunk) {
+    while let Some(&[a, b, c]) = bytes.get(at..end).and_then(<[u8]>::first_chunk) {
         let three = u32::from_le_bytes([a, b, c, 0]);
         let slot = &mut seen[(three.wrapping_mul(0x9E37_79B1) >> (32 - SEEN)) as usize];
         // 0 stands for nowhere.
         let before = (*slot as usize).wrapping_sub(1);
         *slot = at as u32 + 1;
-        if before < at && at - before <= FAR && bytes[before..before + 3] == [a, b, c] {
-            let most = AGAIN.min(bytes.len() - at);
+        if before < at && at - before <= far && bytes[before..before + 3] == [a, b, c] {
+            let most = most.min(end - at);
             let same = bytes[at..at + most].iter().zip(&bytes[before..]).take_while(|(one, other)| one == other);
             let len = same.count();
             plain(&bytes[start..at], &mut put)?;
@@ -133,19 +178,28 @@ fn lzf_into(bytes: &[u8], out: &mut [u8], seen: &mut [u32]) -> Option<usize> {
             if code < 7 {
                 put(&[(code << 5 | distance >> 8) as u8, distance as u8])?;
             } else {
-                put(&[(7 << 5 | distance >> 8) as u8, (code - 7) as u8, distance as u8])?;
+                put(&[(7 << 5 | distance >> 8) as u8])?;
+                let mut more = code - 7;
+                while is_blosc && more >= 255 {
+                    put(&[255])?;
+                    more -= 255;
+                }
+                put(&[more as u8, distance as u8])?;
             }
             at += len;
             start = at;
         } else {
-            at += 1;
+            // The longer there was nothing to copy, the fewer places are looked at. Those who want blosclz want it quickly.
+            at += if is_blosc { 1 + ((at - start) >> 5) } else { 1 };
         }
     }
     plain(&bytes[start..], &mut put)?;
+    // The first head is always one of plain bytes, so blosc has room for the version of its codec there.
+    *out.first_mut()? |= u8::from(is_blosc) << 5;
     Some(to)
 }
 
-fn argument<T>(text: impl Into<String>) -> Result<T> {
+pub fn argument<T>(text: impl Into<String>) -> Result<T> {
     Err(Error::Argument(text.into()))
 }
 
@@ -172,6 +226,33 @@ pub fn shuffle(size: usize, numbers: &[u8], out: &mut [u8]) {
             }
         }
     }
+}
+
+/// Puts the lowest bits of the first bytes of all numbers first, then the next bits of them, and so on. Numbers at the end
+/// that are fewer than 8 stay as they are.
+///
+/// # Panics
+/// If `out` has another length.
+pub fn shuffle_bits(size: usize, numbers: &[u8], out: &mut [u8]) -> Result<()> {
+    shuffle_bits_into(size, numbers, out, &mut Buffer::default())
+}
+
+/// The same with memory that is there already.
+pub fn shuffle_bits_into(size: usize, numbers: &[u8], out: &mut [u8], room: &mut Buffer) -> Result<()> {
+    assert_eq!(numbers.len(), out.len());
+    let size = size.max(1);
+    let whole = numbers.len() / (8 * size) * (8 * size);
+    out[whole..].copy_from_slice(&numbers[whole..]);
+    if whole == 0 {
+        return Ok(());
+    }
+    let planes = room.sized(whole)?;
+    shuffle(size, &numbers[..whole], planes);
+    turn_here(planes);
+    // Of each square, the first byte now has the first bits of 8 numbers.
+    let plane = whole / size;
+    planes.chunks_exact(plane).zip(out.chunks_exact_mut(plane)).for_each(|(plane, rows)| shuffle(8, plane, rows));
+    Ok(())
 }
 
 struct Planes<'a, const N: usize> {
@@ -259,6 +340,10 @@ mod tests {
             assert_eq!(decoder.zstd(&packed.bytes()[..len], &mut back).unwrap(), bytes.len());
             assert_eq!(back, bytes);
         }
+        let len = encoder.bzip2(9, &numbers, &mut packed).unwrap();
+        assert_eq!(decoder.bzip2(&packed.bytes()[..len], &mut back).unwrap(), numbers.len());
+        assert_eq!(back, numbers);
+        assert!(encoder.bzip2(0, &numbers, &mut packed).is_err());
         assert_eq!(encoder.lz4(&noise[..20], &mut packed).unwrap(), None);
         assert_eq!(encoder.lzf(&noise[..20], &mut packed).unwrap(), None);
         assert_eq!(encoder.lzf(&[], &mut packed).unwrap(), None);

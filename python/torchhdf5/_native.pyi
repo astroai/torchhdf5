@@ -1,5 +1,5 @@
 from array import array
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from os import PathLike
 from types import EllipsisType
@@ -9,9 +9,8 @@ from torchhdf5._axes import Axes
 from torchhdf5._ragged import Ragged
 
 Library = Literal["torch", "jax", "numpy"] | None
-Codec = Literal["gzip", "zstd", "lz4"] | None
-# What h5py calls them. A number is a level of gzip.
-AnyCodec = Literal["gzip", "zstd", "lz4", "lzf"] | int | None
+# The name of a compression, a level of gzip, the number of a filter, or an object of the package hdf5plugin.
+Codec = str | int | Mapping[str, Any] | None
 Shape = int | Sequence[int]
 Chunks = int | Sequence[int] | bool | None
 Index = SupportsIndex | slice | EllipsisType | Sequence[int] | Sequence[bool] | Any
@@ -156,7 +155,7 @@ class Group:
         *,
         chunks: Chunks = None,
         maxshape: int | Sequence[int | None] | None = None,
-        compression: AnyCodec = None,
+        compression: Codec = None,
         compression_opts: Any = None,
         shuffle: bool | None = None,
         fletcher32: bool | None = None,
@@ -183,7 +182,7 @@ class Group:
         data: Any = None,
         *,
         compression: Codec = None,
-        level: int | None = None,
+        level: int | Sequence[int] | None = None,
         chunks: Chunks = None,
         shuffle: bool | None = None,
         checksum: bool = False,
@@ -200,7 +199,7 @@ class Group:
         data: Any,
         *,
         compression: Codec = None,
-        level: int | None = None,
+        level: int | Sequence[int] | None = None,
         chunks: Chunks = None,
         shuffle: bool | None = None,
         checksum: bool = False,
@@ -391,7 +390,7 @@ class Writer:
         data: Any = None,
         *,
         compression: Codec = None,
-        level: int | None = None,
+        level: int | Sequence[int] | None = None,
         chunks: Chunks = None,
         shuffle: bool | None = None,
         checksum: bool = False,
@@ -408,7 +407,7 @@ class Writer:
         data: Any,
         *,
         compression: Codec = None,
-        level: int | None = None,
+        level: int | Sequence[int] | None = None,
         chunks: Chunks = None,
         shuffle: bool | None = None,
         checksum: bool = False,

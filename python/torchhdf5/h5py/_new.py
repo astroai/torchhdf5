@@ -5,7 +5,7 @@ from collections.abc import Mapping
 import numpy as np
 
 from .. import _native
-from . import _dataset
+from . import _dataset, h5z
 from ._base import Empty, HLObject, kind_and_array
 from ._types import Kind, Number, convert, raw_of
 
@@ -207,13 +207,9 @@ def _codec(options):
         raise ValueError(f'Compression filter "{codec}" is unavailable')
     elif codec < 0:
         raise ValueError(f"Invalid filter identification number {codec}")
-    elif codec not in WRITTEN:
+    elif not h5z.filter_avail(codec) or not h5z.get_filter_info(codec) & h5z.FILTER_CONFIG_ENCODE_ENABLED:
         raise ValueError(f"Unknown compression filter number: {codec}")
     return {"compression": codec, "compression_opts": more}
-
-
-# The numbers of the filters that new datasets can have.
-WRITTEN = {1, 32000, 32004, 32015}
 
 
 def _places(kind, scale, checksum):

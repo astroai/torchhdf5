@@ -1,6 +1,12 @@
 # If you know h5py
 
-Most programs that use h5py work with torchhdf5 if they import it in its place. What they get are tensors, and
+There are two ways to use torchhdf5 in a program that was written for h5py:
+
+- `import torchhdf5 as h5py` gives tensors, and most calls stay the same. This is the way for your own programs.
+- `import torchhdf5.h5py as h5py` gives exactly what h5py gives, for programs and libraries that nobody wants to change.
+
+## With tensors
+
 `library="numpy"` gives arrays as before:
 
 ```python
@@ -19,6 +25,32 @@ with h5py.File("data.h5", "r", library="numpy") as file:
     file["run"]["x"].maxshape  # (None, 3)
     file.visititems(lambda name, thing: None)
 ```
+
+## Exactly like h5py
+
+The module `torchhdf5.h5py` has the classes, functions and errors of h5py 3.16, and gives the same arrays of NumPy, with
+the same types. It also has most of the functions that few programs call directly, in `h5py.h5d`, `h5py.h5s` and so on.
+The tests of h5py itself run with it, and those of AnnData, xarray and Minari.
+
+```python
+import torchhdf5.h5py as h5py
+
+with h5py.File("data.h5") as file:
+    file["names"][0]  # b'a'
+    file["run/x"].dtype.metadata is None  # True
+    file["run/x"].id.get_create_plist().get_chunk()  # (10, 3)
+```
+
+With `install()`, every library in the process that imports h5py gets this module. Call it before the first of them:
+
+```python no-run
+import torchhdf5.h5py
+
+torchhdf5.h5py.install()
+import anndata  # reads and writes its files with torchhdf5
+```
+
+Each process needs its own call, also one that a `DataLoader` starts with "spawn".
 
 ## What is shorter or quicker here
 
@@ -59,13 +91,16 @@ with h5py.File("data.h5", "r", library="numpy") as file:
 
 ## What is not there
 
+In both:
+
+- External files as the place of new data, parallel HDF5 with MPI, and the drivers for files in several parts.
+- New datasets with szip, and new numbers of forms that no processor has, such as floats of 24 bits.
+- Selections of single points in virtual datasets, and files with an image of the metadata cache.
+- SZ, SZ3, SPERR and HTJ2K need the package hdf5plugin, see [Other filters](writing.md#other-filters).
+
+With tensors, these are missing too, and the module `torchhdf5.h5py` has them:
+
 - The low-level API (`h5py.h5d`, `h5py.h5s` and so on), and `dataset.id`.
-- Filters that are only for new files: `scaleoffset`, and those of hdf5plugin other than zstd and lz4.
-- New files with a `userblock_size`, external files as the place of new data, and files in memory that change
-  (`driver="core"`). Parallel HDF5 with MPI is not there either.
-- Writing through a virtual dataset, and new references to a region.
-- Committed datatypes as objects: `file["type"]` is an error, and datasets of such a type work.
-- Reading SZ, SZ3, SPERR, HTJ2K and LZO, selections of single points in virtual datasets, and files with an image of the
-  metadata cache.
+- New files in memory (`driver="core"`, or an open file of Python), and new references to a region.
 
 Each of these is an error that says so.
