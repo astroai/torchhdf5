@@ -4,9 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use bolide_base::Error;
 use bolide_base::lock::Lock;
 use bolide_base::slow::wait_for_all;
+use bolide_base::{Error, Version};
 
 use crate::attribute;
 use crate::dataset::{About, Dataset};
@@ -95,7 +95,7 @@ impl File {
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Arc<File>> {
         let path = path.as_ref();
         let source = bolide_base::File::open(path)?;
-        let disk = source.file().clone();
+        let disk = (source.file().clone(), (!source.is_young()).then(|| source.opened()));
         let file = Self::of(Place::Near(Arc::new(source)), Some(disk), Some(path.to_path_buf()), options);
         file.map_err(|error| error.at(path.display()))
     }
@@ -107,11 +107,12 @@ impl File {
 
     fn of(
         place: Place,
-        disk: Option<Arc<std::fs::File>>,
+        disk: Option<(Arc<std::fs::File>, Option<Version>)>,
         path: Option<PathBuf>,
         options: Options,
     ) -> Result<Arc<File>> {
-        let store = Store::open(place, disk)?;
+        let (disk, seen) = disk.unzip();
+        let store = Store::open(place, disk, seen.flatten())?;
         if store.is_open_elsewhere && !options.while_written {
             return Err(Error::File(
                 "another program has this file open to write, or has ended without closing it, so what is in it may be \

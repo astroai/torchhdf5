@@ -63,5 +63,4 @@ def test_long_writes(versions, tmp_path, what, name, stays_open):
                 count += 1
         finally:
             writer.kill()
-    print(what, name, stays_open, count, answers)
     assert answers == {(1.0,), (2.0,)}

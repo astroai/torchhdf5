@@ -21,7 +21,7 @@ use crate::read::{Elements, Race, Storage, Where, first, print, read};
 use crate::request::{Axis, Request};
 use crate::space::Space;
 use crate::store::Place;
-use crate::sure::{is_settled, until_sure};
+use crate::sure::until_sure;
 use crate::virtuals::{Mapping, Selection, are_apart};
 
 /// What the header of a dataset says.
@@ -250,13 +250,7 @@ fn old_fill_value(message: &[u8]) -> Result<Option<Vec<u8>>> {
 }
 
 /// Parts of files without any format, one after the other.
-struct Segments(Vec<(Range<u64>, Raw, u64)>);
-
-struct Raw {
-    file: Timed<bolide_base::File>,
-    /// Whether every change since it was opened has given it another version.
-    is_settled: bool,
-}
+struct Segments(Vec<(Range<u64>, Timed<bolide_base::File>, u64)>);
 
 impl Segments {
     fn open(file: &Arc<File>, message: &[u8]) -> Result<Self> {
@@ -276,10 +270,9 @@ impl Segments {
             let Some(path) = file.locate(&name)? else {
                 return Err(Error::Missing(format!("the file {name} with the data is not there")));
             };
-            let raw = bolide_base::File::open(path)?;
-            let raw = Raw { is_settled: is_settled(&raw.opened()), file: Timed(raw) };
+            let raw = Timed(bolide_base::File::open(path)?);
             if len == u64::MAX >> (64 - 8 * sizes.length) {
-                len = raw.file.size().saturating_sub(offset);
+                len = raw.size().saturating_sub(offset);
             }
             let Some(end) = start.checked_add(len) else { return damaged("a file with data is impossibly long") };
             parts.push((start..end, raw, offset));
@@ -290,14 +283,14 @@ impl Segments {
 
     /// The same as [`Store::read_whole`](crate::store::Store::read_whole) for these files.
     fn read_whole(&self, mut work: impl FnMut() -> Result<()>, print: impl Fn() -> u64) -> Result<()> {
-        let is_quiet = || self.0.iter().all(|(_, raw, _)| raw.is_settled && raw.file.0.is_unchanged());
+        let is_quiet = || self.0.iter().all(|(_, raw, _)| raw.0.is_unchanged());
         if is_quiet() {
             let made = work();
             if is_quiet() {
                 return made;
             }
         }
-        let files: Vec<_> = self.0.iter().map(|(_, raw, _)| &**raw.file.0.file()).collect();
+        let files: Vec<_> = self.0.iter().map(|(_, raw, _)| &**raw.0.file()).collect();
         until_sure(&files, work, print)
     }
 }
@@ -316,7 +309,7 @@ impl Source for Segments {
             let here = (range.end - at).min(out.len() as u64);
             let (now, later) = out.split_at_mut(here as usize);
             let start = offset.saturating_add(at - range.start);
-            raw.file.read_at(now, start)?;
+            raw.read_at(now, start)?;
             (out, at) = (later, at + here);
         }
         Ok(())
@@ -326,7 +319,7 @@ impl Source for Segments {
         let first = self.0.partition_point(|part| part.0.end <= range.start);
         for (part, raw, offset) in self.0[first..].iter().take_while(|part| part.0.start < range.end) {
             let (start, end) = (range.start.max(part.start), range.end.min(part.end));
-            raw.file.prepare(offset.saturating_add(start - part.start)..offset.saturating_add(end - part.start));
+            raw.prepare(offset.saturating_add(start - part.start)..offset.saturating_add(end - part.start));
         }
     }
 }

@@ -6,14 +6,16 @@ import weakref
 
 # The file systems of this process, and those of the processes that it was forked from. A fork has the connections of the
 # old process too. If the last user of such a file system went away here, it would close them, and take them out of the
-# list of what the old process waits for, which both share. Then that process would wait for its server for ever.
-_ours, _theirs = weakref.WeakSet(), []
-
+# list of what the old process waits for, which both share. Then that process would wait for its server for ever. Two of them
+# can be equal, so they go by their ids.
+_ours, _theirs = weakref.WeakValueDictionary(), []
 
 if hasattr(os, "register_at_fork"):
     # They are held before the fork, because fsspec forgets them right after it.
     os.register_at_fork(
-        before=lambda: _theirs.append(list(_ours)), after_in_parent=lambda: _theirs.pop(), after_in_child=_ours.clear
+        before=lambda: _theirs.append(list(_ours.values())),
+        after_in_parent=lambda: _theirs.pop(),
+        after_in_child=_ours.clear,
     )
 
 
@@ -37,7 +39,7 @@ class Remote:
 
     def __init__(self, system, path):
         self.system, self.path, self.process = system, path, os.getpid()
-        _ours.add(system)
+        _ours[id(system)] = system
         self.size = system.size(path)
         if self.size is None:
             raise OSError(f"{path}: the server does not say how long this file is")
@@ -47,7 +49,7 @@ class Remote:
             # The connections belong to the process that this one was forked from. So this one gets its own.
             make, given = self.system.__reduce__()[:2]
             self.system = make(*given)
-            _ours.add(self.system)
+            _ours[id(self.system)] = self.system
             self.process = os.getpid()
         starts, ends = zip(*ranges)
         return self.system.cat_ranges([self.path] * len(starts), list(starts), list(ends), on_error="raise")

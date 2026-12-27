@@ -256,8 +256,9 @@ in a worker of a `DataLoader`. `threads=` changes that.
 A damaged file gives an error, and no crash or invented numbers, as far as the damage can be seen. The same goes for a
 file that another program cuts off during a read, also if it puts the rest back at once. HDF5 itself fills in zeros and
 says nothing. After each read, the times of the file show whether anybody wrote to it meanwhile. If so, everything is
-read again, until nobody writes meanwhile or the same comes out three times in a row. So numbers of two versions of a
-file are not mixed.
+read again, until nobody writes meanwhile or the same comes out for a while. So numbers of two versions of a file are not
+mixed. If a program writes over the file without any pause, there is an error after two seconds. Nobody can see it in the
+times if a program writes over old bytes through mapped memory or with `O_DIRECT`.
 
 Long plain arrays that are in memory already are copied from where the system shows the file, which is quicker than to
 read them. If the file is cut off then, the system sends the signal SIGBUS. So the first such read puts a handler for it

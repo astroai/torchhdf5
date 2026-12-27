@@ -9,14 +9,14 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 
 use bolide_base::lock::Lock;
 use bolide_base::slow::{Timed, Together, is_slow, is_very_slow};
-use bolide_base::steady::wait_for_write;
+use bolide_base::steady::version_at_rest;
 use bolide_base::{Source, Version};
 
 use crate::cursor::{Cursor, Sizes, is_right};
 use crate::error::{Error, Result, damaged, unsupported};
 use crate::near::{Fetched, Parts, part_of};
 use crate::read::Kept as Chunks;
-use crate::sure::{is_settled, read_again, until_sure};
+use crate::sure::{read_again, until_sure};
 
 /// Structures are small and lie close together, so they are read in blocks of this size, which stay in memory.
 const BLOCK: u64 = 16 << 10;
@@ -209,8 +209,8 @@ pub struct Store {
     here: Arc<Here>,
     /// Decoded chunks by the address of their dataset, and their own one.
     chunks: Lock<Arc<Chunks>>,
-    /// The file as it was at the last look, and whether every change since then has given it another version.
-    seen: Lock<Option<(Version, bool)>>,
+    /// The version at the last look, or None if somebody could change the file and leave it with the same one.
+    seen: Lock<Option<Version>>,
     /// Goes up when the file is seen to have changed. What was read before does not stay in memory then.
     changes: AtomicU64,
     /// So many requests read everything again at the moment, because the file changes.
@@ -222,10 +222,9 @@ pub struct Store {
 }
 
 impl Store {
-    /// `disk` is the same file, if the system has it.
-    pub fn open(place: Place, disk: Option<Arc<fs::File>>) -> Result<Self> {
+    /// `disk` is the same file, if the system has it, and `seen` its version, see [`version_at_rest`].
+    pub fn open(place: Place, disk: Option<Arc<fs::File>>, seen: Option<Version>) -> Result<Self> {
         let here: Arc<Here> = Arc::default();
-        let seen = disk.as_ref().and_then(|disk| Version::now(disk).ok()).map(|now| (now, is_settled(&now)));
         let place = match place {
             Place::Near(source) => Place::Near(Arc::new(Timed(source))),
             Place::Far(source) => Place::Far(Arc::new(Seen { source, here: here.clone() })),
@@ -343,17 +342,12 @@ impl Store {
         let Some(disk) = &self.disk else { return true };
         let now = Version::now(disk).ok();
         let mut seen = self.seen.lock();
-        if let (Some((before, is_known)), Some(now)) = (&*seen, now)
-            && *before == now
-            && (*is_known || !is_settled(&now))
-        {
-            return *is_known;
+        if seen.is_some() && *seen == now {
+            return true;
         }
-        // Its time is that at which a call began to write to it. Whoever reads next should not see half of that.
-        wait_for_write(disk);
-        let now = Version::now(disk).ok();
-        *seen = now.map(|now| (now, is_settled(&now)));
-        self.size.fetch_max(now.map_or(0, |now| now.size), SeqCst);
+        // Whoever reads next should not see half of what somebody writes now.
+        *seen = version_at_rest(disk);
+        self.size.fetch_max(seen.or(now).map_or(0, |now| now.size), SeqCst);
         // Whoever read something before the first of these does not keep it, and whoever got something out of memory
         // before the second one reads it again.
         self.changes.fetch_add(1, SeqCst);
@@ -368,7 +362,7 @@ impl Store {
 
     /// Whether every change from now on will be seen.
     fn is_settled(&self) -> bool {
-        self.disk.is_none() || self.seen.lock().as_ref().is_some_and(|seen| seen.1)
+        self.disk.is_none() || self.seen.lock().is_some()
     }
 
     /// The answer of `work`, which reads something from the file, or None if somebody wrote to the file meanwhile.

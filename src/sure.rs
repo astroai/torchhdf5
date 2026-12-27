@@ -7,28 +7,10 @@
 
 use std::cell::RefCell;
 use std::fs;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use bolide_base::steady;
-use bolide_base::{Source, Version};
+use bolide_base::{Source, steady};
 
 use crate::error::Result;
-
-/// The times of files go on in steps of up to 10 ms, so a second change within a step looks like none.
-const STEP_NS: i64 = 20_000_000;
-/// Some file systems count in steps of 1 or 2 s.
-const LONG_STEP_NS: i64 = 3_000_000_000;
-
-/// Whether each change from now on gives a file another version than this one.
-pub fn is_settled(version: &Version) -> bool {
-    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else { return false };
-    let is_old = |time: i64| {
-        let step = if time % 1_000_000_000 == 0 { LONG_STEP_NS } else { STEP_NS };
-        // The clock of a server can be ahead of this one. Any time can be set that is far ahead, and no change gets it.
-        (now.as_nanos() as i64).abs_diff(time) > step as u64
-    };
-    is_old(version.modified_ns) && is_old(version.changed_ns)
-}
 
 /// Reads bytes until nobody has written to the file meanwhile, as [`until_sure`] does it.
 pub fn read_again(files: &[&fs::File], source: &dyn Source, out: &mut [u8], at: u64) -> Result<()> {
@@ -76,17 +58,5 @@ mod tests {
         assert_eq!(tries(&[10, 1]), 2);
         assert!(tries(&[10, 11]) >= 4);
         fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn a_time_says_enough_after_a_while() {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as i64 | 1;
-        let at =
-            |changed_ns, modified_ns| is_settled(&Version { device: 1, inode: 1, size: 1, modified_ns, changed_ns });
-        let (second, year) = (1_000_000_000, 365 * 86400 * 1_000_000_000);
-        assert!(at(now - second, now - second) && at(now - second, now + year));
-        assert!(!at(now, now - second) && !at(now - second, now));
-        // One second ago, or a little less, on a file system that counts in seconds.
-        assert!(!at(now / second * second, now - second) && at((now / second - 5) * second, now - second));
     }
 }
