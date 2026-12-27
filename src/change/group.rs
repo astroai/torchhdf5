@@ -122,13 +122,22 @@ fn target(target: &Target) -> Result<pen::Target<'_>> {
 
 impl Hand<'_> {
     /// Makes a group that nobody refers to. With an order, it knows in which one its links and attributes were made.
-    pub fn new_group(&mut self, links: &[(String, Target)], is_ordered: bool) -> Result<u64> {
+    /// `others` are more messages for it.
+    pub fn new_group(&mut self, links: &[(String, Target)], is_ordered: bool, others: Vec<Line>) -> Result<u64> {
+        if !is_ordered
+            && links.len() > LISTED
+            && let Some(table) = self.new_table(links)?
+        {
+            let lines: Vec<_> = [Line::new(kind::SYMBOL_TABLE, table)].into_iter().chain(others).collect();
+            return self.new_header(&lines, 160);
+        }
         let info = Pen(vec![0, u8::from(is_ordered)]);
         let info = if is_ordered { info.u64(links.len() as u64) } else { info }.all(&[NOWHERE; 2]).0;
         let mut lines = vec![Line::new(kind::LINK_INFO, info), Line::new(kind::GROUP_INFO, vec![0, 0])];
         for (order, (name, to)) in (0..).zip(links) {
             lines.push(Line::new(kind::LINK, pen::link(name, &target(to)?, is_ordered.then_some(order))));
         }
+        lines.extend(others);
         self.new_header(&lines, 160)
     }
 
@@ -240,26 +249,33 @@ impl Hand<'_> {
 
     /// Makes a table of messages, if a table has a place for all of them.
     fn make_table(&mut self, draft: &mut Draft) -> Result<()> {
-        if (self.state.halves.list, self.state.halves.group) != tree::HALVES {
-            return Ok(());
-        }
         let mut links = vec![];
         for line in draft.lines.iter().filter(|line| line.kind == kind::LINK) {
             let link = link::parse(self.store, &line.data)?;
             let Ok(name) = String::from_utf8(link.name) else { return Ok(()) };
-            links.push((
-                name,
-                match link.target {
-                    Target::Object(address) => Ok(address),
-                    Target::Path(path) => Err(path),
-                    Target::Other { .. } | Target::Unknown(_) => return Ok(()),
-                },
-            ));
+            links.push((name, link.target));
         }
-        let table = tree::links(self, links)?;
-        [kind::LINK, kind::LINK_INFO, kind::GROUP_INFO].into_iter().for_each(|kind| draft.remove(kind));
-        draft.set(kind::SYMBOL_TABLE, table);
+        if let Some(table) = self.new_table(&links)? {
+            [kind::LINK, kind::LINK_INFO, kind::GROUP_INFO].into_iter().for_each(|kind| draft.remove(kind));
+            draft.set(kind::SYMBOL_TABLE, table);
+        }
         Ok(())
+    }
+
+    /// The message about a new table with these links, or None if a table has no place for one of them.
+    fn new_table(&mut self, links: &[(String, Target)]) -> Result<Option<Vec<u8>>> {
+        if (self.state.halves.list, self.state.halves.group) != tree::HALVES {
+            return Ok(None);
+        }
+        let link = |(name, target): &(String, Target)| match target {
+            Target::Object(address) => Some((name.clone(), Ok(*address))),
+            Target::Path(path) => Some((name.clone(), Err(path.clone()))),
+            Target::Other { .. } | Target::Unknown(_) => None,
+        };
+        match links.iter().map(link).collect() {
+            Some(links) => tree::links(self, links).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Says where the tree and the heap of a table are now.

@@ -473,3 +473,106 @@ def test_scales(tmp_path):
             file["data"].dims[2].attach_scale(file["x"])
         with pytest.raises(ValueError):
             file["data"].make_scale()
+
+
+def write_all_kinds(file):
+    """Something of everything that a copy has to bring along."""
+    group = file.create_group("some", track_order=True)
+    group.attrs["title"] = "a long text"
+    group["numbers"] = np.arange(24.0).reshape(4, 6)
+    group.create_dataset(
+        "packed", data=np.arange(5000).reshape(100, 50), chunks=(9, 7), compression="gzip", shuffle=True
+    )
+    group.create_dataset("grows", (3, 4), "i2", maxshape=(None, 4), chunks=(2, 4), fillvalue=7)[1] = 5
+    group.create_dataset(
+        "words", data=["a", "", "ccc"] * 30, dtype=h5py.string_dtype(), chunks=(11,), compression="gzip"
+    )
+    group.create_dataset("late", (5,), "f4", fillvalue=2.5)
+    lists = np.empty(4, object)
+    lists[:] = [np.arange(i, dtype="i4") for i in range(4)]
+    group.create_dataset("lists", data=lists, dtype=h5py.vlen_dtype("i4"))
+    nested = file.create_dataset("some/table", (3,), [("name", h5py.string_dtype()), ("place", h5py.ref_dtype)])
+    nested[1] = ("one", group["numbers"].ref)
+    group["deep/er/x"] = 1
+    group["again"] = group["numbers"]
+    group["loop"] = group
+    group["deep/up"] = group["deep"]
+    group["path"] = h5py.SoftLink("/some/numbers")
+    group["nowhere"] = h5py.SoftLink("/some/none")
+    group["far"] = h5py.ExternalLink("far.h5", "/x")
+    group["kind"] = np.dtype("f4")
+    group.create_dataset("typed", data=np.ones(3, "f4"), dtype=group["kind"])
+    group["x"] = np.arange(6)
+    group["x"].make_scale("x")
+    group["numbers"].dims[1].attach_scale(group["x"])
+    file["outside"] = 1
+    places = group.create_dataset("places", (4,), h5py.ref_dtype, chunks=(2,), compression="gzip")
+    places[:3] = np.array([group.ref, file["outside"].ref, group["x"].ref], h5py.ref_dtype)
+    many = group.create_group("many")
+    for i in range(300):
+        many[f"m{i}"] = i
+        many.attrs[f"m{i}"] = i
+
+
+def follow(group, has_references):
+    """Everything in a group. What references lead to has its path there, or nothing if it is somewhere else."""
+    found = {}
+
+    def address(thing):
+        return h5py.h5o.get_info(thing.id).addr
+
+    # An object with several names gets the first one.
+    names = {address(group): "."}
+    group.visititems(lambda name, thing: names.setdefault(address(thing), name) and None)
+
+    def value(x):
+        if isinstance(x, h5py.Reference):
+            return names.get(address(group.file[x])) if x and has_references else None
+        if isinstance(x, np.ndarray) and x.dtype.kind == "O":
+            return [value(one) for one in x]
+        if isinstance(x, (np.ndarray, np.void)) and x.dtype.names:
+            return [value(x[name]) for name in x.dtype.names]
+        return x.tolist() if hasattr(x, "tolist") else x
+
+    def visit(name, thing):
+        found[name] = {name: value(x) for name, x in thing.attrs.items()}
+        if isinstance(thing, h5py.Dataset):
+            found[name][""] = (value(thing[()]), thing.shape, thing.maxshape, thing.chunks, str(thing.dtype))
+            found[name]["names"] = h5py.h5o.get_info(thing.id).rc
+            found[name]["filters"] = (thing.compression, thing.shuffle, value(thing.fillvalue))
+        elif isinstance(thing, h5py.Group):
+            links = {name: thing.get(name, getlink=True) for name in thing}
+            found[name][""] = [(name, type(link).__name__, vars(link)) for name, link in links.items()]
+
+    group.visititems(visit)
+    return found
+
+
+@pytest.mark.parametrize("version", ["earliest", "latest"])
+def test_copies_to_another_file(version, tmp_path):
+    with h5py.File(tmp_path / "far.h5", "w") as file:
+        file["x"] = [1, 2]
+    with h5py.File(tmp_path / "start.h5", "w", libver=version) as file:
+        write_all_kinds(file)
+    options = [{}, {"shallow": True}, {"expand_soft": True}, {"expand_external": True}, {"without_attrs": True}]
+    for i, more in enumerate(options):
+        with h5py.File(tmp_path / "start.h5") as start, h5py.File(tmp_path / f"theirs{i}.h5", "w") as end:
+            start.copy("some", end, name="other", **more)
+        for mode in ("r", "r+"):
+            with (
+                h5.File(tmp_path / "start.h5", mode) as start,
+                h5.File(tmp_path / f"ours{i}{mode}.h5", "w") as end,
+            ):
+                start.copy(start["some"], end, name="other", **more)
+            with h5py.File(tmp_path / f"ours{i}{mode}.h5") as ours, h5py.File(tmp_path / f"theirs{i}.h5") as theirs:
+                # The HDF5 library lets some references lead to where something else is in the new file.
+                same_things(follow(ours["other"], False), follow(theirs["other"], False))
+                if not more:
+                    with h5py.File(tmp_path / "start.h5") as start:
+                        same_things(follow(ours["other"], True), follow(start["some"], True))
+
+
+def same_things(ours, theirs):
+    assert list(ours) == list(theirs)
+    for name in theirs:
+        assert ours[name] == theirs[name], name

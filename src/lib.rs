@@ -36,6 +36,7 @@ mod virtuals;
 mod write;
 
 pub use bolide_base::{Array, DType, Error, Result, Source};
+pub use change::Copying;
 pub use columns::{Column, Item};
 pub use dataset::{About, Ask, Dataset, whole};
 pub use datatype::{Class, Datatype};

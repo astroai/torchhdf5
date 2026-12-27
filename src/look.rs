@@ -23,6 +23,8 @@ pub enum Eye {
     /// The first time, with the number of changes that somebody has seen before. After another one, this look is for
     /// nothing.
     First(u64),
+    /// Nobody else can change the file meanwhile.
+    Alone,
     /// Later, for a file that changes.
     Again(Arc<Again>),
 }

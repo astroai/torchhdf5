@@ -544,7 +544,7 @@ impl Store {
         for (store, changes) in &mut locked {
             store.settle_by(needs, changes)?;
         }
-        let look = locked.iter().map(|(store, _)| (store.name(), Eye::First(store.version())));
+        let look = locked.iter().map(|(store, _)| (store.name(), Eye::Alone));
         let _within = Within::new(Some(Look::new(look.collect())));
         let others: Vec<&Store> = stores.iter().copied().filter(|store| !store.can_change()).collect();
         work(&others)
@@ -595,7 +595,7 @@ impl Store {
             Needs::Elements(address) => Some(address),
             Needs::Everything => None,
         };
-        let _within = Within::new(Some(Look::new(vec![(self.name(), Eye::First(self.version()))])));
+        let _within = Within::new(Some(Look::new(vec![(self.name(), Eye::Alone)])));
         changes.hand(self)?.settle(dataset)
     }
 
@@ -617,8 +617,34 @@ impl Store {
             return Err(Error::Argument("nobody can change a file while it is read".into()));
         }
         let mut changes = ours.changes.lock();
-        let _within = Within::new(Some(Look::new(vec![(self.name(), Eye::First(self.version()))])));
+        let _within = Within::new(Some(Look::new(vec![(self.name(), Eye::Alone)])));
         work(&mut changes)
+    }
+
+    /// The same with everything that is in another file, which nobody changes meanwhile either.
+    pub fn change_from<T: Hash>(&self, other: &Store, mut work: impl FnMut(&mut Hand<'_>) -> Result<T>) -> Result<T> {
+        let all = |hand: &mut Hand<'_>, work: &mut dyn FnMut(&mut Hand<'_>) -> Result<T>| {
+            hand.settle(None)?;
+            work(hand)
+        };
+        if self.name() == other.name() {
+            return self.change(|hand| all(hand, &mut work));
+        }
+        let Some(theirs) = other.ours() else { return self.change(|hand| other.look(|| work(hand))) };
+        if look::at(other.name()).is_some() {
+            return Err(Error::Argument("nobody can change a file while it is read".into()));
+        }
+        // All threads lock files in the same order.
+        let mut changes = None;
+        if other.name() < self.name() {
+            changes = Some(theirs.changes.lock());
+        }
+        self.change(|hand| {
+            let mut changes = changes.unwrap_or_else(|| theirs.changes.lock());
+            other.settle_by(Needs::Everything, &mut changes)?;
+            let _within = Within::new(Some(Look::new(vec![(other.name(), Eye::Alone)])));
+            work(hand)
+        })
     }
 
     /// We have written to these places of the file, so what was read of them before is out of date.

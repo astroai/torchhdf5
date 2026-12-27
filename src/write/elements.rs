@@ -276,7 +276,7 @@ fn fixed<'a>(texts: &[&str], padding: Padding, size: usize) -> Result<Cow<'a, [u
 }
 
 /// Puts lists into pieces of a heap, and says for each how many elements it has and where it is.
-fn heap<'a>(out: &mut dyn Out, lists: impl Iterator<Item = (usize, &'a [u8])>) -> Result<Vec<u8>> {
+pub fn heap<'a>(out: &mut dyn Out, lists: impl Iterator<Item = (usize, &'a [u8])>) -> Result<Vec<u8>> {
     /// A piece begins a new one when it has so many bytes, or so many lists.
     const FULL: (usize, u16) = (1 << 20, u16::MAX);
     let mut slots = Pen::default();

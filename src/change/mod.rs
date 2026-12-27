@@ -3,6 +3,7 @@
 //! Every step first writes to parts of the file that nobody refers to, and then changes a single place that refers to them.
 //! So a program that ends in the middle leaves a file that is as before the step or as after it, and never a broken one.
 
+mod copy;
 mod data;
 mod group;
 mod header;
@@ -10,6 +11,8 @@ mod index;
 mod object;
 mod room;
 mod scales;
+
+pub use copy::Copying;
 
 use std::collections::BTreeMap;
 use std::fs::{self, TryLockError};

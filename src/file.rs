@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock};
 
 use bolide_base::lock::Lock;
 use bolide_base::slow::wait_for_all;
-use bolide_base::{Error, Version};
+use bolide_base::{Error, Version, steady};
 
 use crate::attribute;
 use crate::dataset::{About, Dataset};
@@ -15,7 +15,7 @@ use crate::error::{Result, damaged, unsupported};
 use crate::link::{self, Link, Target};
 use crate::look::share;
 use crate::object::{Header, kind};
-use crate::store::{Place, Store};
+use crate::store::{Needs, Place, Store};
 use crate::values::Part;
 
 /// Which other files a file can lead to, by a link or by a dataset whose data is elsewhere.
@@ -507,6 +507,13 @@ impl Group {
             here = file.group(address);
         }
         Ok(Some((here.file, here.address)))
+    }
+
+    /// The file and the address to which a path leads.
+    pub(crate) fn place_of(&self, path: &str) -> Result<Option<(Arc<File>, u64)>> {
+        let find = || Self { address: self.address_now()?, ..self.clone() }.find(path, 0);
+        let print = |found: &Somewhere| steady::print(&found.as_ref().map(|found| found.1));
+        self.file.store.look_by(Needs::Structures, find, print)
     }
 
     /// The link with this name.

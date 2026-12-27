@@ -20,9 +20,13 @@ pub mod kind {
     pub const GROUP_INFO: u16 = 0x0a;
     pub const FILTERS: u16 = 0x0b;
     pub const ATTRIBUTE: u16 = 0x0c;
+    pub const COMMENT: u16 = 0x0d;
+    pub const OLD_TIME: u16 = 0x0e;
     pub const CONTINUATION: u16 = 0x10;
     pub const SYMBOL_TABLE: u16 = 0x11;
     pub const SHARED_TABLE: u16 = 0x0f;
+    /// When it was changed last.
+    pub const TIME: u16 = 0x12;
     pub const ATTRIBUTE_INFO: u16 = 0x15;
     /// How many names an object has, if that is not one.
     pub const REFERENCE_COUNT: u16 = 0x16;

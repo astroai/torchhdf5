@@ -8,6 +8,7 @@ use crate::heap::FractalHeap;
 use crate::object::{Header, in_shared_heap, kind, shared};
 use crate::space::Space;
 use crate::store::Store;
+use crate::write::pen::Pen;
 
 #[derive(Clone, Debug)]
 pub struct Attribute {
@@ -112,6 +113,54 @@ pub fn name_of(message: &[u8]) -> Result<Vec<u8>> {
         return damaged("an attribute ends too early");
     };
     Ok(name.split(|&byte| byte == 0).next().unwrap_or(&[]).to_vec())
+}
+
+/// The messages of all attributes, with their order. If the object does not know that, they come by name.
+pub fn messages(store: &Store, header: &Header) -> Result<Vec<(u16, Vec<u8>)>> {
+    Ok(all(store, header)?.into_iter().map(|raw| (raw.order as u16, raw.message)).collect())
+}
+
+/// The parts of a message about an attribute.
+pub struct Pieces {
+    /// With the zero at its end.
+    name: Vec<u8>,
+    is_utf8: bool,
+    pub datatype: Vec<u8>,
+    space: Vec<u8>,
+    pub data: Vec<u8>,
+}
+
+impl Pieces {
+    pub fn of(store: &Store, message: &[u8]) -> Result<Self> {
+        let Head { version, flags, lengths, start } = head(message)?;
+        let mut cursor = Cursor::new(message);
+        cursor.skip(start)?;
+        let mut next = |len: usize| {
+            let bytes = cursor.take(len)?.to_vec();
+            cursor.skip(if version == 1 { len.next_multiple_of(8) - len } else { 0 })?;
+            Ok(bytes)
+        };
+        let (name, mut datatype, mut space) = (next(lengths[0])?, next(lengths[1])?, next(lengths[2])?);
+        if flags & 1 != 0 {
+            datatype = shared(store, &datatype, kind::DATATYPE)?;
+        }
+        if flags & 2 != 0 {
+            space = shared(store, &space, kind::DATASPACE)?;
+        }
+        let data = Attribute::parse(store, message)?.data;
+        Ok(Self { name, is_utf8: version == 3 && message[8] == 1, datatype, space, data })
+    }
+
+    /// A message with them.
+    pub fn message(&self) -> Result<Vec<u8>> {
+        let Self { name, is_utf8, datatype, space, data } = self;
+        let mut pen = Pen(vec![3, 0]);
+        for part in [name, datatype, space] {
+            let Ok(len) = u16::try_from(part.len()) else { return unsupported("an attribute with a very long name") };
+            pen = pen.u16(len);
+        }
+        Ok(pen.put(&[u8::from(*is_utf8)]).put(name).put(datatype).put(space).put(data).0)
+    }
 }
 
 impl Attribute {

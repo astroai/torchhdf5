@@ -108,26 +108,56 @@ impl Form {
         if self.fill.is_empty() { vec![0; self.bytes] } else { self.fill.repeat(self.bytes / self.size) }
     }
 
-    /// The numbers of a chunk that the file has.
     fn load(&self, store: &Store, place: &index::Place, room: &mut Room) -> Result<Vec<u8>> {
-        let mut plain = vec![0; self.bytes];
-        if self.pipeline.is_empty() {
-            store.read_into(&mut plain, place.address)?;
-            return Ok(plain);
-        }
-        self.pipeline.fits(place.len, place.mask, self.bytes as u64)?;
-        let packed = store.source().read_range({
-            let start = store.position(place.address, place.len)?;
-            start..start + place.len
-        })?;
-        self.pipeline.undo(&packed, place.mask, &mut plain, room)?;
-        Ok(plain)
+        load(store, &self.pipeline, self.bytes, place, room)
     }
+}
 
-    /// All filters as a mask, for a chunk without any.
-    fn no_filters(&self) -> u32 {
-        (0..self.pipeline.0.len().min(32)).fold(0, |mask, i| mask | 1 << i)
+/// The elements of a chunk with so many bytes that the file has.
+pub fn load(
+    store: &Store,
+    pipeline: &Pipeline,
+    bytes: usize,
+    place: &index::Place,
+    room: &mut Room,
+) -> Result<Vec<u8>> {
+    let start = store.position(place.address, if pipeline.is_empty() { bytes as u64 } else { place.len })?;
+    if pipeline.is_empty() {
+        let mut plain = vec![0; bytes];
+        store.read_into(&mut plain, place.address)?;
+        return Ok(plain);
     }
+    pipeline.fits(place.len, place.mask, bytes as u64)?;
+    let packed = store.source().read_range(start..start + place.len)?;
+    let mut plain = vec![0; bytes];
+    pipeline.undo(&packed, place.mask, &mut plain, room)?;
+    Ok(plain)
+}
+
+/// All chunks that a dataset has: where each of them begins, and where it is in the file.
+pub fn entries(store: &Store, chunks: &Chunks, bytes: usize, pipeline: &Pipeline, shape: &[u64]) -> Result<Vec<Entry>> {
+    let axes: Vec<Vec<u64>> =
+        shape.iter().zip(&chunks.shape).map(|(length, chunk)| (0..length.div_ceil(*chunk)).collect()).collect();
+    let mut found = vec![];
+    let is_filtered = !pipeline.is_empty();
+    index::find(store, chunks, bytes as u64, is_filtered, &Cells { axes: &axes }, &mut |i, place| {
+        found.push((i, place));
+    })?;
+    // All filters as a mask, for a chunk without any.
+    let no_filters = (0..pipeline.0.len().min(32)).fold(0, |mask, i| mask | 1 << i);
+    let entry = |(mut number, place): (usize, index::Place)| {
+        let mut start = vec![0; axes.len()];
+        for axis in (0..axes.len()).rev() {
+            start[axis] = (number % axes[axis].len()) as u64 * chunks.shape[axis];
+            number /= axes[axis].len();
+        }
+        let is_edge =
+            start.iter().zip(&chunks.shape).zip(shape).any(|((start, chunk), &length)| start + chunk > length);
+        let (len, mask) =
+            if chunks.is_edge_plain && is_edge { (bytes as u32, no_filters) } else { (place.len as u32, place.mask) };
+        (start, Place { address: place.address, len, mask })
+    };
+    Ok(found.into_iter().map(entry).collect())
 }
 
 impl Elements<'_> {
@@ -561,35 +591,7 @@ impl Hand<'_> {
             let tree = Tree { store, half: self.state.halves.chunks, chunk: &form.chunk, element: form.size as u64 };
             return tree.entries(root);
         }
-        let axes: Vec<Vec<u64>> =
-            shape.iter().zip(&form.chunk).map(|(length, chunk)| (0..length.div_ceil(*chunk)).collect()).collect();
-        let mut found = vec![];
-        index::find(
-            store,
-            chunks,
-            form.bytes as u64,
-            !form.pipeline.is_empty(),
-            &Cells { axes: &axes },
-            &mut |i, place| {
-                found.push((i, place));
-            },
-        )?;
-        let entry = |(mut number, place): (usize, index::Place)| {
-            let mut start = vec![0; axes.len()];
-            for axis in (0..axes.len()).rev() {
-                start[axis] = (number % axes[axis].len()) as u64 * form.chunk[axis];
-                number /= axes[axis].len();
-            }
-            let is_edge =
-                start.iter().zip(&form.chunk).zip(shape).any(|((start, chunk), &length)| start + chunk > length);
-            let (len, mask) = if chunks.is_edge_plain && is_edge {
-                (form.bytes as u32, form.no_filters())
-            } else {
-                (place.len as u32, place.mask)
-            };
-            (start, Place { address: place.address, len, mask })
-        };
-        Ok(found.into_iter().map(entry).collect())
+        entries(store, chunks, form.bytes, &form.pipeline, shape)
     }
 
     /// Gives a dataset another shape. Elements that it gets have the fill value, and those that it loses are gone.

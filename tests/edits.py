@@ -227,10 +227,20 @@ class Edits:
         if kind < 0.32:
             path = dice.choice(datasets)
             return f"name {new} for {path}", lambda file: file.__setitem__(new, file[path])
-        if kind < 0.36:
+        if kind < 0.35:
+            # Nobody copies a group into itself.
+            path = dice.choice([path for path in things if not f"{new}/".startswith(f"{path.rstrip('/')}/")] or [""])
+            options = {name: dice.random() < 0.2 for name in ("shallow", "expand_soft", "without_attrs")}
+            # h5py stops at a link that leads nowhere.
+            options["expand_soft"] &= all(
+                isinstance(file.get(link, getlink=True), h5py.ExternalLink) or link in file for link in links
+            )
+            step = f"copy {path} to {new} {options}", lambda file: file.copy(path, new, **options)
+            return step if path else None
+        if kind < 0.38:
             path = dice.choice([*things, "/nowhere/x"])
             return f"link {new} to {path}", lambda file: file.__setitem__(new, library(file).SoftLink(path))
-        if kind < 0.38:
+        if kind < 0.4:
             link = ("other.h5", "/x/y")
             return f"link {new} to a file", lambda file: file.__setitem__(new, library(file).ExternalLink(*link))
         if kind < 0.45:

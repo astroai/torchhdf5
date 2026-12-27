@@ -113,7 +113,7 @@ impl Drop for File {
 }
 
 /// Where a new object goes: a group that is there, the names of groups that are not, and its own name.
-struct Way<'a> {
+pub(super) struct Way<'a> {
     group: u64,
     missing: Vec<&'a str>,
     name: &'a str,
@@ -121,7 +121,7 @@ struct Way<'a> {
 
 impl Group {
     /// Looks for the place of a new object. It is an error if there is something.
-    fn way<'a>(&self, path: &'a str) -> Result<Way<'a>> {
+    pub(super) fn way<'a>(&self, path: &'a str) -> Result<Way<'a>> {
         let mut all: Vec<&str> = names(path).filter(|name| *name != ".").collect();
         let Some(name) = all.pop() else { return argument(format!("{path:?} is no name for a dataset or a group")) };
         all.iter().chain([&name]).try_for_each(|name| check(name).map(|_| ()))?;
@@ -151,7 +151,7 @@ impl Group {
     pub fn make_group(&self, path: &str, is_ordered: bool) -> Result<Group> {
         self.file.store.change(|hand| {
             let way = self.way(path)?;
-            let address = hand.new_group(&[], is_ordered)?;
+            let address = hand.new_group(&[], is_ordered, vec![])?;
             hand.insert(&way, Target::Object(address))
         })?;
         match self.get(path)? {
@@ -394,18 +394,18 @@ impl Draft {
 impl Hand<'_> {
     /// Makes the groups that are missing, and then a link to the first of them. They have an order if the group has one in
     /// which they are.
-    fn insert(&mut self, way: &Way<'_>, mut target: Target) -> Result<()> {
+    pub(super) fn insert(&mut self, way: &Way<'_>, mut target: Target) -> Result<()> {
         let mut name = way.name;
         let is_ordered = !way.missing.is_empty() && self.has_order(way.group)?;
         for group in way.missing.iter().rev() {
-            target = Target::Object(self.new_group(&[(name.into(), target)], is_ordered)?);
+            target = Target::Object(self.new_group(&[(name.into(), target)], is_ordered, vec![])?);
             name = group;
         }
         self.add_link(way.group, name, &target)
     }
 
     /// Says that an object has one name more or less.
-    fn count_names(&mut self, object: u64, change: i32) -> Result<()> {
+    pub fn count_names(&mut self, object: u64, change: i32) -> Result<()> {
         let mut draft = Draft::read(self.store, object)?;
         draft.names = draft.names.saturating_add_signed(change);
         self.put(draft)

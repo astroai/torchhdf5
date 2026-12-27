@@ -40,7 +40,9 @@ use crate::join::{Piece, for_files};
 use crate::store::{Place, Remote, Store};
 use crate::values::{Part, Pointer, load_many_into};
 use crate::virtuals::boxes;
-use crate::{Ask, Attributes, Dataset, File, Group, Object, Options, Others, Request, Target, load_many, whole};
+use crate::{
+    Ask, Attributes, Copying, Dataset, File, Group, Object, Options, Others, Request, Target, load_many, whole,
+};
 use attributes::{PyAttributes, Reference};
 use dataset::PyDataset;
 use file::PyFile;

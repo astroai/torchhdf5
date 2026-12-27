@@ -377,6 +377,67 @@ impl PyGroup {
     }
 
     /// The same group, with tensors on another device.
+    /// Copies a dataset or a group with everything in it. `source` is a path in this group, or something in any file. `dest`
+    /// is a path in this group, or another group, which can be in another file. Then the copy has the same name there, or
+    /// this `name`. Chunks are copied as they are, without unpacking.
+    ///
+    /// With `shallow`, groups in a group are empty. With `expand_soft`, what a link to a path leads to is copied, and not the
+    /// link, and with `expand_external` the same for a link to another file.
+    #[pyo3(signature = (source, dest, name=None, shallow=false, expand_soft=false, expand_external=false,
+                        expand_refs=false, without_attrs=false))]
+    #[expect(clippy::too_many_arguments)]
+    fn copy(
+        &self,
+        py: Python<'_>,
+        source: &Bound<'_, PyAny>,
+        dest: &Bound<'_, PyAny>,
+        name: Option<&str>,
+        shallow: bool,
+        expand_soft: bool,
+        expand_external: bool,
+        expand_refs: bool,
+        without_attrs: bool,
+    ) -> PyResult<()> {
+        if expand_refs {
+            return Err(Error::Unsupported("copies of what references lead to are not made yet".into()).into());
+        }
+        let how = Copying {
+            is_shallow: shallow,
+            follows_paths: expand_soft,
+            follows_files: expand_external,
+            has_no_attributes: without_attrs,
+        };
+        let path = source.extract::<String>().ok();
+        let (object, own) = if let Ok(dataset) = source.cast::<PyDataset>() {
+            let dataset = dataset.get();
+            (Some(Object::Dataset(dataset.now())), dataset.way.name())
+        } else if let Ok(group) = source.cast::<PyGroup>() {
+            let group = group.get();
+            (Some(Object::Group(group.group.clone())), group.way.name())
+        } else {
+            (None, path.as_deref())
+        };
+        let own = own.and_then(|own| own.trim_end_matches('/').rsplit('/').next());
+        let (group, name) = match dest.cast::<PyGroup>() {
+            Ok(group) => match name.or(own).filter(|name| !name.is_empty()) {
+                Some(name) => (group.get().group.clone(), name.to_string()),
+                None => return Err(PyValueError::new_err("the copy needs a name")),
+            },
+            Err(_) => (self.group.clone(), dest.extract::<String>()?),
+        };
+        match (object, &path) {
+            (Some(object), _) => py.detach(|| group.copy(&object, &name, how))?,
+            (None, Some(path)) => {
+                if py.detach(|| self.group.target(path))?.is_none() {
+                    return Err(PyKeyError::new_err(path.clone()));
+                }
+                py.detach(|| group.copy_path(&self.group, path, &name, how))?;
+            }
+            (None, None) => return Err(PyTypeError::new_err("only a dataset, a group or its path can be copied")),
+        }
+        Ok(())
+    }
+
     fn _on(&self, py: Python<'_>, device: Bound<'_, PyAny>) -> PyResult<PyGroup> {
         let Home { source, goal, options, file } = &*self.home;
         let goal = Goal::new(goal.library, Some(device))?;
