@@ -309,33 +309,44 @@ impl Dataset {
 impl Attributes {
     /// Gives a value to an attribute, which is new or takes the place of an old one.
     pub fn set(&self, name: &str, data: &Data<'_>, shape: &[usize], kind: Option<&Type>) -> Result<()> {
-        self.file.store.change(|hand| {
-            let message = crate::write::dataset::attribute(hand, name, data, shape, kind)?;
-            let mut draft = self.draft(hand)?;
-            let at = position(hand.store, &draft, name)?;
-            hand.list_attributes(&mut draft)?;
-            let at = if at.is_none() { position(hand.store, &draft, name)? } else { at };
-            match at {
-                Some(at) => (draft.lines[at].data, draft.lines[at].flags) = (message, 0),
-                None => {
-                    let order = draft.next_attribute()?;
-                    draft.lines.push(Line { order, ..Line::new(kind::ATTRIBUTE, message) });
-                }
+        self.file.store.change(|hand| self.set_now(hand, name, data, shape, kind))
+    }
+
+    pub(super) fn set_now(
+        &self,
+        hand: &mut Hand<'_>,
+        name: &str,
+        data: &Data<'_>,
+        shape: &[usize],
+        kind: Option<&Type>,
+    ) -> Result<()> {
+        let message = crate::write::dataset::attribute(hand, name, data, shape, kind)?;
+        let mut draft = self.draft(hand)?;
+        let at = position(hand.store, &draft, name)?;
+        hand.list_attributes(&mut draft)?;
+        let at = if at.is_none() { position(hand.store, &draft, name)? } else { at };
+        match at {
+            Some(at) => (draft.lines[at].data, draft.lines[at].flags) = (message, 0),
+            None => {
+                let order = draft.next_attribute()?;
+                draft.lines.push(Line { order, ..Line::new(kind::ATTRIBUTE, message) });
             }
-            hand.put(draft)
-        })
+        }
+        hand.put(draft)
     }
 
     pub fn remove(&self, name: &str) -> Result<()> {
-        self.file.store.change(|hand| {
-            let mut draft = self.draft(hand)?;
-            hand.list_attributes(&mut draft)?;
-            let Some(at) = position(hand.store, &draft, name)? else {
-                return argument(format!("there is no attribute {name}"));
-            };
-            draft.lines.remove(at);
-            hand.put(draft)
-        })
+        self.file.store.change(|hand| self.remove_now(hand, name))
+    }
+
+    pub(super) fn remove_now(&self, hand: &mut Hand<'_>, name: &str) -> Result<()> {
+        let mut draft = self.draft(hand)?;
+        hand.list_attributes(&mut draft)?;
+        let Some(at) = position(hand.store, &draft, name)? else {
+            return argument(format!("there is no attribute {name}"));
+        };
+        draft.lines.remove(at);
+        hand.put(draft)
     }
 
     fn draft(&self, hand: &Hand<'_>) -> Result<Draft> {

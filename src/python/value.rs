@@ -1,15 +1,18 @@
 //! Things from Python, in a form that a file can have.
 
+use std::sync::Arc;
+
 use bolide_base::DType;
 use bolide_base::python::View;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple, PyType};
 
+use super::attributes::Reference;
 use super::dataset::PyDataset;
 use super::give::dtype_of;
 use crate::convert::swap;
-use crate::{Data, Field, Type};
+use crate::{Data, Field, File, Type};
 
 /// What a type means for a file. It is one of PyTorch, of JAX or of NumPy, with parts or without, or its name. `str` is text of
 /// any length, `"S8"` is text in 8 bytes, `list[torch.uint8]` are lists of any length, and pairs of names and types are a table.
@@ -18,6 +21,9 @@ pub fn kind_of(dtype: &Bound<'_, PyAny>) -> PyResult<Type> {
     let py = dtype.py();
     if dtype.is(py.get_type::<PyString>()) {
         return Ok(Type::LongText);
+    }
+    if dtype.is(py.get_type::<Reference>()) {
+        return Ok(Type::Reference);
     }
     if let Ok(name) = dtype.extract::<String>() {
         let name = name.trim_start_matches('|');
@@ -143,6 +149,12 @@ pub enum Value {
         shape: Vec<usize>,
         parts: Vec<(String, Vec<usize>, Value)>,
     },
+    /// The places of objects in a file. None leads nowhere.
+    References {
+        shape: Vec<usize>,
+        places: Vec<Option<u64>>,
+        file: Arc<File>,
+    },
     Nothing,
 }
 
@@ -161,6 +173,7 @@ impl Value {
             || object.is_exact_instance_of::<PyInt>()
             || object.is_exact_instance_of::<PyFloat>()
             || object.is_exact_instance_of::<PyComplex>()
+            || object.is_instance_of::<Reference>()
             || object.is_instance_of::<PyList>()
             || object.is_instance_of::<PyTuple>();
         if is_plain {
@@ -225,6 +238,9 @@ impl Value {
         if !matches!(kind, Type::List(_)) || object.is_none() || object.get_type().name()? == "Ragged" {
             return Self::of(object);
         }
+        if let Some(lists) = Self::lists_of_references(object)? {
+            return Ok(lists);
+        }
         let of = object.py().import("torchhdf5")?.getattr("Ragged")?.getattr("of")?;
         if !object.hasattr("dtype")? {
             return Self::of(&of.call1((object,))?);
@@ -235,6 +251,59 @@ impl Value {
             *known = shape;
         }
         Ok(value)
+    }
+
+    /// Lists of references, if there is one in them. None is a list without any.
+    fn lists_of_references(object: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
+        let object = if object.hasattr("tolist")? { object.call_method0("tolist")? } else { object.clone() };
+        let Ok(rows) = object.cast::<PyList>() else { return Ok(None) };
+        let (mut leaves, mut offsets) = (vec![], vec![0]);
+        for row in rows {
+            if row.is_instance_of::<PyList>() || row.is_instance_of::<PyTuple>() {
+                leaves.extend(row.try_iter()?.collect::<PyResult<Vec<_>>>()?);
+            } else if !row.is_none() {
+                return Ok(None);
+            }
+            offsets.push(leaves.len() as i64);
+        }
+        let lists = |values: Value| Value::Lists { shape: vec![rows.len()], offsets, values: values.into() };
+        Ok(Self::references(vec![leaves.len()], &leaves)?.map(lists))
+    }
+
+    /// The same for places of objects, if all of these are references or None.
+    fn references(shape: Vec<usize>, leaves: &[Bound<'_, PyAny>]) -> PyResult<Option<Self>> {
+        let Some(first) = leaves.iter().find_map(|leaf| leaf.cast::<Reference>().ok()) else { return Ok(None) };
+        let file = first.get().file.clone();
+        let place = |leaf: &Bound<'_, PyAny>| {
+            if leaf.is_none() {
+                return Ok(None);
+            }
+            let Ok(reference) = leaf.cast::<Reference>() else {
+                return Err(PyTypeError::new_err("a list with references can only have others, and None"));
+            };
+            let reference = reference.get();
+            if !Arc::ptr_eq(&reference.file, &file) {
+                return Err(PyValueError::new_err("these references are from different files"));
+            }
+            if reference.pointer.region.is_some() {
+                return Err(PyValueError::new_err("a reference to a part of a dataset cannot be written"));
+            }
+            Ok(Some(reference.pointer.address))
+        };
+        let places = leaves.iter().map(place).collect::<PyResult<_>>()?;
+        Ok(Some(Value::References { shape, places, file }))
+    }
+
+    /// References only mean something in the file from which they are.
+    pub fn check_home(&self, home: Option<&Arc<File>>) -> PyResult<()> {
+        match self {
+            Value::References { file, .. } if home.is_none_or(|home| !Arc::ptr_eq(home, file)) => {
+                Err(PyValueError::new_err("this reference leads to something in another file"))
+            }
+            Value::Lists { values, .. } => values.check_home(home),
+            Value::Table { parts, .. } => parts.iter().try_for_each(|(_, _, part)| part.check_home(home)),
+            _ => Ok(()),
+        }
     }
 
     /// Parts that all have these axes in front of their own.
@@ -300,6 +369,9 @@ impl Value {
             });
             return Ok(numbers(DType::Complex128, bytes.collect::<PyResult<_>>()?));
         }
+        if let Some(references) = Self::references(shape.clone(), &leaves)? {
+            return Ok(references);
+        }
         if !leaves.is_empty() && all(|leaf| leaf.hasattr("dtype").unwrap_or(false)) {
             return Self::stacked(shape, &leaves);
         }
@@ -342,6 +414,7 @@ impl Value {
             Value::Numbers { shape, .. }
             | Value::Texts { shape, .. }
             | Value::Lists { shape, .. }
+            | Value::References { shape, .. }
             | Value::Table { shape, .. } => shape,
             Value::Nothing => &[],
         }
@@ -387,6 +460,7 @@ impl Value {
                 values.data(&mut |values| work(Data::Lists { offsets, values: &values }));
             }
             Value::Table { parts, .. } => fields(parts, &[], &mut |fields| work(Data::Table(fields))),
+            Value::References { places, .. } => work(Data::References(places)),
             _ => work(Data::Nothing),
         }
     }

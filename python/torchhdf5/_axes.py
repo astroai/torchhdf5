@@ -15,6 +15,10 @@ class Axes:
     def __len__(self):
         return self._dataset.ndim
 
+    def create_scale(self, scale, name=""):
+        """The same as `scale.make_scale(name)`."""
+        scale.make_scale(name)
+
     def __getitem__(self, axis):
         if not -len(self) <= axis < len(self):
             raise IndexError(f"axis {axis} of a dataset with {len(self)}")
@@ -38,6 +42,18 @@ class Axis:
     def label(self):
         labels = self._dataset.attrs.get("DIMENSION_LABELS")
         return (labels[self._axis] or "") if labels else ""
+
+    @label.setter
+    def label(self, label):
+        self._dataset._set_label(self._axis, label)
+
+    def attach_scale(self, scale):
+        """Says that a dataset of the same file has what is where along this axis."""
+        self._dataset._attach_scale(self._axis, scale)
+
+    def detach_scale(self, scale):
+        """Takes that back."""
+        self._dataset._detach_scale(self._axis, scale)
 
     def values(self):
         """The datasets that belong to this axis."""

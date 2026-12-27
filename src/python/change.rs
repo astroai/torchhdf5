@@ -15,6 +15,7 @@ impl Place for PyGroup {
 
     fn dataset(&self, py: Python<'_>, name: &str, new: &New<'_>) -> PyResult<()> {
         let &New { value, shape, packing, is_append } = new;
+        value.map_or(Ok(()), |value| value.check_home(Some(&self.group.file)))?;
         let mut packing = packing.clone();
         if is_append {
             match py.detach(|| self.group.get(name))? {
@@ -97,6 +98,7 @@ pub fn write(dataset: &PyDataset, key: &Bound<'_, PyAny>, value: &Bound<'_, PyAn
         true => Value::like(value, &a_list())?,
         false => Value::of(value)?,
     };
+    value.check_home(Some(&now.file))?;
     let given = value.shape().strip_suffix(&each[..]);
     let Some(steps) = given.and_then(|given| steps(given, &shape)) else {
         let text = format!("values with the shape {:?} do not fit {:?}", value.shape(), [shape, each].concat());

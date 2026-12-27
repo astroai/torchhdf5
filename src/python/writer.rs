@@ -143,6 +143,7 @@ impl PyWriter {
     fn set_attrs(&self, name: &str, attrs: &Bound<'_, PyDict>) -> PyResult<()> {
         for (key, value) in attrs {
             let (key, value) = (key.extract::<String>()?, Value::of(&value)?);
+            value.check_home(None)?;
             self.with(attrs.py(), |writer| value.with(|data, shape| writer.attribute(name, &key, data, shape)))?;
         }
         Ok(())
@@ -200,6 +201,7 @@ impl Place for PyWriter {
 
     fn dataset(&self, py: Python<'_>, name: &str, new: &New<'_>) -> PyResult<()> {
         let New { value, shape, packing, is_append } = new;
+        value.map_or(Ok(()), |value| value.check_home(None))?;
         self.with(py, |writer| match value {
             Some(value) => value.with(|data, _| match is_append {
                 true => writer.append(name, data, shape, packing),

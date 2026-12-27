@@ -50,6 +50,7 @@ impl PyAttributes {
     ) -> PyResult<()> {
         let kind = dtype.map_or_else(|| known_kind(data), |dtype| kind_of(dtype).map(Some))?;
         let value = kind.as_ref().map_or_else(|| Value::of(data), |kind| Value::like(data, kind))?;
+        value.check_home(Some(&self.attributes.file))?;
         let shape = shape.map(axes).transpose()?.unwrap_or_else(|| value.shape().to_vec());
         let set = || value.with(|data, _| self.attributes.set(name, &data, &shape, kind.as_ref()));
         Ok(data.py().detach(set)?)

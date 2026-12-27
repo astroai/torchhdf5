@@ -9,6 +9,7 @@ mod header;
 mod index;
 mod object;
 mod room;
+mod scales;
 
 use std::collections::BTreeMap;
 use std::fs::{self, TryLockError};

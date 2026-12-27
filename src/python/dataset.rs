@@ -265,6 +265,7 @@ impl PyDataset {
         let now = self.now();
         let is_list = matches!(&now.about.columns[..], [column] if matches!(column.item, Item::List(_)));
         let value = if is_list { Value::like(data, &change::a_list())? } else { Value::of(data)? };
+        value.check_home(Some(&now.file))?;
         Ok(data.py().detach(|| value.with(|data, shape| now.append(&data, shape)))?)
     }
 
@@ -306,6 +307,37 @@ impl PyDataset {
     }
 
     /// For `torch.from_dlpack` and others: all of it, as a tensor.
+    /// Makes this dataset one that says what is where along an axis of others, such as times or wavelengths.
+    #[pyo3(signature = (name=""))]
+    fn make_scale(&self, py: Python<'_>, name: &str) -> PyResult<()> {
+        Ok(py.detach(|| self.now().make_scale(Some(name)))?)
+    }
+
+    /// Whether it is such a dataset.
+    #[getter]
+    fn is_scale(&self, py: Python<'_>) -> PyResult<bool> {
+        Ok(py.detach(|| self.now().is_scale())?)
+    }
+
+    fn _set_label(&self, py: Python<'_>, axis: usize, label: &str) -> PyResult<()> {
+        Ok(py.detach(|| self.now().set_label(axis, label))?)
+    }
+
+    fn _attach_scale(&self, py: Python<'_>, axis: usize, scale: &PyDataset) -> PyResult<()> {
+        Ok(py.detach(|| self.now().attach_scale(axis, &scale.now()))?)
+    }
+
+    fn _detach_scale(&self, py: Python<'_>, axis: usize, scale: &PyDataset) -> PyResult<()> {
+        Ok(py.detach(|| self.now().detach_scale(axis, &scale.now()))?)
+    }
+
+    /// The place of this dataset, which can be an element or an attribute somewhere else in the file.
+    #[getter(r#ref)]
+    fn reference(&self) -> Reference {
+        let now = self.now();
+        Reference::new(&self.home, &now.file, Pointer { address: now.about.address, region: None })
+    }
+
     #[pyo3(signature = (**options))]
     fn __dlpack__(slf: &Bound<'_, Self>, options: Option<&Bound<'_, PyDict>>) -> PyResult<Py<PyAny>> {
         let whole = Self::read(slf, None, None, None, None)?;

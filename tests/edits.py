@@ -3,6 +3,7 @@
 As a program:
     python tests/edits.py compare FIRST COUNT STEPS    h5py and torchhdf5 do the same, and then the files have to be equal
     python tests/edits.py kill FIRST COUNT STEPS       a program ends in the middle of a change, at each of its writes
+    python tests/edits.py damage FIRST COUNT STEPS     torchhdf5 changes damaged copies of a file
 
 FIRST is the number of the first file, and each file gets STEPS changes. The second one needs a C compiler and Linux.
 """
@@ -10,6 +11,7 @@ FIRST is the number of the first file, and each file gets STEPS changes. The sec
 import ctypes
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -315,7 +317,7 @@ def make(change, file):
     """Changes a file. The answer is the error if it does not take that."""
     try:
         change(file)
-    except (KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+    except (IndexError, KeyError, NotImplementedError, OSError, RuntimeError, TypeError, ValueError) as error:
         return error
 
 
@@ -474,6 +476,39 @@ def killed_edits(seed, steps, folder):
     return count
 
 
+def damaged_edits(seed, steps, folder):
+    """Changes damaged files. Each change is made, or it is an error."""
+    edits = Edits(seed)
+    dice = edits.dice
+    path, damaged = (Path(folder) / f"{seed}_{name}.h5" for name in ("whole", "damaged"))
+    edits.start(path)
+    whole = path.read_bytes()
+    # What is behind these says where everything is.
+    names = rb"\x89HDF|TREE|SNOD|HEAP|OHDR|OCHK|FRHP|FHDB|BTHD|BTLF|GCOL|FAHD|EAHD"
+    places = [match.start() for match in re.finditer(names, whole)]
+    for _ in range(10):
+        data = bytearray(whole)
+        for _ in range(dice.choice([1, 1, 2, 5])):
+            place = dice.choice(places) + dice.randrange(120) if dice.random() < 0.8 else dice.randrange(len(data))
+            place = min(place, len(data) - 1)
+            data[place] = dice.choice([0, 1, 255, data[place] ^ 1 << dice.randrange(8), dice.randrange(256)])
+        if dice.random() < 0.1:
+            del data[dice.randrange(len(data)) :]
+        damaged.write_bytes(data)
+        with h5py.File(path) as file:
+            changes = [edits.next(file)[1] for _ in range(steps)]
+        try:
+            with h5.File(damaged, "r+", threads=1) as file:
+                for change in changes:
+                    make(change, file)
+        except (OSError, ValueError, NotImplementedError):
+            pass
+        if damaged.stat().st_size > len(whole) + (64 << 20):
+            raise Different(f"seed {seed}: a damaged file became very long")
+    path.unlink()
+    damaged.unlink()
+
+
 def main():
     way = sys.argv[1]
     first, count, steps = map(int, sys.argv[2:5])
@@ -481,7 +516,7 @@ def main():
         if way == "kill" and "LD_PRELOAD" not in os.environ:
             environment = {**os.environ, "LD_PRELOAD": str(stopper(folder))}
             sys.exit(subprocess.run([sys.executable, *sys.argv], env=environment).returncode)
-        work = {"compare": same_edits, "kill": killed_edits}[way]
+        work = {"compare": same_edits, "kill": killed_edits, "damage": damaged_edits}[way]
         done = [work(seed, steps, folder) for seed in range(first, first + count)]
     killed = f", {sum(done)} programs killed" if way == "kill" else ""
     print(f"{count} files{killed}: no difference")

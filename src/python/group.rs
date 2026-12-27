@@ -36,6 +36,12 @@ impl PyGroup {
     }
 
     /// The names of what is in it.
+    /// The place of this group, which can be an element or an attribute somewhere else in the file.
+    #[getter(r#ref)]
+    fn reference(&self) -> Reference {
+        Reference::new(&self.home, &self.group.file, Pointer { address: self.group.address, region: None })
+    }
+
     fn keys(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         Ok(py.detach(|| self.group.names())?)
     }

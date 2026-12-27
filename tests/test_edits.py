@@ -53,6 +53,11 @@ def test_killed_programs(first):
     assert done.returncode == 0, done.stderr
 
 
+def test_damaged_files(tmp_path):
+    for seed in range(20):
+        edits.damaged_edits(seed, 6, tmp_path)
+
+
 def test_modes(path):
     with pytest.raises(FileNotFoundError):
         h5.File(path, "r+")
@@ -379,3 +384,92 @@ def test_a_file_that_is_no_hdf5(path):
             h5.File(path, mode)
     assert path.read_bytes() == b"something else" * 100
     assert os.listdir(Path(path).parent) == ["some.h5"]
+
+
+def test_references(path):
+    with h5.File(path, "w") as file:
+        file["g/x"], file["y"] = torch.arange(3), torch.arange(4)
+        places = [file["g"].ref, None, file["y"].ref]
+        file["places"] = places
+        file.create_dataset("grid", (2, 2), h5.Reference)[0, 1] = file["g/x"].ref
+        file["g"].attrs["other"] = file["y"].ref
+        file["g"].attrs["lists"] = file["places"]
+        file.create_dataset("lists", data=[[file["y"].ref], [], places], dtype=list[h5.Reference])
+        table = file.create_dataset("table", (2,), {"place": h5.Reference, "count": "int32"})
+        table[1] = (file["y"].ref, 5)
+        assert file[file["places"][2]][...].tolist() == [0, 1, 2, 3]
+        assert file["places"][1] is None
+        with h5.File(path.with_name("other.h5"), "w") as other:
+            for wrong in (file["y"].ref, [file["y"].ref], [[file["y"].ref]]):
+                with pytest.raises(ValueError, match="another file"):
+                    other["place"] = wrong
+        with h5.Writer(path.with_name("third.h5")) as writer, pytest.raises(ValueError, match="another file"):
+            writer["place"] = file["y"].ref
+    with h5py.File(path) as file:
+        group, nothing, y = file["places"][...]
+        assert file[group] == file["g"] and not nothing and file[y] == file["y"]
+        assert file[file["grid"][0, 1]] == file["g/x"] and not file["grid"][1, 1]
+        assert file[file["g"].attrs["other"]] == file["y"]
+        assert [len(places) for places in file["lists"]] == [1, 0, 3]
+        assert file[file["lists"][2][0]] == file["g"]
+        assert file[file["table"][1]["place"]] == file["y"] and file["table"][1]["count"] == 5
+
+
+def scales(file):
+    """What h5py knows about the axes of the datasets of a file."""
+    found = {}
+    for name, dataset in file.items():
+        axes = [(axis.label, [(name, scale.name) for name, scale in axis.items()]) for axis in dataset.dims]
+        users = dataset.attrs.get("REFERENCE_LIST", [])
+        found[name] = (h5py.h5ds.is_scale(dataset.id), axes, sorted((file[place].name, axis) for place, axis in users))
+    return found
+
+
+def test_scales(tmp_path):
+    def change(file):
+        for name, length in (("x", 3), ("y", 4), ("other", 4), ("late", 3)):
+            file[name] = np.arange(length)
+        for name in ("data", "more"):
+            file[name] = np.zeros((3, 4))
+            file[name].dims[0].label = "wide"
+            file[name].dims[1].label = "höhe"
+        file["x"].make_scale("place")
+        file["y"].make_scale()
+        file["other"].make_scale("other")
+        assert file["x"].is_scale and not file["data"].is_scale
+        for name in ("data", "more"):
+            file[name].dims[0].attach_scale(file["x"])
+            file[name].dims[1].attach_scale(file["y"])
+            file[name].dims[1].attach_scale(file["other"])
+        file["data"].dims[0].attach_scale(file["late"])
+        file["more"].dims[1].detach_scale(file["other"])
+        file["more"].dims[0].detach_scale(file["x"])
+        file["more"].dims[1].detach_scale(file["y"])
+        assert file["data"].dims[1]["other"][...].tolist() == [0, 1, 2, 3]
+        assert list(file["data"].dims[0].keys()) == ["place", ""]
+
+    found = []
+    for module in (h5py, h5):
+        path = tmp_path / "some.h5"
+        with module.File(path, "w") as file:
+            change(file)
+        with h5py.File(path) as file:
+            found.append((scales(file), sorted(file["x"].attrs), sorted(file["more"].attrs)))
+            # h5py goes on with it.
+        with h5py.File(path, "r+") as file:
+            file["more"].dims[1].attach_scale(file["y"])
+            file["data"].dims[1].detach_scale(file["other"])
+            found[-1] += (scales(file),)
+    for theirs, ours in zip(*found):
+        assert ours == theirs
+    with h5.File(path, "r+") as file:
+        # Twice is once.
+        file["data"].dims[0].attach_scale(file["x"])
+        assert len(file["data"].dims[0]) == 2 and len(file["x"].attrs["REFERENCE_LIST"]["dimension"]) == 1
+        for wrong in (file["x"], file["data"]):
+            with pytest.raises(ValueError):
+                wrong.dims[0].attach_scale(file["data"])
+        with pytest.raises(IndexError):
+            file["data"].dims[2].attach_scale(file["x"])
+        with pytest.raises(ValueError):
+            file["data"].make_scale()
