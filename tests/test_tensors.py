@@ -716,13 +716,24 @@ def test_lists_of_all_lengths(tmp_path, kind):
             assert all(np.array_equal(ours.numpy(), lists[i]) for ours, i in zip(found, some, strict=True))
 
 
+def forget(path):
+    """The next one who reads this file needs the disk."""
+    if hasattr(os, "posix_fadvise"):
+        with open(path, "rb") as file:
+            os.fsync(file.fileno())
+            os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+@pytest.mark.parametrize("is_cold", [False, True])
 @pytest.mark.parametrize("threads", [1, 4])
 @pytest.mark.parametrize("size", [300, 30_000, 400_000])
-def test_many_datasets_in_one_piece(tmp_path, threads, size):
+def test_many_datasets_in_one_piece(tmp_path, threads, size, is_cold):
     """Threads share the bytes of all of them, and cut the long ones. Other datasets lie between them."""
+    path = tmp_path / "many.h5"
+    again = (lambda: forget(path)) if is_cold else (lambda: None)
     random, truth = np.random.default_rng(1), {}
     types = ["f4", ">f4", "i2", ">i8", "u1", "f8", "c8", "?", ("f4", (2, 3))]
-    with h5py.File(tmp_path / "many.h5", "w") as file:
+    with h5py.File(path, "w") as file:
         for i in range(120):
             count = int(random.integers(1, size)) * (30 if i == 50 else 1)
             values = np.zeros(count, types[i % len(types)])
@@ -740,8 +751,10 @@ def test_many_datasets_in_one_piece(tmp_path, threads, size):
             truth[name] = file[name][()]
     # As long as a file is this new, nobody knows whether it changes, and it is read more carefully.
     time.sleep(0.05)
-    file = h5.File(tmp_path / "many.h5")
-    for found in (file.load(threads=threads), h5.File(tmp_path / "many.h5").load(list(truth), threads=threads)):
+    file = h5.File(path)
+    for names in (None, list(truth)):
+        again()
+        found = (file if names is None else h5.File(path)).load(names, threads=threads)
         for name, values in truth.items():
             if name.startswith("text"):
                 assert found[name] == values.decode()
@@ -751,11 +764,26 @@ def test_many_datasets_in_one_piece(tmp_path, threads, size):
                 same(found[name], values.astype(values.dtype.newbyteorder("=")))
     numbers = {name: values for name, values in truth.items() if not name.startswith("t")}
     out = {name: torch.full(values.shape, 1, dtype=file[name].dtype) for name, values in numbers.items()}
+    again()
     file.load(out=out, threads=threads)
     for name, values in numbers.items():
         same(out[name], values.astype(values.dtype.newbyteorder("=")))
     wide = {name: torch.ones(values.shape, dtype=torch.float64) for name, values in numbers.items() if "5" in name}
     wide = {name: tensor for name, tensor in wide.items() if not file[name].dtype.is_complex}
+    again()
     file.load(out=wide, threads=threads)
     for name, values in wide.items():
         same(values, numbers[name].astype("f8"))
+
+
+def test_more_datasets_than_one_read_can_fill(tmp_path):
+    """Linux fills up to 1024 places in memory at once."""
+    path, tensors = tmp_path / "file.h5", {f"{i:04}": torch.randn(300 + i % 7) for i in range(3000)}
+    h5.save(path, tensors)
+    time.sleep(0.05)
+    file, out = h5.File(path), {name: torch.zeros_like(tensor) for name, tensor in tensors.items()}
+    for threads in (1, 4):
+        forget(path)
+        file.load(out=out, threads=threads)
+        assert all(torch.equal(out[name], tensor) for name, tensor in tensors.items())
+        [tensor.zero_() for tensor in out.values()]

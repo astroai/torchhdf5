@@ -21,7 +21,7 @@ use crate::heap::{GlobalHeap, GlobalHeaps};
 use crate::look::share;
 use crate::request::{Request, in_a_row};
 use crate::store::Store;
-use crate::together::{self, Plain};
+use crate::together::{self, Plain, Way};
 
 pub enum Values {
     Numbers(Array),
@@ -193,13 +193,13 @@ fn load_once(datasets: &[Dataset], threads: Option<usize>) -> Result<Vec<Vec<Par
     let mut found: Vec<Vec<Part>> = datasets.iter().map(|_| vec![]).collect();
     for group in groups {
         let mut arrays = vec![];
-        for (i, place, _) in &group {
+        for (i, place, _) in &group.1 {
             let column = &datasets[*i].about.columns[ask.column];
             let shape = lengths(datasets[*i].about.shape()).into_iter().chain(column.shape()).collect::<Vec<_>>();
             arrays.push((room(place.start, column, ask, &shape)?, shape));
         }
         fill_group(datasets, &group, arrays.iter_mut().map(|(array, _)| array.bytes_mut()), threads)?;
-        for ((i, ..), (array, shape)) in group.into_iter().zip(arrays) {
+        for ((i, ..), (array, shape)) in group.1.into_iter().zip(arrays) {
             found[i] = vec![Part { names: vec![], shape, values: Values::Numbers(array) }];
         }
     }
@@ -229,7 +229,7 @@ fn load_into_once(datasets: &[Dataset], places: Vec<(&mut [u8], Ask)>, threads: 
     let (places, asks): (Vec<_>, Vec<_>) = places.into_iter().map(|(place, ask)| (Lock::new(place), ask)).unzip();
     let (groups, rest) = sort(datasets, |i| asks[i])?;
     for group in groups {
-        let mut outs: Vec<_> = group.iter().map(|(i, ..)| places[*i].lock()).collect();
+        let mut outs: Vec<_> = group.1.iter().map(|(i, ..)| places[*i].lock()).collect();
         fill_group(datasets, &group, outs.iter_mut().map(|out| &mut ***out), threads)?;
     }
     let others: Vec<Dataset> = rest.iter().map(|&i| datasets[i].clone()).collect();
@@ -241,13 +241,13 @@ fn load_into_once(datasets: &[Dataset], places: Vec<(&mut [u8], Ask)>, threads: 
 }
 
 /// Datasets of one file for [`together::load`]: the number of each, where it is in the file, and what is wanted.
-type Group = Vec<(usize, Range<u64>, Want)>;
+type Group = (Way, Vec<(usize, Range<u64>, Want)>);
 
 /// Which datasets can be read together, and the others.
 fn sort(datasets: &[Dataset], ask: impl Fn(usize) -> Ask) -> Result<(Vec<Group>, Vec<usize>)> {
     let (mut groups, mut rest, mut start) = (vec![], vec![], 0);
     for some in datasets.chunk_by(|one, next| Arc::ptr_eq(&one.file, &next.file)) {
-        let (mut group, mut bytes): (Group, u64) = (vec![], 0);
+        let mut group = vec![];
         for (i, dataset) in (start..).zip(some) {
             let (about, ask) = (&dataset.about, ask(i));
             let is_plain = about.is_plain() && ask.column == 0 && dataset.is_current();
@@ -255,20 +255,30 @@ fn sort(datasets: &[Dataset], ask: impl Fn(usize) -> Ask) -> Result<(Vec<Group>,
             let want = place.is_some().then(|| Want::new(&about.columns[0], ask.dtype)).transpose()?;
             match (place, want) {
                 (Some(place), Some(want)) if want.is_in_place(about.datatype.size) => {
-                    bytes += place.end - place.start;
                     group.push((i, place, want));
                 }
                 _ => rest.push(i),
             }
         }
         start += some.len();
-        let places: Vec<_> = group.iter().map(|(_, place, _)| place.clone()).collect();
-        // A single one has a quick way of its own, and so has what is not in memory.
-        if group.len() > 1 && bytes >= SMALL && together::are_here(&some[0].file.store, &places) {
-            groups.push(group);
-        } else {
-            rest.extend(group.into_iter().map(|(i, ..)| i));
+        // A single one has a quick way of its own.
+        let pays = |group: &[(usize, Range<u64>, Want)]| {
+            group.len() > 1 && group.iter().map(|(_, place, _)| place.end - place.start).sum::<u64>() >= SMALL
+        };
+        if pays(&group) {
+            let places: Vec<_> = group.iter().map(|(_, place, _)| place.clone()).collect();
+            if let Some(way) = together::way(&some[0].file.store, &places) {
+                let is_one =
+                    |(_, place, _): &mut (_, Range<u64>, _)| together::is_one_of_many(way, place.end - place.start);
+                let many: Vec<_> = group.extract_if(.., is_one).collect();
+                if pays(&many) {
+                    groups.push((way, many));
+                } else {
+                    group.extend(many);
+                }
+            }
         }
+        rest.extend(group.into_iter().map(|(i, ..)| i));
     }
     rest.sort_unstable();
     Ok((groups, rest))
@@ -276,7 +286,7 @@ fn sort(datasets: &[Dataset], ask: impl Fn(usize) -> Ask) -> Result<(Vec<Group>,
 
 fn fill_group<'a>(
     datasets: &[Dataset],
-    group: &Group,
+    (way, group): &Group,
     outs: impl Iterator<Item = &'a mut [u8]>,
     threads: Option<usize>,
 ) -> Result<()> {
@@ -289,7 +299,7 @@ fn fill_group<'a>(
         parts.push(Plain { start: place.start, out, want });
     }
     let store = &datasets[group[0].0].file.store;
-    together::load(store, &mut parts, threads.unwrap_or_else(pool::available).max(1))
+    together::load(store, *way, &mut parts, threads.unwrap_or_else(pool::available).max(1))
 }
 
 /// Calls `read` with the number of each dataset, and how many threads it can have.
