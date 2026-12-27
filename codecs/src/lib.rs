@@ -8,10 +8,13 @@ mod blosc;
 mod buffer;
 mod checksum;
 mod encode;
+mod jpegls;
 mod lz;
 mod shuffle;
+mod vbz;
 #[allow(unsafe_code)]
 pub mod wide;
+pub mod zfp;
 
 /// Several streams of deflate at the same time on one thread.
 pub mod streams {
@@ -22,8 +25,10 @@ pub use bolide_base::{Error, Result};
 pub use buffer::Buffer;
 pub use checksum::fletcher32;
 pub use encode::{Encoder, shuffle};
+pub use jpegls::jpegls;
 pub use lz::{lz4, lzf};
 pub use shuffle::{unshuffle, unshuffle_bits};
+pub use vbz::Vbz;
 
 /// The bytes are not what they should be.
 pub(crate) fn damaged<T>(text: impl std::fmt::Display) -> Result<T> {

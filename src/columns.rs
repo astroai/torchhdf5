@@ -122,7 +122,6 @@ impl Column {
             Class::LongText => Item::LongText,
             Class::List(base) => Item::List(base.clone()),
             &Class::Reference(kind) => Item::Reference(kind),
-            Class::Time => return unsupported("the datatype for times cannot be read, which no common library writes"),
         };
         columns.push(self);
         Ok(())

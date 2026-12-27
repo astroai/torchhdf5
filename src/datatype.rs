@@ -75,7 +75,6 @@ pub enum Class {
         shape: Vec<usize>,
     },
     Complex(Box<Datatype>),
-    Time,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,8 +115,13 @@ impl Datatype {
             0 => Class::Integer { order, bits: bits(cursor, size)?, is_signed: flags & 8 != 0 },
             1 => Class::Float(float(cursor, size, flags)?),
             2 => {
-                cursor.skip(2)?;
-                Class::Time
+                // Only PyTables writes times. They are seconds in 4 bytes, or seconds and microseconds in 4 bytes each, and
+                // the format calls both a whole number.
+                let count = cursor.u16()? as usize;
+                if count != 8 * size || size > 8 {
+                    return damaged("a time has a wrong size");
+                }
+                Class::Integer { order, bits: Bits { at: 0, count: count as u32 }, is_signed: true }
             }
             3 => Class::Text(padding(flags & 15)?),
             4 => Class::Bits { order, bits: bits(cursor, size)? },

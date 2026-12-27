@@ -637,3 +637,17 @@ assert len(h5.Samples(a=file["images"])[3]) == 1
 assert h5.File(sys.argv[1], None)["cube"][0].shape == (50, 60)
 """
     subprocess.run([sys.executable, "-W", "ignore", "-c", code, str(path)], check=True)
+
+
+def test_times_are_the_whole_numbers_in_the_file(tmp_path):
+    with h5py.File(tmp_path / "times.h5", "w") as file:
+        for name, kind, numbers in (
+            ("seconds", h5py.h5t.UNIX_D32LE, np.array([0, -5, 1_700_000_000], "<i4")),
+            ("both", h5py.h5t.UNIX_D64BE, np.array([0, 5 << 32 | 999_999, 1_700_000_000 << 32 | 7], ">i8")),
+        ):
+            dataset = h5py.h5d.create(file.id, name.encode(), kind, h5py.h5s.create_simple((3,)))
+            dataset.write(h5py.h5s.ALL, h5py.h5s.ALL, numbers, mtype=kind)
+    with h5.File(tmp_path / "times.h5") as file:
+        assert file["seconds"][...].tolist() == [0, -5, 1_700_000_000]
+        assert file["seconds"].dtype == torch.int32
+        assert file["both"][...].tolist() == [0, 5 << 32 | 999_999, 1_700_000_000 << 32 | 7]

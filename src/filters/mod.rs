@@ -2,12 +2,13 @@
 
 mod bits;
 mod blocks;
+mod lossy;
 mod scaleoffset;
 mod szip;
 
 use std::ops::Range;
 
-use torchhdf5_codecs::{Buffer, Decoder, fletcher32, lzf, unshuffle};
+use torchhdf5_codecs::{Buffer, Decoder, Vbz, fletcher32, jpegls, lzf, unshuffle};
 
 use crate::cursor::{Cursor, text};
 use crate::error::{Result, damaged, unsupported};
@@ -26,6 +27,9 @@ mod id {
     pub const LZ4: u16 = 32004;
     pub const BITSHUFFLE: u16 = 32008;
     pub const ZSTD: u16 = 32015;
+    pub const ZFP: u16 = 32013;
+    pub const FCIDECOMP: u16 = 32018;
+    pub const VBZ: u16 = 32020;
     pub const BLOSC2: u16 = 32026;
 }
 
@@ -60,6 +64,9 @@ impl Filter {
             id::BITSHUFFLE => "bitshuffle",
             id::ZSTD => "zstd",
             id::BLOSC2 => "blosc2",
+            id::ZFP => "zfp",
+            id::VBZ => "vbz",
+            id::FCIDECOMP => "fcidecomp",
             _ if self.name.is_empty() => return format!("filter {}", self.id),
             _ => return self.name.clone(),
         };
@@ -68,7 +75,19 @@ impl Filter {
 
     fn is_known(&self) -> bool {
         self.id <= id::SCALEOFFSET && self.id > 0
-            || [id::BZIP2, id::LZF, id::BLOSC, id::LZ4, id::BITSHUFFLE, id::ZSTD, id::BLOSC2].contains(&self.id)
+            || [
+                id::BZIP2,
+                id::LZF,
+                id::BLOSC,
+                id::LZ4,
+                id::BITSHUFFLE,
+                id::ZSTD,
+                id::BLOSC2,
+                id::ZFP,
+                id::VBZ,
+                id::FCIDECOMP,
+            ]
+            .contains(&self.id)
     }
 
     /// How many bytes it makes of so many when it is applied, if that is always the same.
@@ -78,6 +97,11 @@ impl Filter {
             id::FLETCHER32 => bytes.checked_add(4),
             _ => None,
         }
+    }
+
+    fn vbz(&self) -> Result<Vbz> {
+        let is_zstd = self.params.get(3).is_none_or(|&level| level > 0);
+        Ok(Vbz { version: self.param(0)? as u32, size: self.param(1)?, is_delta: self.param(2)? > 0, is_zstd })
     }
 
     /// Undoes it. The answer is how many bytes of `out` it has filled.
@@ -95,6 +119,9 @@ impl Filter {
             id::ZSTD => decoder.zstd(packed, out),
             id::BLOSC => decoder.blosc(packed, out),
             id::BLOSC2 => decoder.blosc_file(packed, out, 1),
+            id::ZFP => lossy::zfp(&self.params, packed, out),
+            id::VBZ => decoder.vbz(self.vbz()?, packed, out),
+            id::FCIDECOMP => jpegls(packed, out),
             _ => unsupported(format!("the filter {} is not known", self.title())),
         }
     }

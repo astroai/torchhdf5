@@ -3,7 +3,7 @@
 import json
 
 from ._native import Dataset, File
-from .whole import NOTES, load, save
+from ._whole import NOTES, load, save
 
 # What a GPU gets passes through this many bytes of ordinary memory at a time.
 AT_ONCE = 256 << 20

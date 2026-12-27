@@ -242,10 +242,12 @@ in front of the one that is there, and hands on everything that has nothing to d
 
 It reads all versions of the format up to HDF5 2, old and new groups, all kinds of chunk indexes, soft, hard and
 external links, virtual datasets, and data in other files. The filters are gzip, shuffle, fletcher32, szip, nbit,
-scaleoffset, lzf, lz4, zstd, bzip2, bitshuffle, blosc and blosc2.
+scaleoffset, lzf, lz4, zstd, bzip2, bitshuffle, blosc and blosc2, and those of some fields: ZFP (simulations), FCIDECOMP
+or JPEG-LS (weather satellites) and VBZ (signals of nanopores). The times of PyTables come as int32 with seconds, or as
+int64 with `seconds << 32 | microseconds`, as they are in the file.
 
-It does not read zfp and other lossy filters, floats of more than 64 bits unless you ask for
-`dtype="float64"`, selections of single points in virtual datasets, and files with an image of the metadata cache.
+It does not read SZ, SZ3, SPERR, HTJ2K and LZO, floats of more than 64 bits unless you ask for `dtype="float64"`,
+selections of single points in virtual datasets, and files with an image of the metadata cache.
 
 ### Slow storage
 

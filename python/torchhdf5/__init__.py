@@ -10,12 +10,12 @@
 >>> h5.save("new.h5", {"images": tensor, "names": ["one", "two"]}, compression="gzip")
 """
 
+from ._keras import keras_layers, load_keras
+from ._models import load_model, save_model
 from ._native import Array, Attributes, Dataset, File, Group, Reference, Writer, join, keep_unpacked
-from .keras import keras_layers, load_keras
-from .models import load_model, save_model
-from .ragged import Ragged
-from .samples import Each, Samples
-from .whole import load, save
+from ._ragged import Ragged
+from ._samples import Each, Samples
+from ._whole import load, save
 
 __all__ = [
     "Array",

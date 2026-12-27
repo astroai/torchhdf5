@@ -13,7 +13,7 @@ from torch import nn
 from torch.optim import lr_scheduler
 
 import torchhdf5 as h5
-from torchhdf5.whole import NOTES
+from torchhdf5._whole import NOTES
 
 
 def same(one, other, path="data"):

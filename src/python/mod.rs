@@ -140,7 +140,7 @@ fn open_file(source: &Bound<'_, PyAny>, options: &Options) -> PyResult<Arc<File>
         let size = source.getattr("size")?.extract()?;
         Place::Far(Arc::new(PyRemote { object: source.clone().unbind(), size }))
     } else if source.is_instance_of::<PyString>() || source.hasattr("read")? {
-        let far = py.import("torchhdf5.remote")?.call_method1("far", (source,))?;
+        let far = py.import("torchhdf5._remote")?.call_method1("far", (source,))?;
         return open_file(&far, options);
     } else {
         let view = View::of(source).map_err(|_| {
@@ -967,11 +967,11 @@ impl PyDataset {
     /// A sample for each of these numbers, for a `DataLoader` of PyTorch. All of them are read at once.
     fn __getitems__(&self, py: Python<'_>, numbers: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let batch = self.__getitem__(py, numbers)?;
-        Ok(py.import("torchhdf5.samples")?.call_method1("split", (batch,))?.unbind())
+        Ok(py.import("torchhdf5._samples")?.call_method1("split", (batch,))?.unbind())
     }
 
     fn __iter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        slf.py().import("torchhdf5.samples")?.call_method1("each", (slf,))
+        slf.py().import("torchhdf5._samples")?.call_method1("each", (slf,))
     }
 
     /// Reads what an index says, with more choices.

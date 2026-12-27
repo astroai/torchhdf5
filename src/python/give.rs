@@ -130,7 +130,7 @@ pub fn ragged<'py>(
         _ => Array::of(offsets, &[offsets.len()])?,
     };
     let offsets = offsets.into_python(py, library)?;
-    py.import("torchhdf5.ragged")?.getattr("Ragged")?.call1((values, offsets, shape))
+    py.import("torchhdf5._ragged")?.getattr("Ragged")?.call1((values, offsets, shape))
 }
 
 /// The same as plain values of Python: numbers, texts, and lists of them. None stands for nothing.

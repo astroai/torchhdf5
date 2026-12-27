@@ -2,7 +2,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from types import EllipsisType
 from typing import Any, Literal, SupportsIndex
 
-from torchhdf5.ragged import Ragged
+from torchhdf5._ragged import Ragged
 
 Library = Literal["torch", "jax", "numpy"] | None
 Codec = Literal["gzip", "zstd", "lz4"] | None

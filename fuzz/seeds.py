@@ -11,7 +11,7 @@ sys.path.insert(0, str(HERE.parent / "tests"))
 import h5py  # noqa: E402
 import numpy as np  # noqa: E402
 
-from files import filters  # noqa: E402
+from files import filters, write_jpegls, write_zfp  # noqa: E402
 
 LARGEST = 32 << 10
 CODECS = {1: 0, 32000: 9, 32001: 4, 32004: 8, 32015: 2, 32026: 6, 307: 3}
@@ -38,6 +38,23 @@ def main(folders):
                     # In front of the bytes of lz4 are three lengths.
                     packed = packed[16:] if kinds[0] == 32004 else packed
                     (codecs / name).write_bytes(struct.pack("<BHB", CODECS[kinds[0]], 1600, 4) + packed)
+    for write in (write_zfp, write_jpegls):
+        with h5py.File("seeds", "w", driver="core", backing_store=False) as file:
+            write(file, np.random.default_rng(0))
+
+            def seed(name, dataset, kind=write.__name__[6:]):
+                if not isinstance(dataset, h5py.Dataset):
+                    return
+                mask, packed = dataset.id.read_direct_chunk((0,) * dataset.ndim)
+                if kind == "zfp":
+                    # The head of zfp is in the parameters.
+                    head = dataset.id.get_create_plist().get_filter(0)[2][1:]
+                    packed = struct.pack("<6I", *[*head, *[0] * 6][:6]) + packed
+                if mask == 0:
+                    head = struct.pack("<BHB", 12 if kind == "zfp" else 13, min(dataset.nbytes, 65535), 0)
+                    (codecs / f"{kind}_{name.replace('/', '_')}").write_bytes(head + packed)
+
+            file.visititems(seed)
 
 
 if __name__ == "__main__":

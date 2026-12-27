@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from itertools import accumulate, pairwise
 
 from ._native import Dataset, Group, _load_files, join
-from .ragged import Ragged
+from ._ragged import Ragged
 
 
 class Samples:
@@ -78,7 +78,7 @@ class Samples:
 
     def batches(self, size, **options):
         """All samples once, in batches, for one epoch. See `Batches` for the options."""
-        from .batches import Batches
+        from ._batches import Batches
 
         return Batches(self, size, **options)
 

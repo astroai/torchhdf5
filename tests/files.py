@@ -264,6 +264,69 @@ def write_tree(file, dice, version):
     file["scaled"].dims[0].attach_scale(file["scale"])
 
 
+def write_zfp(file, dice):
+    modes = {
+        "rate": hdf5plugin.Zfp(rate=2.5),
+        "precision": hdf5plugin.Zfp(precision=13),
+        "accuracy": hdf5plugin.Zfp(accuracy=1e-3),
+        "exact": hdf5plugin.Zfp(reversible=True),
+        "expert": hdf5plugin.Zfp(minbits=20, maxbits=300, maxprec=20, minexp=-20),
+    }
+    for kind in ("<f4", "<f8", "<i4", "<i8"):
+        for shape, chunks in (
+            ((37,), (37,)),
+            ((29, 33), (16, 20)),
+            ((13, 9, 11), (7, 9, 4)),
+            ((6, 7, 9, 5), (6, 5, 9, 5)),
+        ):
+            smooth = np.cumsum(dice.normal(size=shape), axis=-1)
+            # All zeros in some blocks, very large numbers, tiny ones, and numbers without any order.
+            some = {"smooth": smooth * 1000, "half": np.where(smooth > 0, smooth * 90, 0)}
+            some["large"] = np.clip(smooth * 2.0**27, -(2**30), 2**30)
+            some["wild"] = dice.integers(-(2**30), 2**30, shape)
+            if kind[1] == "f":
+                some["tiny"] = smooth * 1e-41
+            for what, data in some.items():
+                for mode, options in modes.items():
+                    if mode != "accuracy" or kind[1] == "f":
+                        path = f"{kind[1:]}/{len(shape)}/{what}/{mode}"
+                        file.create_dataset(path, data=data.astype(kind), chunks=chunks, **options)
+
+
+def write_jpegls(file, dice):
+    # What the filter wants: bits, components, how those are mixed, the largest error, and the parameters of JPEG-LS.
+    usual = (0, 0, 0, 0, 0)
+    for kind, some_bits in (("u1", (8, 5)), ("<u2", (16, 12))):
+        for shape in ((1, 70), (40, 60), (3, 21, 41), (4, 9, 33)):
+            for bits in some_bits:
+                most = 2**bits - 1
+                # Without the first number the original library forgets the last one.
+                own = (most, 7, 12, 25, 31)
+                smooth = np.cumsum(np.cumsum(dice.normal(size=shape), axis=-1), axis=-2)
+                smooth = (smooth - smooth.min()) / np.ptp(smooth)
+                some = {"smooth": smooth * most, "steps": (smooth * 6).astype(int) * (most // 6)}
+                some["dots"] = np.where(dice.random(shape) < 0.02, dice.integers(0, most, shape), most // 2)
+                for what, data in some.items():
+                    for error, preset in ((0, usual), (0, own), (1, usual), (3, own)):
+                        for mix in (0, 1, 2) if len(shape) > 2 else (0,):
+                            # The original library writes behind its memory for mixed bytes and another last number.
+                            preset = (*preset[:4], 0 if mix == 2 else preset[4])
+                            plan = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+                            plan.set_chunk(shape)
+                            count = shape[0] if len(shape) > 2 else 1
+                            plan.set_filter(32018, h5py.h5z.FLAG_OPTIONAL, (bits, count, mix, error, *preset))
+                            name = f"{kind[-2:]}/{len(shape)}_{shape[0]}/{bits}/{what}/{error}_{preset[1]}_{mix}"
+                            create(file, name, data.astype(kind), plan)
+
+
+def create(file, name, data, plan):
+    group = file.require_group(name.rpartition("/")[0])
+    space = h5py.h5s.create_simple(data.shape)
+    kind = h5py.h5t.py_create(data.dtype)
+    dataset = h5py.h5d.create(group.id, name.rpartition("/")[2].encode(), kind, space, plan)
+    dataset.write(h5py.h5s.ALL, h5py.h5s.ALL, data)
+
+
 WRITERS = {
     "types": write_types,
     "texts": write_texts,
@@ -271,6 +334,8 @@ WRITERS = {
     "others": write_others,
     "chunks": write_chunks,
     "filters": write_filters,
+    "zfp": write_zfp,
+    "jpegls": write_jpegls,
 }
 
 
