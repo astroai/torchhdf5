@@ -12,10 +12,10 @@ class Ragged:
 
     __slots__ = ("offsets", "shape", "values")
 
-    def __init__(self, values, offsets, shape):
+    def __init__(self, values, offsets, shape=None):
         self.values = values
         self.offsets = offsets
-        self.shape = tuple(shape)
+        self.shape = (len(offsets) - 1,) if shape is None else tuple(shape)
 
     def __len__(self):
         return len(self.offsets) - 1

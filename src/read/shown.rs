@@ -70,16 +70,6 @@ fn copy(disk: &Arc<File>, place: &Range<u64>, out: &mut [u8], want: &Want) -> bo
     // SAFETY: the bytes are only copied. All of them are numbers of a tensor, which may be any.
     #[allow(unsafe_code)]
     let Ok(map) = (unsafe { Map::new(disk.clone(), place.clone()) }) else { return false };
-    let mut rest = map.bytes();
-    if want.plain().is_some() {
-        stores::copy(rest, out);
-    } else {
-        stores::fill(out, |out| {
-            let (now, later) = rest.split_at(out.len());
-            out.copy_from_slice(now);
-            want.finish(out);
-            rest = later;
-        });
-    }
+    want.bring(map.bytes(), out);
     map.is_whole()
 }

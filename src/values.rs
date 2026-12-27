@@ -1,5 +1,6 @@
 //! Everything that a dataset or an attribute can have, in memory: tensors of numbers, texts, lists and references.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use bolide_base::lock::Lock;
@@ -17,6 +18,7 @@ use crate::error::{Error, Result, argument, damaged, unsupported};
 use crate::heap::{GlobalHeap, GlobalHeaps};
 use crate::request::{Request, in_a_row};
 use crate::store::Store;
+use crate::together::{self, Plain};
 
 pub enum Values {
     Numbers(Array),
@@ -147,7 +149,25 @@ const MOST_AT_ONCE: usize = 256;
 
 /// Reads all of many datasets.
 pub fn load_many(datasets: &[Dataset], threads: Option<usize>) -> Result<Vec<Vec<Part>>> {
-    for_many(datasets, threads, |i, threads| datasets[i].load_whole(Some(threads)))
+    let ask = Ask { column: 0, dtype: None };
+    let (groups, rest) = sort(datasets, |_| ask)?;
+    let mut found: Vec<Vec<Part>> = datasets.iter().map(|_| vec![]).collect();
+    for group in groups {
+        let mut arrays = vec![];
+        for (i, place, _) in &group {
+            let column = &datasets[*i].about.columns[ask.column];
+            let shape = lengths(datasets[*i].about.shape()).into_iter().chain(column.shape()).collect::<Vec<_>>();
+            arrays.push((room(place.start, column, ask, &shape)?, shape));
+        }
+        fill_group(datasets, &group, arrays.iter_mut().map(|(array, _)| array.bytes_mut()), threads)?;
+        for ((i, ..), (array, shape)) in group.into_iter().zip(arrays) {
+            found[i] = vec![Part { names: vec![], shape, values: Values::Numbers(array) }];
+        }
+    }
+    let others: Vec<Dataset> = rest.iter().map(|&i| datasets[i].clone()).collect();
+    let parts = for_many(&others, threads, |i, threads| others[i].load_whole(Some(threads)))?;
+    rest.into_iter().zip(parts).for_each(|(i, parts)| found[i] = parts);
+    Ok(found)
 }
 
 /// Reads all of many datasets into memory of the caller, one place for each of them.
@@ -156,11 +176,68 @@ pub fn load_many_into(datasets: &[Dataset], places: Vec<(&mut [u8], Ask)>, threa
         return argument("each dataset needs a place");
     }
     let (places, asks): (Vec<_>, Vec<_>) = places.into_iter().map(|(place, ask)| (Lock::new(place), ask)).unzip();
-    let read = |i: usize, threads| {
-        let request = whole(datasets[i].about.shape());
-        datasets[i].load_into(&mut places[i].lock(), &[request], asks[i], Some(threads))
+    let (groups, rest) = sort(datasets, |i| asks[i])?;
+    for group in groups {
+        let mut outs: Vec<_> = group.iter().map(|(i, ..)| places[*i].lock()).collect();
+        fill_group(datasets, &group, outs.iter_mut().map(|out| &mut ***out), threads)?;
+    }
+    let others: Vec<Dataset> = rest.iter().map(|&i| datasets[i].clone()).collect();
+    let read = |other: usize, threads| {
+        let (i, request) = (rest[other], whole(others[other].about.shape()));
+        others[other].load_into(&mut places[i].lock(), &[request], asks[i], Some(threads))
     };
-    for_many(datasets, threads, read).map(drop)
+    for_many(&others, threads, read).map(drop)
+}
+
+/// Datasets of one file for [`together::load`]: the number of each, where it is in the file, and what is wanted.
+type Group = Vec<(usize, Range<u64>, Want)>;
+
+/// Which datasets can be read together, and the others.
+fn sort(datasets: &[Dataset], ask: impl Fn(usize) -> Ask) -> Result<(Vec<Group>, Vec<usize>)> {
+    let (mut groups, mut rest, mut start) = (vec![], vec![], 0);
+    for some in datasets.chunk_by(|one, next| Arc::ptr_eq(&one.file, &next.file)) {
+        let (mut group, mut bytes): (Group, u64) = (vec![], 0);
+        for (i, dataset) in (start..).zip(some) {
+            let (about, ask) = (&dataset.about, ask(i));
+            let place = dataset.place().filter(|place| about.is_plain() && ask.column == 0 && !place.is_empty());
+            let want = place.is_some().then(|| Want::new(&about.columns[0], ask.dtype)).transpose()?;
+            match (place, want) {
+                (Some(place), Some(want)) if want.is_in_place(about.datatype.size) => {
+                    bytes += place.end - place.start;
+                    group.push((i, place, want));
+                }
+                _ => rest.push(i),
+            }
+        }
+        start += some.len();
+        let places: Vec<_> = group.iter().map(|(_, place, _)| place.clone()).collect();
+        // A single one has a quick way of its own, and so has what is not in memory.
+        if group.len() > 1 && bytes >= SMALL && together::are_here(&some[0].file.store, &places) {
+            groups.push(group);
+        } else {
+            rest.extend(group.into_iter().map(|(i, ..)| i));
+        }
+    }
+    rest.sort_unstable();
+    Ok((groups, rest))
+}
+
+fn fill_group<'a>(
+    datasets: &[Dataset],
+    group: &Group,
+    outs: impl Iterator<Item = &'a mut [u8]>,
+    threads: Option<usize>,
+) -> Result<()> {
+    let mut parts = vec![];
+    for ((i, place, want), out) in group.iter().zip(outs) {
+        let count = datasets[*i].about.space.count();
+        if out.len() as u64 != count.saturating_mul(want.size as u64) {
+            return argument(format!("there is room for {} bytes, and the dataset has {count} elements", out.len()));
+        }
+        parts.push(Plain { start: place.start, out, want });
+    }
+    let store = &datasets[group[0].0].file.store;
+    together::load(store, &mut parts, threads.unwrap_or_else(pool::available).max(1))
 }
 
 /// Calls `read` with the number of each dataset, and how many threads it can have.
@@ -240,6 +317,16 @@ fn lengths(shape: &[u64]) -> Vec<usize> {
     shape.iter().map(|&length| length as usize).collect()
 }
 
+/// Memory for a column, whose bytes may come from this place of the file as they are.
+fn room(at: u64, column: &Column, ask: Ask, shape: &[usize]) -> Result<Array> {
+    match (&column.item, ask.dtype) {
+        (Item::Number(_), Some(dtype)) => Array::for_bytes_at(at, dtype, shape),
+        (Item::Number(number), None) => Array::for_bytes_at(at, number.dtype()?, shape),
+        (_, None) => Array::new(DType::UInt8, &[shape, &[column.size]].concat()),
+        _ => argument("only numbers can become another type"),
+    }
+}
+
 /// Fills tensors for some columns. If the bytes come from one place of the file as they are, that is `at`.
 fn load(
     store: &Store,
@@ -254,12 +341,7 @@ fn load(
     for ask in asks {
         let Some(column) = columns.get(ask.column) else { return argument("there is no such column") };
         let shape: Vec<usize> = shape.iter().copied().chain(column.shape()).collect();
-        arrays.push(match (&column.item, ask.dtype) {
-            (Item::Number(_), Some(dtype)) => Array::for_bytes_at(at, dtype, &shape)?,
-            (Item::Number(number), None) => Array::for_bytes_at(at, number.dtype()?, &shape)?,
-            (_, None) => Array::new(DType::UInt8, &[&shape[..], &[column.size]].concat())?,
-            _ => return argument("only numbers can become another type"),
-        });
+        arrays.push(room(at, column, *ask, &shape)?);
     }
     let canvases: Vec<Canvas<'_>> = arrays.iter_mut().map(|array| Canvas::new(array.bytes_mut())).collect();
     fill(&canvases)?;

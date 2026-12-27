@@ -66,7 +66,16 @@ pub struct File {
 }
 
 /// Objects by their paths, and more paths of the same objects with their addresses.
-type Found = (Vec<(String, Object)>, Vec<(String, u64)>);
+type Found = (Vec<(String, Object)>, Vec<Again>);
+
+/// Another name of an object that was found already.
+#[cfg_attr(not(feature = "python"), expect(dead_code, reason = "only Python asks for them"))]
+pub(crate) struct Again {
+    pub path: String,
+    pub address: u64,
+    /// So many objects have their first names before this one.
+    pub before: usize,
+}
 
 /// None for a group that was searched once.
 #[derive(Clone)]
@@ -262,7 +271,7 @@ impl Group {
         self.walk_all().map(|(found, _)| found)
     }
 
-    /// The same, and the other names of objects that have several, each with an address.
+    /// The same, and the other names of objects that have several.
     pub(crate) fn walk_all(&self) -> Result<Found> {
         let (mut found, mut others, mut seen) = (vec![], vec![], HashSet::from([self.address]));
         let mut level = vec![(String::new(), self.clone())];
@@ -275,7 +284,11 @@ impl Group {
                     if let Target::Object(address) = link.target {
                         let name = crate::cursor::text(&link.name);
                         let path = if group.is_empty() { name } else { format!("{group}/{name}") };
-                        if seen.insert(address) { &mut paths } else { &mut others }.push((path, address));
+                        if seen.insert(address) {
+                            paths.push((path, address));
+                        } else {
+                            others.push(Again { path, address, before: found.len() + paths.len() });
+                        }
                     }
                 }
             }

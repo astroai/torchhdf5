@@ -341,3 +341,14 @@ def test_two_names(tmp_path):
         # The library counts the names when it takes one away.
         del file["late/one"]
         assert file["early/other"][()].tolist() == [0, 1, 2, 3, 4]
+
+
+def test_names_keep_their_order(tmp_path):
+    """Also those that lead to the same tensor, wherever its other names are."""
+    a, b, c = torch.rand(3), torch.rand(4), torch.rand(5)
+    tree = {"z": {"y": a, "x": b, "w": a, "v": c}, "b": a, "a": {"c": c, "b": b, "a": torch.rand(2)}}
+    h5.save(tmp_path / "tree.h5", tree)
+    loaded = h5.load(tmp_path / "tree.h5")
+    same(tree, loaded)
+    assert [list(loaded), list(loaded["z"]), list(loaded["a"])] == [list("zba"), list("yxwv"), list("cba")]
+    assert loaded["z"]["w"] is loaded["b"] is loaded["z"]["y"]

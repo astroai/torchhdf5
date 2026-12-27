@@ -130,6 +130,12 @@ impl About {
         }
     }
 
+    /// Whether an element is a number, or an array of them, and there are any.
+    pub fn is_plain(&self) -> bool {
+        !self.space.is_null
+            && matches!(&self.columns[..], [Column { item: Item::Number(_), names, .. }] if names.is_empty())
+    }
+
     /// Whether an element is a complex number with whole parts, which no tensor has.
     pub fn is_pair(&self) -> bool {
         pairs(&self.datatype).is_some()
@@ -461,6 +467,25 @@ impl Dataset {
         };
         let start = self.file.store.position(*address, about.bytes()).ok()?;
         Some(start..start + about.bytes())
+    }
+
+    /// The same elements with a single axis, if they are in one place in the file.
+    pub(crate) fn as_line(&self) -> Option<Dataset> {
+        self.place()?;
+        let About { address, space, datatype, columns, pipeline, layout, .. } = &*self.about;
+        let count = space.count();
+        let about = About {
+            address: *address,
+            space: Space { shape: vec![count], most: vec![Some(count)], is_null: false },
+            datatype: datatype.clone(),
+            columns: columns.clone(),
+            pipeline: pipeline.clone(),
+            layout: layout.clone(),
+            race: Race::default(),
+            fill: vec![],
+            outside: Outside::Nothing,
+        };
+        Some(Dataset { file: self.file.clone(), about: Arc::new(about) })
     }
 
     fn read_wants(

@@ -1,0 +1,214 @@
+"""Tensors on a GPU. On a computer without one, a stand-in takes its place that is as slow as it may be."""
+
+import contextlib
+import pickle
+import threading
+
+import pytest
+import torch
+
+import torchhdf5 as h5
+
+
+class StandIn:
+    """What PyTorch has for a GPU, as far as we use it.
+
+    A copy that nobody has to wait for is only made when somebody waits for an event that comes after it. Until then the
+    numbers are wrong, and what is written to the pinned memory too early changes them.
+    """
+
+    def __init__(self):
+        self.lock, self.waiting, self.done, self.brought, self.small = threading.RLock(), [], 0, 0, 0
+        empty, to = torch.empty, torch.Tensor.to
+        gpu = self
+
+        class Tensor(torch.Tensor):
+            def copy_(self, other, non_blocking=False):
+                if not non_blocking:
+                    return super().copy_(other)
+                assert gpu.on.stream == "for copies"
+                with gpu.lock:
+                    gpu.waiting.append((self.as_subclass(torch.Tensor), other))
+                return self
+
+            @property
+            def device(self):
+                return torch.device("cuda", 0)
+
+            def record_stream(self, stream):
+                assert stream == "of the caller"
+
+        class Event:
+            until = 0
+
+            def record(self, stream):
+                assert stream == "for copies"
+                with gpu.lock:
+                    self.until = gpu.done + len(gpu.waiting)
+
+            def synchronize(self):
+                with gpu.lock:
+                    while gpu.done < self.until:
+                        to, other = gpu.waiting.pop(0)
+                        to.copy_(other)
+                        gpu.done += 1
+
+        def make(*shape, device=None, pin_memory=False, **others):
+            made = empty(*shape, **others)
+            if not str(device).startswith("cuda"):
+                return made
+            assert gpu.on.stream == "for copies"
+            gpu.brought += 1
+            made.view(-1).view(torch.uint8).fill_(1)
+            return made.as_subclass(Tensor)
+
+        def move(tensor, device):
+            assert device == torch.device("cuda") or device == torch.device("cuda", 0)
+            gpu.small += 1
+            return to(tensor, "cpu", copy=True).as_subclass(Tensor)
+
+        @contextlib.contextmanager
+        def on_stream(stream):
+            assert stream == "for copies" and not hasattr(self.on, "stream")
+            self.on.stream = stream
+            yield
+            del self.on.stream
+
+        self.empty, self.Event, self.stream, self.on, self.to = make, Event, on_stream, threading.local(), move
+
+
+@pytest.fixture
+def gpu(monkeypatch):
+    if torch.cuda.is_available():
+        yield None
+        return
+    gpu = StandIn()
+    monkeypatch.setattr(torch, "empty", gpu.empty)
+    monkeypatch.setattr(torch.Tensor, "to", gpu.to)
+    monkeypatch.setattr(torch.cuda, "Event", gpu.Event)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: "of the caller")
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device: "for copies")
+    monkeypatch.setattr(torch.cuda, "stream", gpu.stream)
+    h5._native._give_back()
+    yield gpu
+    h5._native._give_back()
+
+
+def same(there, here):
+    if isinstance(here, dict):
+        assert list(there) == list(here)
+        for name in here:
+            same(there[name], here[name])
+    elif isinstance(here, torch.Tensor):
+        assert there.device.type == "cuda" and here.device.type == "cpu"
+        there = there.cpu() if torch.cuda.is_available() else there.as_subclass(torch.Tensor)
+        assert there.dtype == here.dtype and torch.equal(there, here)
+    elif isinstance(here, h5.Ragged):
+        same(there.values, here.values)
+        same(there.offsets, here.offsets)
+    else:
+        assert there == here
+
+
+@pytest.fixture(scope="module")
+def path(tmp_path_factory):
+    """Datasets that are larger than a piece for the GPU, and others that are not worth one."""
+    path = tmp_path_factory.mktemp("device") / "data.h5"
+    noise = torch.Generator().manual_seed(1)
+    large = torch.randint(-3000, 3000, (2600, 700, 5), dtype=torch.int16, generator=noise)
+    with h5.Writer(path) as file:
+        file.write("flat", large)
+        file.write("chunks", large, chunks=(300, 100, 5))
+        file.write("gzip", large, chunks=(64, 700, 5), compression="gzip", level=1)
+        file.write("floats", torch.rand(700, 900, generator=noise))
+        file.write("small", torch.arange(1000))
+        file.write("one", torch.tensor(2.5, dtype=torch.float64))
+        file.write("texts", ["one", "two"])
+        file.write("lists", h5.Ragged(torch.arange(4), torch.tensor([0, 3, 3, 4])))
+        file.write("empty", torch.ones(0, 3))
+    return path
+
+
+@pytest.mark.parametrize("threads", [1, 3])
+def test_selections(gpu, path, threads):
+    here, there = h5.File(path), h5.File(path, device="cuda")
+    everything = slice(None)
+    rows = torch.randperm(2600)[:900]
+    for name in ("flat", "chunks", "gzip"):
+        for key in [everything, slice(3, 2500), slice(1, 2600, 2), (everything, slice(10, 690)), rows, 7, (7, 3, 2)]:
+            wanted = here[name].read(key, threads=threads)
+            same(there[name].read(key, threads=threads), wanted)
+        same(there[name].read(dtype="float32", threads=threads), here[name].read(dtype="float32"))
+        same(there[name].crops([[4, 5], [2000, 60]], (300, 600)), here[name].crops([[4, 5], [2000, 60]], (300, 600)))
+    for name in ("floats", "small", "one", "texts", "lists", "empty"):
+        same(there[name][...], here[name][...])
+    if gpu:
+        assert gpu.brought and gpu.small and not gpu.waiting
+
+
+def test_a_large_file_comes_in_pieces(gpu, path):
+    """There is never much more than some chunks in the memory of this computer."""
+    there = h5.File(path, device="cuda", cache=False)
+    here = h5.File(path)
+    same(there["gzip"].read(threads=1), here["gzip"][...])
+
+
+def test_whole_files(gpu, path, tmp_path):
+    same(h5.File(path, device="cuda").load(), h5.File(path).load())
+    same(h5.File(path, device="cuda:0").load(["gzip", "small"]), h5.File(path).load(["gzip", "small"]))
+    tree = {"model": {"a": torch.rand(1200, 1000), "b": torch.arange(5)}, "steps": 7, "rates": [0.5, 0.25], "name": "x"}
+    tree["again"] = tree["model"]["a"]
+    h5.save(tmp_path / "tree.h5", tree)
+    loaded = h5.load(tmp_path / "tree.h5", device="cuda")
+    same(loaded, tree)
+    assert loaded["again"] is loaded["model"]["a"]
+    same(h5.load(tmp_path / "tree.h5", group="model/a", device="cuda"), tree["model"]["a"])
+
+
+def test_models(gpu, tmp_path):
+    model = torch.nn.Sequential(torch.nn.Linear(600, 700), torch.nn.BatchNorm1d(700), torch.nn.Linear(700, 3))
+    h5.save_model(model, tmp_path / "model.h5")
+    with torch.device("meta"):
+        new = torch.nn.Sequential(torch.nn.Linear(600, 700), torch.nn.BatchNorm1d(700), torch.nn.Linear(700, 3))
+    h5.load_model(new, tmp_path / "model.h5", device="cuda")
+    for name, tensor in model.state_dict().items():
+        there = new.get_parameter(name) if "running" not in name and "num" not in name else new.get_buffer(name)
+        assert there.device.type == "cuda" or gpu
+        assert torch.equal(there.detach().cpu().as_subclass(torch.Tensor), tensor)
+    if torch.cuda.is_available():
+        new = new.double()
+        h5.load_model(new, tmp_path / "model.h5")
+        assert all(
+            torch.equal(new.state_dict()[name].cpu(), tensor) for name, tensor in model.double().state_dict().items()
+        )
+
+
+def test_samples_and_joined_datasets(gpu, path):
+    here, there = h5.File(path), h5.File(path, device="cuda")
+    samples = h5.Samples(image=there["gzip"], number=there["chunks"])
+    batches = list(samples.batches(100, seed=3))
+    expected = list(h5.Samples(image=here["gzip"], number=here["chunks"]).batches(100, seed=3))
+    for batch, one in zip(batches, expected, strict=True):
+        same(batch, one)
+    both = h5.join([path, path], "gzip", device="cuda")
+    same(both[2000:3000], torch.cat([here["gzip"][2000:], here["gzip"][:400]]))
+    each = h5.Each([path, path], "floats", device="cuda")
+    same(each[1], here["floats"][...])
+
+
+def test_other_processes_get_the_same_device(path):
+    file = h5.File(path, device="cuda:1")
+    for thing in (file, file["flat"], h5.join([path], "flat", device="cuda:1")):
+        source, *others = thing.__reduce__()[1]
+        assert ("torch", "cuda:1") in others
+    assert pickle.loads(pickle.dumps(h5.File(path, device="cpu")))["one"][()].device.type == "cpu"
+
+
+def test_which_devices_there_are(path):
+    with pytest.raises(TypeError, match="jax.device_put"):
+        h5.File(path, "jax", device="cuda")
+    with pytest.raises(RuntimeError):
+        h5.File(path, device="somewhere")
+    assert h5.File(path, device="cpu")["flat"][0].device.type == "cpu"
+    assert h5.File(path, device="meta")["small"][...].device.type == "meta"

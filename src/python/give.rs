@@ -8,6 +8,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyList, PySlice, PyString};
 
 use super::Reference;
+use super::goal::Delivery;
 use crate::values::{Part, Pointer, Values};
 
 /// Below this, asking costs more than a second thread is worth.
@@ -88,26 +89,22 @@ pub fn nest<'py>(
 
 /// Tensors of a library, lists of texts, and so on. If `is_one`, a list stands for itself, not for one of many.
 pub fn give<'py>(
-    py: Python<'py>,
+    to: &Delivery<'py>,
     parts: Vec<Part>,
-    library: Library,
     is_one: bool,
     refer: &dyn Fn(Pointer) -> Reference,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let py = to.py;
     let one = |part: Part| {
         let thing = match part.values {
-            Values::Numbers(array) => array.into_python(py, library)?,
+            Values::Numbers(array) => to.give(array)?,
             Values::Texts(texts) => shaped(py, texts.iter().map(|bytes| text(py, bytes)), &part.shape)?,
             Values::References(references) => {
                 shaped(py, references.into_iter().map(|pointer| reference(py, pointer, refer)), &part.shape)?
             }
             Values::Lists { offsets, values } => {
-                let values = give(py, values, library, false, refer)?;
-                if is_one && part.shape.is_empty() {
-                    values
-                } else {
-                    ragged(py, values, &offsets, part.shape, library)?
-                }
+                let values = give(to, values, false, refer)?;
+                if is_one && part.shape.is_empty() { values } else { ragged(to, values, &offsets, part.shape)? }
             }
         };
         Ok((part.names, thing))
@@ -117,20 +114,19 @@ pub fn give<'py>(
 
 /// Lists that lie next to each other in `values`.
 pub fn ragged<'py>(
-    py: Python<'py>,
+    to: &Delivery<'py>,
     values: Bound<'py, PyAny>,
     offsets: &[i64],
     shape: Vec<usize>,
-    library: Library,
 ) -> PyResult<Bound<'py, PyAny>> {
     // JAX would make 32 bits of 64 anyway, and complain about it.
     let small: Option<Vec<i32>> = offsets.iter().map(|&offset| i32::try_from(offset).ok()).collect();
     let offsets = match small {
-        Some(small) if library == Library::Jax => Array::of(&small, &[small.len()])?,
+        Some(small) if to.library == Library::Jax => Array::of(&small, &[small.len()])?,
         _ => Array::of(offsets, &[offsets.len()])?,
     };
-    let offsets = offsets.into_python(py, library)?;
-    py.import("torchhdf5._ragged")?.getattr("Ragged")?.call1((values, offsets, shape))
+    let offsets = to.give(offsets)?;
+    to.py.import("torchhdf5._ragged")?.getattr("Ragged")?.call1((values, offsets, shape))
 }
 
 /// The same as plain values of Python: numbers, texts, and lists of them. None stands for nothing.

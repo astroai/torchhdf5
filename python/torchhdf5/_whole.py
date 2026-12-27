@@ -15,11 +15,11 @@ MANY = 1024
 EXACT = 1 << 53
 
 
-def load(path, library="torch", *, group=None, device=None, threads=None, **options):
+def load(path, library="torch", *, group=None, threads=None, **options):
     """Everything in a file, in memory: dicts for its groups, and in them tensors, texts and so on.
 
     What `save` has written comes back as it was. `group` is a path in the file, for a part of it: a group, or a single
-    dataset. `device` is where tensors of PyTorch should be. `library` and `options` are those of `File`.
+    dataset. `library` and `options` are those of `File`, such as `device="cuda"`.
     `file.load()` and `file["group"].load()` do the same for open files, without a look at what `save` has noted.
     """
     with File(path, library, **options) as file:
@@ -27,9 +27,7 @@ def load(path, library="torch", *, group=None, device=None, threads=None, **opti
         one = file[name] if name else file
         value = one.read(threads=threads) if isinstance(one, Dataset) else one.load(threads=threads)
         notes = file.attrs.get(NOTES)
-    if notes is not None:
-        value = restore(value, json.loads(notes), name)
-    return value if device is None else move(value, device, {})
+    return value if notes is None else restore(value, json.loads(notes), name)
 
 
 def save(path, data, *, attrs=None, replace=False, threads=None, **how):
@@ -348,16 +346,3 @@ def sparse(parts, note):
     layout = getattr(torch_, f"sparse_{note['sparse']}")
     parts = parts["indptr"], parts["indices"], parts["data"]
     return torch_.sparse_compressed_tensor(*parts, shape, layout=layout, check_invariants=True)
-
-
-def move(value, device, known):
-    """The same with all tensors on another device. Shared ones stay shared."""
-    if isinstance(value, dict):
-        return {key: move(one, device, known) for key, one in value.items()}
-    if type(value) in (list, tuple):
-        return type(value)(move(one, device, known) for one in value)
-    if not isinstance(value, torch().Tensor):
-        return value
-    if id(value) not in known:
-        known[id(value)] = value.to(device)
-    return known[id(value)]

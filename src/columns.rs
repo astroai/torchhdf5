@@ -1,7 +1,7 @@
 //! What an element is made of. A number, a text or a list makes one tensor. An element with named parts makes one for
 //! each of them.
 
-use bolide_base::DType;
+use bolide_base::{DType, stores};
 
 use crate::convert::{Converter, Kind, Number, gather};
 use crate::datatype::{Bits, Class, Datatype, Member, Order, Padding};
@@ -212,6 +212,19 @@ impl Want {
     /// Where its bytes begin in an element, if they go to the output as they are.
     pub fn plain(&self) -> Option<usize> {
         (self.axes.is_empty() && self.converter.is_none_or(|converter| converter.is_copy())).then_some(self.at)
+    }
+
+    /// Copies elements that go to the output as they are, past the caches of the processor, and finishes them.
+    pub fn bring(&self, mut bytes: &[u8], out: &mut [u8]) {
+        if self.plain().is_some() {
+            return stores::copy(bytes, out);
+        }
+        stores::fill(out, |out| {
+            let (now, later) = bytes.split_at(out.len());
+            out.copy_from_slice(now);
+            self.finish(out);
+            bytes = later;
+        });
     }
 
     pub fn finish(&self, out: &mut [u8]) {

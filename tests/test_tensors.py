@@ -7,6 +7,7 @@ import pickle
 import subprocess
 import sys
 import threading
+import time
 
 import h5py
 import jax
@@ -670,3 +671,48 @@ def test_lists_of_all_lengths(tmp_path, kind):
             assert all(np.array_equal(ours.numpy(), numbers) for ours, numbers in zip(ragged, lists, strict=True))
         some = file["x"][torch.tensor([6, 2, 1500, 0])]
         assert all(np.array_equal(ours.numpy(), lists[i]) for ours, i in zip(some, (6, 2, 1500, 0), strict=True))
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("size", [300, 30_000, 400_000])
+def test_many_datasets_in_one_piece(tmp_path, threads, size):
+    """Threads share the bytes of all of them, and cut the long ones. Other datasets lie between them."""
+    random, truth = np.random.default_rng(1), {}
+    types = ["f4", ">f4", "i2", ">i8", "u1", "f8", "c8", "?", ("f4", (2, 3))]
+    with h5py.File(tmp_path / "many.h5", "w") as file:
+        for i in range(120):
+            count = int(random.integers(1, size)) * (30 if i == 50 else 1)
+            values = np.zeros(count, types[i % len(types)])
+            values[:] = random.integers(0, 100, values.shape)
+            if i % 10 == 3:
+                file.create_dataset(f"packed{i}", data=values, compression="lzf")
+            elif i % 10 == 7:
+                file[f"text{i}"] = "x" * 1000
+            else:
+                file[f"{i}"] = values
+        file["nothing"] = np.zeros((0, 3))
+        file["same"] = file["0"]
+        file["table"] = np.zeros(5000, [("a", "i4"), ("b", "f8")])
+        for name in file:
+            truth[name] = file[name][()]
+    # As long as a file is this new, nobody knows whether it changes, and it is read more carefully.
+    time.sleep(0.05)
+    file = h5.File(tmp_path / "many.h5")
+    for found in (file.load(threads=threads), h5.File(tmp_path / "many.h5").load(list(truth), threads=threads)):
+        for name, values in truth.items():
+            if name.startswith("text"):
+                assert found[name] == values.decode()
+            elif name == "table":
+                same(found[name]["b"], values["b"])
+            else:
+                same(found[name], values.astype(values.dtype.newbyteorder("=")))
+    numbers = {name: values for name, values in truth.items() if not name.startswith("t")}
+    out = {name: torch.full(values.shape, 1, dtype=file[name].dtype) for name, values in numbers.items()}
+    file.load(out=out, threads=threads)
+    for name, values in numbers.items():
+        same(out[name], values.astype(values.dtype.newbyteorder("=")))
+    wide = {name: torch.ones(values.shape, dtype=torch.float64) for name, values in numbers.items() if "5" in name}
+    wide = {name: tensor for name, tensor in wide.items() if not file[name].dtype.is_complex}
+    file.load(out=wide, threads=threads)
+    for name, values in wide.items():
+        same(values, numbers[name].astype("f8"))

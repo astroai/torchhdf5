@@ -5,7 +5,7 @@ import json
 from ._native import Dataset, File
 from ._whole import NOTES, load, save
 
-# What a GPU gets passes through this many bytes of ordinary memory at a time.
+# Weights that do not go right into the model take no more bytes than this next to it, apart from larger ones.
 AT_ONCE = 256 << 20
 
 
@@ -23,8 +23,8 @@ def load_model(model, path, *, group=None, strict=True, threads=None, **options)
 
     They go from the file right into the memory of the model, so there is no second copy of them on the way. `group` is
     the group of the file that has them, for example "model" in a checkpoint. Weights that are in groups, such as
-    "layer4/1/conv2/weight", are found too. A model that was made on the device "meta" gets its memory here. `options`
-    are those of `File`.
+    "layer4/1/conv2/weight", are found too. Each weight stays on the device where the model has it. A model that was made
+    on the device "meta" gets its memory here, on the `device` among the `options`, which are those of `File`.
     """
     import torch
 
@@ -45,11 +45,13 @@ def load_model(model, path, *, group=None, strict=True, threads=None, **options)
             elif own.device.type == "cpu" and own.dtype == dataset.dtype and own.is_contiguous():
                 inside[place] = own
             else:
-                through[name] = (place, dataset.nbytes)
+                through.setdefault(own.device, {})[name] = (place, dataset.nbytes)
         source.load(out=inside, threads=threads)
-        for some in batches(through):
-            for (name, _), tensor in zip(some.items(), read(source, some.values(), threads)):
-                state[name].copy_(tensor)
+        for device, names_there in through.items():
+            there = source._on(device)
+            for some in batches(names_there):
+                for name, tensor in zip(some, read(there, some.values(), threads)):
+                    state[name].copy_(tensor)
         found.update(zip(rest, read(source, rest.values(), threads)))
     # The model has these numbers already, so PyTorch does nothing with them but look at their names.
     found.update((name, state[name]) for name in names if name not in found)

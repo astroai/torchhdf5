@@ -61,7 +61,7 @@ should become whole numbers.
 `h5.save(path, tree)` takes a dict of tensors, numbers, texts, None, types, devices, and of lists, tuples and dicts of
 all that, such as the `state_dict` of a model, an optimizer, a scheduler, and the state of the random numbers.
 `h5.load(path)` gives back the same. A tensor that is there twice is in the file once, and comes back as one. Sparse
-tensors and floats of 8 bits work too. `group="model"` loads only that part, and `device=` says where the tensors go. An
+tensors and floats of 8 bits work too. `group="model"` loads only that part. An
 object of another class is an error on saving. There is no pickle in the file, so a file from somebody else runs no
 code.
 
@@ -83,6 +83,23 @@ names = dict(zip(["conv1", "norm1", "fc"], h5.keras_layers("model.keras")))
 h5.load_keras(model, "model.keras", names)
 ```
 
+## GPUs
+
+```python
+file = h5.File("data.h5", device="cuda")
+file["images"][0:64]                          # a tensor on the GPU
+weights = h5.load("model.h5", device="cuda")
+h5.load_model(model, "model.h5")              # each weight goes where the model has it
+```
+
+`device` goes for everything that comes from the file, and is what `torch.device` takes. Numbers go to a GPU of NVIDIA or
+AMD through a few MB of memory that it can fetch by itself, one piece after the other: while the GPU fetches one, all
+processors read or unpack the next. So a dataset can be larger than the memory of the computer. When a call is back, all
+numbers are there. In the workers of a `DataLoader`, PyTorch does not allow GPUs. For JAX, use `jax.device_put`.
+
+To make floats of pictures, read whole numbers and convert them on the GPU: `images[0:64].float()`. That takes a quarter
+of the way.
+
 ## Training data
 
 | in the files | how to go through it |
@@ -98,6 +115,9 @@ h5.load_keras(model, "model.keras", names)
 All of them can go to the `DataLoader` of PyTorch, which then asks for whole batches. No window goes from one recording
 to the next. With `pad=True`, windows also begin close to the end of a recording, and repeat its last row.
 `transform=` is called with each sample or batch.
+
+With `h5.File(path, device="cuda")`, batches are on the GPU. `samples.batches(64)` then brings many rows there at once,
+and each batch is a part of them, so there is no wait for the GPU between two batches.
 
 `h5.join` makes one dataset of many, with everything that a dataset has. Files are opened when something of them is
 wanted, so there can be more than a process may have open.
@@ -216,10 +236,12 @@ first time in a process. h5py took 110. What a program reads again and again com
 
 ## Files
 
-`h5.File(source, library="torch", *, cache=True, other_files="folder", fill_missing=False, while_written=False)`
+`h5.File(source, library="torch", *, device=None, cache=True, other_files="folder", fill_missing=False,
+while_written=False)`
 
 - `source` is a path, an open file, or an address for fsspec such as `s3://bucket/data.h5`.
 - `library` is `"torch"`, `"jax"`, `"numpy"` or None. None gives `torchhdf5.Array`, which every library can read.
+- `device` is where the tensors of PyTorch are, such as `"cuda"`.
 - `cache` keeps decoded chunks in memory, for whoever wants another part of the same ones. Those of all files together
   take up to 256 MB, or what `h5.keep_unpacked(bytes)` says.
 - `other_files` says where files may be to which links, virtual datasets and external data lead: in the same `"folder"`,
