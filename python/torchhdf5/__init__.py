@@ -11,6 +11,7 @@
 """
 
 from ._native import Array, Attributes, Dataset, File, Group, Reference, Writer, join, keep_unpacked
+from .keras import keras_layers, load_keras
 from .models import load_model, save_model
 from .ragged import Ragged
 from .samples import Each, Samples
@@ -29,7 +30,9 @@ __all__ = [
     "Writer",
     "join",
     "keep_unpacked",
+    "keras_layers",
     "load",
+    "load_keras",
     "load_model",
     "save",
     "save_model",

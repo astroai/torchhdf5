@@ -58,19 +58,30 @@ should become whole numbers.
 
 ## Checkpoints and models
 
-`h5.save(path, tree)` takes a dict of tensors, numbers, texts, None, types, devices, and of lists, tuples and dicts of all
-that, such as the `state_dict` of a model, an optimizer, a scheduler, and the state of the random numbers.
+`h5.save(path, tree)` takes a dict of tensors, numbers, texts, None, types, devices, and of lists, tuples and dicts of
+all that, such as the `state_dict` of a model, an optimizer, a scheduler, and the state of the random numbers.
 `h5.load(path)` gives back the same. A tensor that is there twice is in the file once, and comes back as one. Sparse
 tensors and floats of 8 bits work too. `group="model"` loads only that part, and `device=` says where the tensors go. An
-object of another class is an error on saving. There is no pickle in the file, so a file from somebody else runs no code.
+object of another class is an error on saving. There is no pickle in the file, so a file from somebody else runs no
+code.
 
 Tensors are plain datasets under the names of the dict, so every other program with HDF5 reads them. What HDF5 has no
 type for, such as whether something was a list or a tuple, is in the attribute `torchhdf5 notes` as JSON.
 
-`h5.save_model(model, path)` and `h5.load_model(model, path, strict=True)` are for the weights alone. The second one reads
-right into the memory that the model has, or gives memory to a model that was made with `device="meta"`. It has the same
-answer and errors as `model.load_state_dict`. `h5.File(path)[name][...]` reads one weight, and `file.load(names)` some of
-them.
+`h5.save_model(model, path)` and `h5.load_model(model, path, strict=True)` are for the weights alone. The second one
+reads right into the memory that the model has, or gives memory to a model that was made with `device="meta"`. It has
+the same answer and errors as `model.load_state_dict`. `h5.File(path)[name][...]` reads one weight, and
+`file.load(names)` some of them.
+
+`h5.load_keras(model, path, names)` takes the weights that Keras has written into a model of PyTorch with the same
+layers, and turns their axes: from `.weights.h5`, `.h5` and `.keras` files, and the `tf_model.h5` of Hugging Face. A
+module gets the layer whose name ends with its own, and `names` says it for the others. `h5.keras_layers(path)` lists
+the layers.
+
+```python
+names = dict(zip(["conv1", "norm1", "fc"], h5.keras_layers("model.keras")))
+h5.load_keras(model, "model.keras", names)
+```
 
 ## Training data
 
@@ -93,9 +104,9 @@ wanted, so there can be more than a process may have open.
 
 `samples.batches(64)` is the quickest way through compressed files. For 64 random rows, 64 chunks have to be unpacked,
 and nearly all of that is thrown away. So it reads random chunks, as many as fit into half of its `buffer` of 256 MB,
-mixes all of their rows, and reads the next ones meanwhile. If a file is sorted, for example by the labels, take a larger
-`buffer`. `share=(rank, world_size)` is for several processes that train one model, and `start=1000` goes on after so many
-batches. If your `transform` is slow, let a loader call it in several processes:
+mixes all of their rows, and reads the next ones meanwhile. If a file is sorted, for example by the labels, take a
+larger `buffer`. `share=(rank, world_size)` is for several processes that train one model, and `start=1000` goes on
+after so many batches. If your `transform` is slow, let a loader call it in several processes:
 `DataLoader(samples.batches(64), batch_size=None, num_workers=4)`.
 
 ## If you know h5py
@@ -157,9 +168,9 @@ Models, on the same machine, with one thread:
 | Qwen2.5-0.5B, 942 MB of `bfloat16`, into a model | 161 | 180 | 452 | 519 |
 | save Qwen2.5-0.5B | 271 | 300 | 823 | 379 |
 
-One epoch over the 21,785 images of Galaxy10 in random batches of 64 takes 0.4 s with `samples.batches`, on 4 processors.
-With random rows for each batch, as a `DataLoader` asks for them, it takes 43 s, and with h5py 660 s. There, 1,362 images
-share a chunk.
+One epoch over the 21,785 images of Galaxy10 in random batches of 64 takes 0.4 s with `samples.batches`, on 4
+processors. With random rows for each batch, as a `DataLoader` asks for them, it takes 43 s, and with h5py 660 s. There,
+1,362 images share a chunk.
 
 A machine of a cluster with a newer Xeon (Platinum 8568Y+) gave 16 processors:
 
