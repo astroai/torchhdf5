@@ -7,6 +7,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import time
 
 import h5py
 import numpy as np
@@ -95,3 +96,51 @@ def test_a_file_that_ends_meanwhile(tmp_path):
     right, wrong = map(int, rest.split())
     assert process.returncode == 0
     assert right >= 15 and wrong > 0, (right, wrong)
+
+
+def test_a_file_that_is_cut_off_and_whole_again_at_once(tmp_path):
+    """The same program puts the end of the file back right after it has cut it off, so its length is what it was."""
+    path, size, small = tmp_path / "file.h5", 1 << 20, 20_000
+    values, names = np.arange(size, dtype="<i4") + 1, [f"name {i} {'x' * 200}" for i in range(2000)]
+    with h5py.File(path, "w", libver="latest") as file:
+        file.create_dataset("chunks", data=values, chunks=(size // 16,), compression="lzf")
+        file.create_group("group", track_order=True).attrs["values"] = values[:small]
+        file["names"] = names
+        file["plain"] = values
+    program = f"""
+        import random, sys, time
+        whole, dice = open({str(path)!r}, "rb").read(), random.Random(0)
+        with open({str(path)!r}, "r+b", buffering=0) as file:
+            print("ready", flush=True)
+            while True:
+                place = dice.randrange(len(whole) - (5 << 20), len(whole))
+                file.truncate(place)
+                file.seek(place)
+                file.write(whole[place:])
+                time.sleep(3e-5)
+    """
+    whole, right = path.read_bytes(), {"plain": 0, "chunks": 0, "again": 0, "names": 0, "values": 0}
+    kept = h5.File(path)
+    ways = {
+        "plain": lambda: np.array_equal(kept["plain"].read(threads=1).numpy(), values),
+        "chunks": lambda: np.array_equal(kept["chunks"].read(threads=2).numpy(), values),
+        "again": lambda: np.array_equal(h5.File(path)["plain"].read(threads=1).numpy(), values),
+        "names": lambda: h5.File(path)["names"][...] == names,
+        "values": lambda: np.array_equal(h5.File(path)["group"].attrs["values"], values[:small]),
+    }
+    with subprocess.Popen([sys.executable, "-c", textwrap.dedent(program)], stdout=subprocess.PIPE) as process:
+        try:
+            assert process.stdout.readline() == b"ready\n"
+            end = time.monotonic() + 3
+            while time.monotonic() < end:
+                for name, is_right in ways.items():
+                    try:
+                        assert is_right(), name
+                    except OSError:
+                        continue
+                    right[name] += 1
+        finally:
+            process.kill()
+    assert min(right.values()) > 0, right
+    path.write_bytes(whole)
+    assert all(is_right() for is_right in ways.values())

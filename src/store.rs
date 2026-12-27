@@ -5,15 +5,17 @@ use std::fs;
 use std::hash::Hash;
 use std::ops::{Deref, Range};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 
-use bolide_base::Source;
 use bolide_base::lock::Lock;
-use bolide_base::recent;
 use bolide_base::slow::{Timed, Together, is_slow, is_very_slow};
+use bolide_base::{Source, Version};
 
 use crate::cursor::{Cursor, Sizes, is_right};
 use crate::error::{Error, Result, damaged, unsupported};
 use crate::near::{Fetched, Parts, part_of};
+use crate::read::Kept as Chunks;
+use crate::sure::{Sure, is_settled, read_again};
 
 /// Structures are small and lie close together, so they are read in blocks of this size, which stay in memory.
 const BLOCK: u64 = 16 << 10;
@@ -193,7 +195,8 @@ pub struct Store {
     /// Whether it is on a device of this machine. That can be late as well when it has much to do, but there each byte that
     /// nobody needs makes it later, while a network takes as long for a megabyte as for a few bytes.
     is_near: bool,
-    size: u64,
+    /// This grows with the file.
+    size: AtomicU64,
     /// Where address 0 is. Some programs put their own bytes in front of the HDF5 file.
     base: u64,
     pub sizes: Sizes,
@@ -203,6 +206,14 @@ pub struct Store {
     /// Another program has the file open to write, or ended without closing it.
     pub is_open_elsewhere: bool,
     here: Arc<Here>,
+    /// Decoded chunks by the address of their dataset, and their own one.
+    chunks: Lock<Arc<Chunks>>,
+    /// The file as it was at the last look, and whether every change since then has given it another version.
+    seen: Lock<Option<(Version, bool)>>,
+    /// Goes up when the file is seen to have changed. What was read before does not stay in memory then.
+    changes: AtomicU64,
+    /// So many requests want every read to be sure at the moment.
+    careful: Arc<AtomicUsize>,
     /// Structures that were looked at and are right, by address, length and kind.
     structures: Lock<Kept<(u64, u64, Kind), Bytes>>,
     /// The parts of `REMOTE_BLOCK` bytes that came along with others. A question takes time even if the bytes are there.
@@ -212,9 +223,10 @@ pub struct Store {
 impl Store {
     /// `disk` is the same file, if the system has it.
     pub fn open(place: Place, disk: Option<Arc<fs::File>>) -> Result<Self> {
-        let here: Arc<Here> = Arc::default();
+        let (here, careful): (Arc<Here>, Arc<AtomicUsize>) = Default::default();
+        let seen = disk.as_ref().and_then(|disk| Version::now(disk).ok()).map(|now| (now, is_settled(&now)));
         let place = match place {
-            Place::Near(source) => Place::Near(Arc::new(Timed(source))),
+            Place::Near(source) => Place::Near(Arc::new(Sure { source: Timed(source), careful: careful.clone() })),
             Place::Far(source) => Place::Far(Arc::new(Seen { source, here: here.clone() })),
         };
         let len = place.source().size();
@@ -222,13 +234,17 @@ impl Store {
             place,
             is_near: disk.as_deref().is_some_and(has_device),
             disk,
-            size: len,
+            size: AtomicU64::new(len),
             base: 0,
             sizes: Sizes { offset: 8, length: 8 },
             root: 0,
             extension: None,
             is_open_elsewhere: false,
             here,
+            chunks: Lock::default(),
+            seen: Lock::new(seen),
+            changes: AtomicU64::new(0),
+            careful,
             structures: Lock::default(),
             asked: Lock::default(),
         };
@@ -295,7 +311,7 @@ impl Store {
     fn ask_for_ends(&self) {
         if !self.is_near && is_very_slow() {
             self.ask(0..AROUND);
-            self.ask(self.size.saturating_sub(AROUND)..self.size);
+            self.ask(self.size().saturating_sub(AROUND)..self.size());
         }
     }
 
@@ -304,33 +320,77 @@ impl Store {
         self.is_near
     }
 
+    /// The file for the ways to read it that go past the source. While every read has to be sure, nobody may take them.
     pub fn disk(&self) -> Option<&Arc<fs::File>> {
-        self.disk.as_ref()
+        self.disk.as_ref().filter(|_| self.careful.load(SeqCst) == 0)
+    }
+
+    /// Decoded chunks for a request that begins now. If the file changes, others take their place, and what the request
+    /// may still add to these is for nobody. None if a change may go unnoticed.
+    pub fn chunks(&self) -> Option<Arc<Chunks>> {
+        let is_quiet = self.careful.load(SeqCst) == 0;
+        is_quiet.then(|| self.chunks.lock().clone())
     }
 
     pub fn source(&self) -> &dyn Source {
         self.place.source()
     }
 
-    /// Calls `work`, which reads something from the file, and calls it again if another program cuts the file off
-    /// meanwhile. The system then answers with zeros where the end was, and says nothing. What is still in the file is
-    /// right the second time, and for the rest there is an error.
-    pub fn read_whole(&self, mut work: impl FnMut() -> Result<()>) -> Result<()> {
-        let len = || self.disk.as_ref()?.metadata().ok().map(|about| about.len());
-        let mut before = len();
-        loop {
-            work()?;
-            let now = len();
-            if now >= before {
-                return Ok(());
-            }
-            before = now;
-            // Such zeros may be in what stays in memory.
-            recent::clear();
-            let blocks = std::mem::take(&mut *self.here.blocks.lock());
-            let structures = std::mem::take(&mut *self.structures.lock());
-            drop((blocks, structures));
+    /// Whether the file is still the one that was `seen` last. If not, or if somebody wrote to it so lately that another
+    /// change may look like none, nothing of it stays in memory.
+    fn is_unchanged(&self) -> bool {
+        let Some(disk) = &self.disk else { return true };
+        let now = Version::now(disk).ok();
+        let mut seen = self.seen.lock();
+        if let (Some((before, is_known)), Some(now)) = (&*seen, now)
+            && *before == now
+            && (*is_known || !is_settled(&now))
+        {
+            return *is_known;
         }
+        *seen = now.map(|now| (now, is_settled(&now)));
+        self.size.fetch_max(now.map_or(0, |now| now.size), SeqCst);
+        // Whoever read something before the first of these does not keep it, and whoever got something out of memory
+        // before the second one reads it again.
+        self.changes.fetch_add(1, SeqCst);
+        let blocks = std::mem::take(&mut *self.here.blocks.lock());
+        let structures = std::mem::take(&mut *self.structures.lock());
+        let chunks = std::mem::take(&mut *self.chunks.lock());
+        self.changes.fetch_add(1, SeqCst);
+        drop(seen);
+        drop((blocks, structures, chunks));
+        false
+    }
+
+    /// Whether every change from now on will be seen.
+    fn is_settled(&self) -> bool {
+        self.disk.is_none() || self.seen.lock().as_ref().is_some_and(|seen| seen.1)
+    }
+
+    /// The answer of `work`, which reads something from the file, or None if somebody wrote to the file meanwhile.
+    fn unless_changed(&self, work: impl FnOnce() -> Result<()>) -> Option<Result<()>> {
+        let changes = self.changes.load(SeqCst);
+        let result = work();
+        (self.is_unchanged() && self.changes.load(SeqCst) == changes).then_some(result)
+    }
+
+    /// Calls `work`, which reads something from the file. If another program writes to the file meanwhile, `work` is
+    /// called again, and then every read is made sure, see [`Sure`].
+    pub fn read_whole(&self, mut work: impl FnMut() -> Result<()>) -> Result<()> {
+        // The second question is whether it has settled since the last look.
+        if (self.is_settled() || (!self.is_unchanged() && self.is_settled()))
+            && let Some(result) = self.unless_changed(&mut work)
+        {
+            return result;
+        }
+        let _careful = Careful::new(&self.careful);
+        work()
+    }
+
+    /// Reads bytes that may stay in memory.
+    fn read_surely(&self, out: &mut [u8], at: u64) -> Result<()> {
+        let source = self.source();
+        self.unless_changed(|| source.read_at(out, at)).unwrap_or_else(|| read_again(source, out, at))
     }
 
     /// Whether every read costs a wait at the moment, so that many threads should wait at the same time.
@@ -338,9 +398,13 @@ impl Store {
         matches!(self.place, Place::Far(_)) || is_very_slow()
     }
 
+    fn size(&self) -> u64 {
+        self.size.load(SeqCst)
+    }
+
     /// How many bytes there are from address 0 on.
     pub fn len(&self) -> u64 {
-        self.size.saturating_sub(self.base)
+        self.size().saturating_sub(self.base)
     }
 
     /// Where these bytes are in the source, which has all of them.
@@ -362,7 +426,7 @@ impl Store {
         }
         let mut whole = vec![0; len as usize];
         if last - first > 4 {
-            self.source().read_at(&mut whole, start)?;
+            self.read_surely(&mut whole, start)?;
         } else {
             for number in first..=last {
                 let (block, at) = (self.block(number, size)?, number * size);
@@ -379,17 +443,20 @@ impl Store {
         if let Some(block) = known {
             return Ok(block);
         }
+        let version = self.changes.load(SeqCst);
         let start = number * size;
-        let mut block = vec![0; size.min(self.size.saturating_sub(start)) as usize];
+        let mut block = vec![0; size.min(self.size().saturating_sub(start)) as usize];
         if !self.is_near && is_slow() {
             // What is needed next is often close, and takes no more time.
             let (before, len) = if is_very_slow() { (BEFORE, AROUND) } else { (0, size) };
             let start = start.saturating_sub(before);
             self.ask(start..start + len);
         }
-        self.source().read_at(&mut block, start)?;
+        self.read_surely(&mut block, start)?;
         let block: Arc<[u8]> = block.into();
-        let gone = self.here.blocks.lock().keep(number, block.clone(), size);
+        let mut blocks = self.here.blocks.lock();
+        let gone = (self.changes.load(SeqCst) == version).then(|| blocks.keep(number, block.clone(), size));
+        drop(blocks);
         drop(gone);
         Ok(block)
     }
@@ -397,13 +464,13 @@ impl Store {
     /// Asks for the parts of `REMOTE_BLOCK` bytes in which this range is, if nobody has done so before.
     fn ask(&self, range: Range<u64>) {
         let Place::Near(source) = &self.place else { return };
-        let parts = range.start / REMOTE_BLOCK..range.end.min(self.size).div_ceil(REMOTE_BLOCK);
+        let parts = range.start / REMOTE_BLOCK..range.end.min(self.size()).div_ceil(REMOTE_BLOCK);
         let mut asked = self.asked.lock();
         let new: Vec<u64> = parts.filter(|&part| asked.insert(part)).collect();
         // The question itself can take a while.
         drop(asked);
         let mut together = Together::new(|range| source.prepare(range));
-        new.iter().for_each(|part| together.add(part * REMOTE_BLOCK..self.size.min((part + 1) * REMOTE_BLOCK)));
+        new.iter().for_each(|part| together.add(part * REMOTE_BLOCK..self.size().min((part + 1) * REMOTE_BLOCK)));
         together.finish();
     }
 
@@ -419,7 +486,7 @@ impl Store {
         let mut numbers = vec![];
         for (address, len) in structures {
             let start = self.base.saturating_add(address);
-            let end = start.saturating_add(len).min(self.size);
+            let end = start.saturating_add(len).min(self.size());
             if start < end {
                 numbers.extend((start / size..end.div_ceil(size)).take(most));
             }
@@ -437,7 +504,7 @@ impl Store {
         if numbers.len() < 2 {
             return;
         }
-        let range = |blocks: &[u64]| blocks[0] * size..self.size.min((blocks[blocks.len() - 1] + 1) * size);
+        let range = |blocks: &[u64]| blocks[0] * size..self.size().min((blocks[blocks.len() - 1] + 1) * size);
         let runs: Vec<&[u64]> = numbers.chunk_by(|one, next| one + 1 == *next).collect();
         let ranges: Vec<Range<u64>> = runs.iter().map(|run| range(run)).collect();
         match &self.place {
@@ -515,10 +582,29 @@ impl Store {
         if let Some(bytes) = known {
             return Ok(bytes);
         }
+        let version = self.changes.load(SeqCst);
         let bytes = read()?;
-        let gone = self.structures.lock().keep(key, bytes.clone(), len);
+        let mut structures = self.structures.lock();
+        let gone = (self.changes.load(SeqCst) == version).then(|| structures.keep(key, bytes.clone(), len));
+        drop(structures);
         drop(gone);
         Ok(bytes)
+    }
+}
+
+/// Counts a request that wants every read to be sure, for as long as this exists.
+struct Careful<'a>(&'a AtomicUsize);
+
+impl<'a> Careful<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Careful<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
     }
 }
 

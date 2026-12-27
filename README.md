@@ -156,13 +156,16 @@ first time in a process. h5py took 110. What a program reads again and again com
 - `other_files` says where files may be to which links, virtual datasets and external data lead: in the same `"folder"`,
   `"anywhere"`, or `"never"`.
 - `fill_missing` gives the fill value for data in files that are not there. Without it, that is an error.
-- `while_written` opens a file that another program is writing.
+- `while_written` opens a file that another program is writing. What is open sees the new numbers, and a dataset keeps
+  the shape that it had when it was opened.
 
 An object is safe to use from several threads and after a fork, and can be pickled. A read takes all processors, or one
 in a worker of a `DataLoader`. `threads=` changes that.
 
 A damaged file gives an error, and no crash or invented numbers, as far as the damage can be seen. The same goes for a
-file that another program cuts off during a read. HDF5 itself fills in zeros there and says nothing.
+file that another program cuts off during a read, also if it puts the rest back at once. HDF5 itself fills in zeros and
+says nothing. After each read, the times of the file show whether anybody wrote to it meanwhile. If so, everything is
+read again until the same bytes come twice in a row.
 
 Long plain arrays that are in memory already are copied from where the system shows the file, which is quicker than to
 read them. If the file is cut off then, the system sends the signal SIGBUS. So the first such read puts a handler for it

@@ -13,7 +13,6 @@ use crate::dataset::{About, Dataset};
 use crate::error::{Result, damaged, unsupported};
 use crate::link::{self, Link, Target};
 use crate::object::{Header, kind};
-use crate::read::Kept;
 use crate::store::{Place, Store};
 use crate::values::Part;
 
@@ -56,8 +55,6 @@ const HEADER: u64 = 1 << 10;
 
 pub struct File {
     pub(crate) store: Store,
-    /// Decoded chunks by the address of their dataset, and their own one.
-    pub(crate) kept: Option<Kept>,
     path: Option<PathBuf>,
     options: Options,
     others: Lock<Vec<(PathBuf, Arc<File>)>>,
@@ -111,7 +108,6 @@ impl File {
         }
         Ok(Arc::new(File {
             store,
-            kept: options.cache.then(Kept::default),
             path,
             options,
             others: Lock::default(),

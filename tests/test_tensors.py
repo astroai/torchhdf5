@@ -603,6 +603,23 @@ def test_a_file_that_is_being_written(tmp_path):
     assert h5.File(path)["x"].shape == (25,)
 
 
+def test_what_is_open_while_it_grows(tmp_path):
+    """Each answer is right for the shape that the dataset had when it was opened."""
+    path = tmp_path / "file.h5"
+    with h5py.File(path, "w", libver="latest") as file:
+        dataset = file.create_dataset("x", (40,), "i4", chunks=(10,), maxshape=(None,), compression="gzip")
+        dataset[...] = np.arange(40)
+        file.swmr_mode = True
+        dataset.flush()
+        first = h5.File(path, while_written=True)["x"]
+        assert first[...].tolist() == list(range(40))
+        for end in range(50, 3000, 50):
+            dataset.resize((end,))
+            dataset[...] = np.arange(end) + end
+            dataset.flush()
+            assert first[5:].tolist() == list(range(end + 5, end + 40))
+
+
 def test_without_numpy(path):
     code = """
 import sys
