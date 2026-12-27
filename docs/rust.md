@@ -94,9 +94,9 @@ let packing = Packing { codec: Some(Codec::Other(301, vec![])), split: Split::In
 let mut file = Writer::create(&path, false, None)?;
 file.write("numbers", Data::Numbers(DType::UInt8, &[1, 2, 3, 4]), &[4], &packing)?;
 file.finish()?;
-# let bytes = std::fs::read(&path)?;
+# let bytes = std::fs::read(&path).unwrap();
 # assert!(bytes.windows(2).any(|two| two == [254, 253]) && bytes.windows(11).any(|name| name == b"turned bits"));
-# std::fs::remove_file(path)?;
+# std::fs::remove_file(path).unwrap();
 # Ok(())
 # }
 ```
