@@ -3,12 +3,13 @@
 use std::sync::Arc;
 
 use bolide_base::lock::Lock;
-use bolide_base::slow::{WINDOW, wait_for_all};
+use bolide_base::slow::{WINDOW, is_slow, wait_for_all};
 use bolide_base::{Array, DType, pool};
 
 use crate::attribute::Attribute;
 use crate::canvas::Canvas;
 use crate::columns::{Column, Item, Want};
+use crate::convert::Converter;
 use crate::cursor::Cursor;
 use crate::dataset::{Ask, Dataset, whole};
 use crate::datatype::{Datatype, Padding};
@@ -87,7 +88,9 @@ impl Dataset {
             return joined.load(self, requests, shape, asks, threads);
         }
         let at = self.begins_at(requests);
-        load(&self.file.store, columns, asks, shape, at, |canvases| self.read(requests, asks, canvases, threads))
+        load(&self.file.store, columns, asks, shape, at, threads, |canvases| {
+            self.read(requests, asks, canvases, threads)
+        })
     }
 
     /// Reads all of it.
@@ -228,7 +231,7 @@ impl Attribute {
 fn load_bytes(store: &Store, datatype: &Datatype, data: &[u8], shape: &[u64]) -> Result<Vec<Part>> {
     let columns = Column::of(datatype)?;
     let asks: Vec<Ask> = (0..columns.len()).map(|column| Ask { column, dtype: None }).collect();
-    load(store, &columns, &asks, &lengths(shape), 0, |canvases| {
+    load(store, &columns, &asks, &lengths(shape), 0, Some(1), |canvases| {
         crate::dataset::read_bytes(datatype, &columns, data, shape, canvases)
     })
 }
@@ -244,6 +247,7 @@ fn load(
     asks: &[Ask],
     shape: &[usize],
     at: u64,
+    threads: Option<usize>,
     fill: impl FnOnce(&[Canvas<'_>]) -> Result<()>,
 ) -> Result<Vec<Part>> {
     let mut arrays = vec![];
@@ -266,6 +270,7 @@ fn load(
         let shape = shape.iter().copied().chain(column.shape()).collect();
         let values = match &column.item {
             Item::Number(_) => Values::Numbers(array),
+            Item::List(base) => lists(store, base, column.size, array.bytes(), threads)?,
             item => resolve(store, item, column.size, array.bytes())?,
         };
         parts.push(Part { names: column.names.clone(), shape, values });
@@ -314,15 +319,7 @@ fn resolve(store: &Store, item: &Item, size: usize, data: &[u8]) -> Result<Value
             }
             Ok(Values::Texts(texts))
         }
-        Item::List(base) => {
-            let (mut offsets, mut bytes) = (vec![0], vec![]);
-            for slot in slots {
-                follow(store, &mut heaps, slot, base.size, &mut bytes)?;
-                offsets.push((bytes.len() / base.size) as i64);
-            }
-            let count = (bytes.len() / base.size) as u64;
-            Ok(Values::Lists { offsets, values: load_bytes(store, base, &bytes, &[count])? })
-        }
+        Item::List(_) => Err(Error::Internal("lists have a way of their own".into())),
         Item::Reference(kind) => {
             let references = slots.map(|slot| {
                 let mut cursor = Cursor::new(slot);
@@ -345,6 +342,78 @@ fn resolve(store: &Store, item: &Item, size: usize, data: &[u8]) -> Result<Value
         }
     }
 }
+
+/// Lists of any length, one after the other. Each slot has their number of elements, and where in the heap they are.
+fn lists(store: &Store, base: &Datatype, size: usize, data: &[u8], threads: Option<usize>) -> Result<Values> {
+    let (mut offsets, mut slots, mut total) = (vec![0], vec![], 0_usize);
+    for slot in data.chunks_exact(size) {
+        let mut cursor = Cursor::new(slot);
+        let count = cursor.u32()? as usize;
+        let (heap, index) = (cursor.address(store.sizes)?, cursor.u32()?);
+        // A list without elements has no place.
+        let heap = heap.filter(|&heap| heap > 0 && count > 0);
+        let count = if heap.is_some() { count } else { 0 };
+        let is_there = (count as u64).checked_mul(base.size as u64).is_some_and(|bytes| bytes <= store.len());
+        let Some(next) = total.checked_add(count).filter(|_| is_there) else {
+            return damaged("a list has more elements than the file has room for");
+        };
+        slots.extend(heap.map(|heap| (heap, index, total..next)));
+        total = next;
+        offsets.push(total as i64);
+    }
+    // Numbers can come right to where they belong. Everything else is taken apart after that.
+    let columns = Column::of(base)?;
+    let converter = match &columns[..] {
+        [column @ Column { item: Item::Number(number), names, .. }]
+            if names.is_empty() && column.shape().next().is_none() =>
+        {
+            Some(Converter::new(*number, None)?).filter(Converter::is_in_place)
+        }
+        _ => None,
+    };
+    let mut array = match (&columns[..], converter) {
+        ([Column { item: Item::Number(number), .. }], Some(_)) => Array::new(number.dtype()?, &[total])?,
+        _ => Array::new(DType::UInt8, &[total, base.size])?,
+    };
+    let threads = if total * base.size < SHORT_LISTS { 1 } else { threads.unwrap_or_else(pool::available) };
+    let mut rest = array.bytes_mut();
+    let at_once = if store.is_waiting() || is_slow() { SLOTS_AHEAD } else { slots.len().max(1) };
+    for slots in slots.chunks(at_once) {
+        store.expect(
+            slots.iter().map(|(heap, _, range)| (*heap, GlobalHeap::USUAL.max((range.len() * base.size) as u64))),
+        );
+        // Neighbours are often in the same piece of the heap, so each thread gets many of them.
+        let mut groups = vec![];
+        let bytes = (slots[slots.len() - 1].2.end - slots[0].2.start) * base.size;
+        let some = slots.len().div_ceil(if threads > 1 { (bytes / SHORT_LISTS).clamp(1, 8 * threads) } else { 1 });
+        for slots in slots.chunks(some) {
+            let bytes = (slots[slots.len() - 1].2.end - slots[0].2.start) * base.size;
+            let (out, others) = std::mem::take(&mut rest).split_at_mut(bytes);
+            rest = others;
+            groups.push((slots, out));
+        }
+        pool::run_each(groups, threads, |(slots, mut out)| {
+            let mut heaps = GlobalHeaps::default();
+            for (heap, index, range) in slots {
+                let (list, others) = out.split_at_mut(range.len() * base.size);
+                heaps.copy(store, *heap, *index, list)?;
+                out = others;
+            }
+            Ok(())
+        })?;
+    }
+    let values = match converter {
+        Some(converter) => {
+            converter.finish(array.bytes_mut());
+            vec![Part { names: vec![], shape: vec![total], values: Values::Numbers(array) }]
+        }
+        None => load_bytes(store, base, array.bytes(), &[total as u64])?,
+    };
+    Ok(Values::Lists { offsets, values })
+}
+
+/// Fewer bytes than this are not worth another thread.
+const SHORT_LISTS: usize = 256 << 10;
 
 /// Where a reference leads.
 #[derive(Clone, Debug, PartialEq, Eq)]

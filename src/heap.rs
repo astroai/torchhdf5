@@ -94,6 +94,34 @@ pub struct GlobalHeaps {
 
 impl GlobalHeaps {
     const KEPT: usize = 32 << 20;
+    /// Another read costs less than another copy of so many bytes.
+    const LONG: usize = 16 << 10;
+
+    /// Fills `out` with the first bytes of an object.
+    pub fn copy(&mut self, store: &Store, address: u64, index: u32, out: &mut [u8]) -> Result<()> {
+        if out.len() >= Self::LONG && !store.is_waiting() && !self.known.contains_key(&address) {
+            // Mostly a long object is the first one of its piece, and alone there.
+            let sizes = store.sizes;
+            let head = store.bytes(address, 2 * (8 + sizes.length as u64).next_multiple_of(8))?;
+            let mut cursor = Cursor::new(&head);
+            cursor.signature(b"GCOL")?;
+            cursor.skip(4)?;
+            let all = cursor.length(sizes)?;
+            cursor.align();
+            let first = cursor.u16()?;
+            cursor.skip(6)?;
+            let len = cursor.length(sizes)?;
+            let wanted = out.len() as u64;
+            if u32::from(first) == index && len >= wanted && all >= head.len() as u64 + wanted {
+                return store.read_into(out, address + head.len() as u64);
+            }
+        }
+        match self.get(store, address)?.get(index)?.get(..out.len()) {
+            Some(bytes) => out.copy_from_slice(bytes),
+            None => return damaged("a list is longer than its place in the heap"),
+        }
+        Ok(())
+    }
 
     pub fn get(&mut self, store: &Store, address: u64) -> Result<Rc<GlobalHeap>> {
         if let Some((last, heap)) = &self.last

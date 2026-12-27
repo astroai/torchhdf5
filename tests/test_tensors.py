@@ -651,3 +651,22 @@ def test_times_are_the_whole_numbers_in_the_file(tmp_path):
         assert file["seconds"][...].tolist() == [0, -5, 1_700_000_000]
         assert file["seconds"].dtype == torch.int32
         assert file["both"][...].tolist() == [0, 5 << 32 | 999_999, 1_700_000_000 << 32 | 7]
+
+
+@pytest.mark.parametrize("kind", ["<f4", ">i2", "u1", "?"])
+def test_lists_of_all_lengths(tmp_path, kind):
+    dice = np.random.default_rng(0)
+    lengths = [0, 3, 100_000, 4096, 1, 0, 70_000, 16_384, 200_001, *dice.integers(0, 90, 3000)]
+    lists = [dice.integers(0, 2 if kind == "?" else 99, length).astype(kind) for length in lengths]
+    with h5py.File(tmp_path / "lists.h5", "w") as file:
+        # They are compared with what was written, because h5py reads them wrong if the highest byte comes first.
+        dataset = file.create_dataset("x", (len(lists),), h5py.vlen_dtype(np.dtype(kind)), chunks=(500,))
+        for i, numbers in enumerate(lists):
+            dataset[i] = numbers
+    with h5.File(tmp_path / "lists.h5") as file:
+        for threads in (1, 4):
+            ragged = file["x"].read(threads=threads)
+            assert len(ragged) == len(lists)
+            assert all(np.array_equal(ours.numpy(), numbers) for ours, numbers in zip(ragged, lists, strict=True))
+        some = file["x"][torch.tensor([6, 2, 1500, 0])]
+        assert all(np.array_equal(ours.numpy(), lists[i]) for ours, i in zip(some, (6, 2, 1500, 0), strict=True))

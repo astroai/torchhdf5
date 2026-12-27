@@ -420,6 +420,12 @@ impl Store {
         }
     }
 
+    /// Reads long bytes of a structure to where they belong.
+    pub fn read_into(&self, out: &mut [u8], address: u64) -> Result<()> {
+        let start = self.position(address, out.len() as u64)?;
+        self.read_surely(out, start)
+    }
+
     /// The bytes of a structure. Nothing is allocated for bytes that the file does not have.
     pub fn bytes(&self, address: u64, len: u64) -> Result<Bytes> {
         let start = self.position(address, len)?;

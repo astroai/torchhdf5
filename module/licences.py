@@ -33,6 +33,12 @@ These packages of other people are compiled into the library of torchhdf5's whee
 it too, under the same licence as libc below (MIT), from the same authors.
 """
 
+# Decoders that were written anew, with the source of these libraries at hand.
+MODELS = {
+    "zfp": "https://github.com/llnl/zfp",
+    "CharLS": "https://github.com/team-charls/charls",
+}
+
 
 def cargo(*args: str) -> str:
     return subprocess.run(["cargo", *args, "--locked"], cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True).stdout
@@ -61,6 +67,9 @@ def notices() -> str:
         text += f"\n{'=' * 78}\n{name} {package['version']} ({licence})\n{package['repository']}\n"
         for file in files:
             text += f"{'-' * 78}\n\n{(folder / file).read_text(encoding='utf-8').strip()}\n\n"
+    for name, address in MODELS.items():
+        text += f"\n{'=' * 78}\n{name}, whose format codecs/src reads with code of its own\n{address}\n"
+        text += f"{'-' * 78}\n\n{(ROOT / 'codecs/licences' / name).with_suffix('.txt').read_text(encoding='utf-8').strip()}\n\n"
     return text
 
 
