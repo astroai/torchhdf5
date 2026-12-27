@@ -1,0 +1,164 @@
+# Writing
+
+There are two ways to write. `h5.Writer` makes a new file, which gets its name when it is complete. It is the quickest
+way, and nobody ever sees a half file. `h5.File` with the mode `"r+"` or `"a"` changes a file that is there.
+
+## New files
+
+```python
+import torch
+import torchhdf5 as h5
+
+images = torch.randint(0, 60, (100, 28, 28), dtype=torch.uint8)
+
+with h5.Writer("data.h5") as file:
+    file["labels"] = torch.arange(100)
+    file["names"] = [f"image {i}" for i in range(100)]
+    file["settings"] = {"rate": 0.1, "steps": [1, 2, 3]}
+    file.write("images", images, compression="gzip", chunks=(10, 28, 28), attrs={"units": "counts"})
+    for batch in range(5):
+        file.append("features", torch.randn(32, 8), compression="zstd")
+    file.set_attrs("/", {"made by": "me"})
+
+file = h5.File("data.h5")
+file.keys()  # ['labels', 'names', 'settings', 'images', 'features']
+file["features"].shape  # (160, 8)
+```
+
+- Data can be tensors of PyTorch and JAX, arrays of NumPy, `h5.Ragged`, texts, numbers, lists of them, and dicts, which
+  become groups. With `table=True`, a dict becomes one dataset whose elements have a part for each name.
+- If there is a file with this name, that is an error. `h5.Writer(path, replace=True)` puts the new one in its place at
+  the end.
+- `h5.save(path, tree)` writes a dict in one call.
+- The same data gives the same bytes, whatever the time and the number of threads.
+
+## Chunks and compression
+
+Without them, a dataset is in one piece, which is the quickest to read and to write.
+
+- `compression` is `"gzip"`, `"zstd"`, `"lz4"` or `"lzf"`, with a `level` for the first two. Every program with the HDF5
+  library reads gzip, h5py also reads lzf, and the others need a plugin there. Chunks are packed on all processors.
+- For numbers, the levels 1 to 4 of gzip are the same: about as small as level 4 of zlib, and much quicker.
+- `chunks` is a shape, a number of rows, or True. Without it, compressed data has chunks of about 256 KB. Chunks of one
+  batch are best for training, and those of the shape of a crop for crops.
+- The bytes of numbers are sorted before they are packed (`shuffle`), which makes most numbers smaller.
+- `checksum=True` gives each chunk a checksum. A chunk that has changed on a disk is an error then, and not wrong
+  numbers.
+
+## Change a file
+
+```python
+with h5.File("data.h5", "r+") as file:
+    file["labels"][3] = -1  # one element
+    file["images"][10:20] = 0  # some rows
+    file["features"].append(torch.zeros(4, 8))  # rows at the end
+    file["features"].resize(100, axis=0)
+    file["new/dataset"] = torch.eye(3)
+    file["images"].attrs["units"] = "photons"
+    file.move("names", "info/names")
+    file.copy("labels", "new/labels")
+    del file["settings"]
+
+h5.File("data.h5")["labels"][:5]  # tensor([ 0,  1,  2, -1,  4])
+```
+
+A dataset can only get longer than it is if it was made with a `maxshape`, or by `append`:
+
+```python
+with h5.File("log.h5", "a") as file:
+    if "loss" not in file:
+        file.create_dataset("loss", shape=(0,), maxshape=(None,), dtype="float32")
+    file["loss"].append([0.5, 0.25])
+
+h5.File("log.h5")["loss"][:]  # tensor([0.5000, 0.2500])
+```
+
+What is deleted leaves room in the file, which the next new things take while the file is open. To get rid of all of it,
+copy what is left to a new file.
+
+### If the program stops
+
+Each change is one step for the file. A program that is killed, crashes or runs out of memory leaves the file as it was
+before the change or after it, and never damaged: everything new is written to where nothing is, and then one write of a
+few bytes makes it a part of the file. Rows that share a chunk wait in memory until `file.flush()`, `file.close()` or
+the end of the program, and are lost if the program is killed before.
+
+This is about programs, and not about the power. If the whole computer stops, the system may have written the last
+changes in any order. For what you cannot lose, write a whole new file with `replace=True`: the old one goes when the
+new one is safe on the disk.
+
+One program at a time can change a file. Another one that tries gets an error. Others can read it meanwhile, see
+[Safety](safety.md#files-that-change).
+
+## Tables
+
+```python
+with h5.File("table.h5", "w") as file:
+    table = file.create_dataset(
+        "people", shape=(0,), maxshape=(None,), dtype={"name": str, "height": "float32", "born": "int32"}
+    )
+    table.append({"name": ["Ada", "Alan"], "height": [1.65, 1.78], "born": [1815, 1912]})
+    table[0] = ("Ada Lovelace", 1.65, 1815)
+    table["height"][...]  # tensor([1.6500, 1.7800])
+```
+
+## Lists of different lengths
+
+```python
+with h5.File("lists.h5", "w") as file:
+    file["tokens"] = h5.Ragged.of([[1, 2, 3], [], [4]])
+    file.create_dataset("more", shape=(2,), dtype=list[torch.int32])
+    file["more"][0] = [7, 8]
+    file["more"][0]  # tensor([7, 8], dtype=torch.int32)
+```
+
+## Links and references
+
+```python
+with h5.File("links.h5", "w") as file:
+    file["x"] = torch.arange(3)
+    file["same"] = file["x"]  # a second name, and no copy
+    file["soft"] = h5.SoftLink("/x")  # whatever /x is when somebody reads it
+    file["far"] = h5.ExternalLink("data.h5", "/labels")
+    file["places"] = [file["x"].ref, None]
+    file["places"][0].open()[:]  # tensor([0, 1, 2])
+```
+
+## Names for axes
+
+```python
+with h5.File("map.h5", "w") as file:
+    file["heat"] = torch.zeros(2, 3)
+    file["heat"].dims[0].label = "time"
+    file["hours"] = [0.0, 12.0]
+    file["hours"].make_scale()
+    file["heat"].dims[0].attach_scale(file["hours"])
+    file["heat"].dims[0][0][...]  # tensor([ 0., 12.], dtype=torch.float64)
+```
+
+## Virtual datasets
+
+A virtual dataset has no numbers of its own, but says in which other datasets they are. Every program with HDF5 reads it
+like any other.
+
+```python
+for run in range(3):
+    h5.save(f"run-{run}.h5", {"signal": torch.full((5,), float(run))})
+
+# All rows of many files, one after the other.
+with h5.File("all.h5", "w") as file:
+    file.create_virtual_dataset("signal", h5.join([f"run-{run}.h5" for run in range(3)], "signal"))
+
+# Or any plan: here each run is a row.
+layout = h5.VirtualLayout((3, 5), "float32")
+for run in range(3):
+    layout[run] = h5.VirtualSource(f"run-{run}.h5", "signal", shape=(5,))
+with h5.File("all.h5", "a") as file:
+    file.create_virtual_dataset("stacked", layout, fillvalue=-1)
+
+h5.File("all.h5")["signal"].shape  # (15,)
+h5.File("all.h5")["stacked"][:, 0]  # tensor([0., 1., 2.])
+```
+
+If the files are in the same folder or below it, all of them can move together. `h5.UNLIMITED` as the end of a slice
+follows a dataset that grows, and `%b` in a name counts files, as in the HDF5 library.

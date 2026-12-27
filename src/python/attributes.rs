@@ -11,14 +11,17 @@ pub struct PyAttributes {
 
 #[pymethods]
 impl PyAttributes {
+    /// The names of all of them.
     fn keys(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         Ok(py.detach(|| self.attributes.names())?)
     }
 
+    /// The values of all of them.
     fn values(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
         Ok(self.items(py)?.into_iter().map(|(_, value)| value).collect())
     }
 
+    /// The names, each with its value.
     fn items(&self, py: Python<'_>) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let all = py.detach(|| self.attributes.load())?;
         all.into_iter().map(|(name, parts)| Ok((name, self.value(py, parts)?))).collect()
@@ -28,6 +31,7 @@ impl PyAttributes {
         self.find(py, name)?.ok_or_else(|| PyKeyError::new_err(name.to_string()))
     }
 
+    /// `attrs[name]`, or `default` if there is no such attribute.
     #[pyo3(signature = (name, default=None))]
     fn get(&self, py: Python<'_>, name: &str, default: Option<Py<PyAny>>) -> PyResult<Option<Py<PyAny>>> {
         Ok(self.find(py, name)?.or(default))
@@ -39,7 +43,7 @@ impl PyAttributes {
         self.create(name, value, None, None)
     }
 
-    /// The same with a type and a shape.
+    /// Writes an attribute with a type and a shape.
     #[pyo3(signature = (name, data, shape=None, dtype=None))]
     pub fn create(
         &self,
@@ -61,7 +65,7 @@ impl PyAttributes {
         self.create(name, value, None, None)
     }
 
-    /// The same for all of these.
+    /// Does `attrs[name] = value` for all of these.
     pub fn update(&self, values: &Bound<'_, PyDict>) -> PyResult<()> {
         values.iter().try_for_each(|(name, value)| self.create(&name.extract::<String>()?, &value, None, None))
     }

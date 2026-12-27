@@ -14,7 +14,7 @@ edition = "2024"
 rust-version = "1.89"
 description = "Reads HDF5 files straight into the memory of tensors, without the HDF5 library"
 license = "MIT"
-include = ["/src", "/README.md", "/LICENSE"]
+include = ["/src", "/README.md", "/docs/rust.md", "/LICENSE"]
 
 [features]
 # The classes for Python, and `python::register()`, which adds them to any extension module.

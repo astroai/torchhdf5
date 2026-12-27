@@ -26,6 +26,7 @@ impl PyDataset {
         self.way.name()
     }
 
+    /// What is noted about the dataset, like a dict. See `Attributes`.
     #[getter]
     fn attrs(&self) -> PyAttributes {
         PyAttributes { home: self.home.clone(), attributes: self.now().attributes() }
@@ -59,6 +60,7 @@ impl PyDataset {
         parent(py, &self.home, &self.way)
     }
 
+    /// How many axes it has.
     #[getter]
     fn ndim(&self) -> usize {
         self.now().about.shape().len()
@@ -312,7 +314,6 @@ impl PyDataset {
         slf.py().import("torchhdf5._axes")?.getattr("Axes")?.call1((slf,))
     }
 
-    /// For `torch.from_dlpack` and others: all of it, as a tensor.
     /// Makes this dataset one that says what is where along an axis of others, such as times or wavelengths.
     #[pyo3(signature = (name=""))]
     fn make_scale(&self, py: Python<'_>, name: &str) -> PyResult<()> {
@@ -344,6 +345,7 @@ impl PyDataset {
         Reference::new(&self.home, &now.file, Pointer { address: now.about.address, region: None })
     }
 
+    /// For `torch.from_dlpack` and others: all of it, as a tensor.
     #[pyo3(signature = (**options))]
     fn __dlpack__(slf: &Bound<'_, Self>, options: Option<&Bound<'_, PyDict>>) -> PyResult<Py<PyAny>> {
         let whole = Self::read(slf, None, None, None, None)?;

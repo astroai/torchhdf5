@@ -18,6 +18,7 @@ impl PyGroup {
         self.way.name()
     }
 
+    /// What is noted about the group, like a dict. See `Attributes`.
     #[getter]
     fn attrs(&self) -> PyAttributes {
         PyAttributes { home: self.home.clone(), attributes: self.group.attributes() }
@@ -35,21 +36,23 @@ impl PyGroup {
         parent(py, &self.home, &self.way)
     }
 
-    /// The names of what is in it.
     /// The place of this group, which can be an element or an attribute somewhere else in the file.
     #[getter(r#ref)]
     fn reference(&self) -> Reference {
         Reference::new(&self.home, &self.group.file, Pointer { address: self.group.address, region: None })
     }
 
+    /// The names of what is in it: in the order in which they were given, if the file knows it, and otherwise sorted.
     fn keys(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         Ok(py.detach(|| self.group.names())?)
     }
 
+    /// What is in it. A link that leads nowhere is None.
     fn values(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
         Ok(self.items(py)?.into_iter().map(|(_, object)| object).collect())
     }
 
+    /// The names, each with what it leads to.
     fn items(&self, py: Python<'_>) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let item = |(name, object): (String, Option<Object>)| {
             let object = object.ok_or_else(|| PyKeyError::new_err(name.clone()))?;
@@ -67,7 +70,7 @@ impl PyGroup {
         }
     }
 
-    /// The same, or `default` if there is nothing. With `getclass`, it is the class of the object. With `getlink`, it is
+    /// `group[path]`, or `default` if there is nothing. With `getclass`, it is the class of the object. With `getlink`, it is
     /// how the name leads there: `HardLink`, `SoftLink` or `ExternalLink`.
     #[pyo3(signature = (path, default=None, getclass=false, getlink=false))]
     fn get<'py>(
@@ -115,7 +118,7 @@ impl PyGroup {
         Ok(None)
     }
 
-    /// The same for a function that also gets the group or the dataset itself.
+    /// Does what `visit` does, for a function that also gets the group or the dataset itself.
     fn visititems<'py>(&self, py: Python<'py>, work: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
         for (path, object) in self.in_order(py)? {
             let way = self.way.join(&path);
@@ -269,7 +272,7 @@ impl PyGroup {
         self.item(py, name)
     }
 
-    /// The same for a `with` block, which gives the `VirtualLayout` that is to be filled.
+    /// Makes a virtual dataset with a `with` block, which gives the `VirtualLayout` that is to be filled.
     #[pyo3(signature = (name, shape, dtype=None, maxshape=None, fillvalue=None))]
     fn build_virtual_dataset<'py>(
         slf: &Bound<'py, Self>,
@@ -384,7 +387,7 @@ impl PyGroup {
         Ok(py.detach(|| self.group.remove(name))?)
     }
 
-    /// The same as `group[name] = value` for all of them.
+    /// Does `group[name] = value` for all of them.
     fn update(&self, values: &Bound<'_, PyDict>) -> PyResult<()> {
         values.iter().try_for_each(|(name, value)| self.set(&name.extract::<String>()?, &value))
     }
@@ -403,7 +406,6 @@ impl PyGroup {
         Ok(py.detach(|| self.group.rename(source, dest))?)
     }
 
-    /// The same group, with tensors on another device.
     /// Copies a dataset or a group with everything in it. `source` is a path in this group, or something in any file. `dest`
     /// is a path in this group, or another group, which can be in another file. Then the copy has the same name there, or
     /// this `name`. Chunks are copied as they are, without unpacking.

@@ -61,9 +61,11 @@ class Axis:
         return [one.open() for one in lists[self._axis] or []] if lists else []
 
     def items(self):
+        """Their names, each with the dataset."""
         return [(scale.attrs.get("NAME") or "", scale) for scale in self.values()]
 
     def keys(self):
+        """The names that they got from `make_scale`."""
         return [name for name, _ in self.items()]
 
     def __getitem__(self, key):
