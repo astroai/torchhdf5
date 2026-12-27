@@ -232,8 +232,8 @@ The geometric mean over all questions of the test bench there, most of them with
 Long arrays are written past the memory of the system where the disk is quicker. The gain is smallest where the system
 only copies plain numbers. Two questions of 141 were clearly slower than with h5py there: 64 random windows of images of a
 robot took 22 and not 8.4 ms, and 4 random proteins 2.6 and not 1.5. The test bench takes 15 of its 16 processors from the
-process while it runs, and 16 threads shared the last one then. A process that has one processor from the beginning takes
-2.8 ms for these windows. safetensors is quicker for whoever loads a model and looks at
+process while it runs, and 16 threads shared the last one then. Now each call counts the processors that it may use. With
+one processor from the beginning, these windows took 2.8 ms. safetensors is quicker for whoever loads a model and looks at
 each number once, because it only shows the file: 11 and not 19 ms for ResNet-18. Here, all numbers are a copy, so that they
 stay what they are when somebody writes to the file. The first read of a whole plain array from a slow disk takes about as
 long as with h5py.
