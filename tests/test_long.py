@@ -35,8 +35,24 @@ def test_long_arrays(tmp_path, dtype, threads):
             del found
 
 
+@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("side", [700, 1200, 1800])
+def test_elements_as_large_as_a_piece(tmp_path, side, threads):
+    """Elements of an array type with 2, 5 and 12 MB."""
+    values = np.arange(9 * side * side, dtype="<f4").reshape(9, side, side)
+    with h5py.File(tmp_path / "file.h5", "w") as file:
+        file.create_dataset("x", (9,), np.dtype(("<f4", (side, side))))[...] = values
+    data = h5.File(tmp_path / "file.h5")["x"]
+    for _ in range(3):
+        found = data.read(threads=threads).numpy()
+        assert np.array_equal(found, values)
+        del found
+
+
 def test_a_file_that_ends_meanwhile(tmp_path):
-    """Another program cuts the file off again and again. Each answer is right or an error, and the process goes on."""
+    """Another program cuts the file off again and again. Each answer is right or an error, and the process goes on. The
+    system gives zeros to some reads, and says nothing.
+    """
     path = tmp_path / "file.h5"
     values = np.arange(4 << 20, dtype="<i8") + 1
     with h5py.File(path, "w") as file:
@@ -52,8 +68,7 @@ def test_a_file_that_ends_meanwhile(tmp_path):
             except OSError:
                 wrong += 1
             else:
-                # The other program can put zeros there again before the read, and those are in the file then.
-                assert numpy.array_equal(found[found != 0], values[found != 0])
+                assert numpy.array_equal(found, values)
                 right += 1
                 del found
             print("next", flush=True)

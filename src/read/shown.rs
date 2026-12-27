@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use bolide_base::direct::{seems_cached, shows_quickly};
 use bolide_base::{Source, pool, stores};
@@ -21,10 +21,8 @@ use crate::request::Request;
 const LEAST: usize = 2 << 20;
 const MOST: usize = 8 << 20;
 /// Anything shorter stays in the caches of the processor when the system copies it, which helps whoever uses the tensor
-/// next. A sum behind the read takes longer with the way here up to about 10 MB if the last cache has 54, and up to
-/// about 50 MB if it has 300. Several threads hold each other up here. So each needs so much.
+/// next. [`stores::pays`] knows about larger caches. Several threads hold each other up here. So each needs so much.
 const SHORT: usize = 10 << 20;
-const PART_OF_CACHE: usize = 5;
 const SHORT_FOR_EACH: usize = 16 << 20;
 /// Pieces for each thread, so that all of them end at nearly the same time.
 const FOR_EACH: usize = 4;
@@ -35,8 +33,7 @@ pub fn flat(job: &Job<'_>, source: &dyn Source, disk: &Arc<File>, base: u64, req
     let size = job.size();
     let Some(row) = Grid::new(request, job.elements.shape).patch(0, |_, _| ()).only_row() else { return Ok(false) };
     let [want] = job.wants else { return Ok(false) };
-    let least = SHORT.max(last_cache() / PART_OF_CACHE);
-    let least = if job.threads > 1 { least.max(job.threads.saturating_mul(SHORT_FOR_EACH)) } else { least };
+    let least = if job.threads > 1 { job.threads.saturating_mul(SHORT_FOR_EACH) } else { SHORT };
     if row.count * size < least || !want.is_in_place(size) || !stores::pays(job.out(0, &row)) {
         return Ok(false);
     }
@@ -52,7 +49,8 @@ pub fn flat(job: &Job<'_>, source: &dyn Source, disk: &Arc<File>, base: u64, req
     if job.threads > 1 && !disk.metadata().is_ok_and(|about| shows_quickly(disk, about.dev(), &all)) {
         return Ok(false);
     }
-    let count = (row.count / (job.threads * FOR_EACH)).clamp(LEAST / size, MOST / size);
+    // An element of an array type can be larger than all of this.
+    let count = (row.count / (job.threads * FOR_EACH)).clamp(LEAST / size, MOST / size).max(1);
     pool::try_run(row.count.div_ceil(count), job.threads, |number| {
         let done = number * count;
         let row = Row { from: row.from + done, to: row.to + done, count: count.min(row.count - done), ..row };
@@ -65,15 +63,6 @@ pub fn flat(job: &Job<'_>, source: &dyn Source, disk: &Arc<File>, base: u64, req
         Ok(())
     })?;
     Ok(true)
-}
-
-/// The bytes of the largest cache that a processor has, or 0 if the system does not tell.
-fn last_cache() -> usize {
-    static SIZE: OnceLock<usize> = OnceLock::new();
-    *SIZE.get_or_init(|| {
-        let size = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cache/index3/size").ok();
-        size.and_then(|size| size.trim().strip_suffix('K')?.parse().ok()).map_or(0, |size: usize| size << 10)
-    })
 }
 
 /// The answer is false if the system does not show this part of the file, or not all of it.

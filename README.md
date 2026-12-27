@@ -116,7 +116,7 @@ A machine of a cluster with a newer Xeon (Platinum 8568Y+) gave 16 processors:
 | write 188 MB without compression, with one thread | 48 | 117 |
 
 Long arrays are written past the memory of the system where the disk is quicker, as it was there. Over all 55 questions
-of the test bench, most of them with one thread and one processor, torchhdf5 was 6.8 times as fast as h5py there, as the
+of the test bench, most of them with one thread and one processor, torchhdf5 was 6.6 times as fast as h5py there, as the
 geometric mean, and none was slower for certain. The gain is smallest where the system copies plain numbers. The first
 read of a whole plain array from a slow disk takes about as long as with h5py.
 
@@ -135,11 +135,11 @@ with one thread:
 
 | question | torchhdf5 | h5py |
 | --- | --- | --- |
-| Galaxy10 | 1,790 | 5,150 |
-| GOES-16: a whole image | 777 | 1,630 |
-| PBMC | 447 | 1,160 |
-| Fashion-MNIST | 222 | 212 |
-| Fashion-MNIST: 256 random images | 1.0 | 32 |
+| Galaxy10 | 2,310 | 6,040 |
+| GOES-16: a whole image | 801 | 1,590 |
+| LIGO | 566 | 1,360 |
+| PBMC | 370 | 1,100 |
+| Fashion-MNIST | 230 | 382 |
 
 Once a process has read more than the memory can hold, large reads from a quick disk in the machine go past the page
 cache of the system. On a disk with 6 GB/s, one thread read 40 MB of plain numbers in 10 ms that way, and in 20 ms

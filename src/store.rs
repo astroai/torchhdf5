@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use bolide_base::Source;
 use bolide_base::lock::Lock;
+use bolide_base::recent;
 use bolide_base::slow::{Timed, Together, is_slow, is_very_slow};
 
 use crate::cursor::{Cursor, Sizes, is_right};
@@ -309,6 +310,27 @@ impl Store {
 
     pub fn source(&self) -> &dyn Source {
         self.place.source()
+    }
+
+    /// Calls `work`, which reads something from the file, and calls it again if another program cuts the file off
+    /// meanwhile. The system then answers with zeros where the end was, and says nothing. What is still in the file is
+    /// right the second time, and for the rest there is an error.
+    pub fn read_whole(&self, mut work: impl FnMut() -> Result<()>) -> Result<()> {
+        let len = || self.disk.as_ref()?.metadata().ok().map(|about| about.len());
+        let mut before = len();
+        loop {
+            work()?;
+            let now = len();
+            if now >= before {
+                return Ok(());
+            }
+            before = now;
+            // Such zeros may be in what stays in memory.
+            recent::clear();
+            let blocks = std::mem::take(&mut *self.here.blocks.lock());
+            let structures = std::mem::take(&mut *self.structures.lock());
+            drop((blocks, structures));
+        }
     }
 
     /// Whether every read costs a wait at the moment, so that many threads should wait at the same time.

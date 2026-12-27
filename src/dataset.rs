@@ -390,6 +390,16 @@ impl Dataset {
         canvases: &[Canvas<'_>],
         threads: Option<usize>,
     ) -> Result<()> {
+        self.file.store.read_whole(|| self.read_once(requests, wants, canvases, threads))
+    }
+
+    fn read_once(
+        &self,
+        requests: &[Request],
+        wants: &[Want],
+        canvases: &[Canvas<'_>],
+        threads: Option<usize>,
+    ) -> Result<()> {
         let about = &*self.about;
         let store = &self.file.store;
         let mut memory = None;
