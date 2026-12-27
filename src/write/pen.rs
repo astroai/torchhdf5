@@ -215,6 +215,11 @@ pub fn flat(address: u64, bytes: u64) -> Vec<u8> {
     Pen(vec![3, 1]).u64(address).u64(bytes).0
 }
 
+/// The same for a virtual dataset, whose parts are in a heap.
+pub fn parts(slot: &[u8]) -> Vec<u8> {
+    Pen(vec![4, 3]).put(slot).0
+}
+
 /// The same for chunks, which an old B-tree at `index` finds.
 pub fn chunked(index: u64, shape: &[u64], size: usize) -> Vec<u8> {
     let pen = Pen(vec![3, 2, shape.len() as u8 + 1]).u64(index);

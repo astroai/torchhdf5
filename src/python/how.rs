@@ -43,7 +43,7 @@ impl How<'_> {
         };
         let most = self.most.as_ref().map(|most| most.iter().map(|most| most.map(|most| most as u64)).collect());
         let (codec, shuffle, checksum) = (self.codec, self.shuffle, self.checksum);
-        Ok(Packing { codec, split, shuffle, checksum, most, kind: Some(kind), fill })
+        Ok(Packing { codec, split, shuffle, checksum, most, kind: Some(kind), fill, parts: None })
     }
 }
 

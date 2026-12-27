@@ -59,6 +59,22 @@ def contents(file):
     def attributes(thing):
         return {name: plain(value) for name, value in thing.attrs.items()}
 
+    def values(thing):
+        for part in thing.virtual_sources() if thing.is_virtual else ():
+            source = thing.file.get(part.dset_name)
+            if not isinstance(source, h5py.Dataset):
+                return "from nowhere"
+            if part.src_space.get_select_type() != h5py.h5s.SEL_ALL:
+                ends = part.src_space.get_select_bounds()[1]
+                # The HDF5 library sometimes fails if there are fewer elements now.
+                if len(ends) != source.ndim or any(
+                    end >= length for end, length in zip(ends, source.shape, strict=True)
+                ):
+                    return "from outside"
+            elif source.shape != thing.shape:
+                return "from another shape"
+        return plain(thing[()])
+
     def walk(group, path):
         found[path] = {"kind": "group", "attributes": attributes(group), "names": sorted(group)}
         for name in group:
@@ -77,7 +93,7 @@ def contents(file):
                 "maxshape": thing.maxshape,
                 "names": h5py.h5o.get_info(thing.id).rc,
                 "attributes": attributes(thing),
-                "values": plain(thing[()]),
+                "values": values(thing),
             }
 
     walk(file, "")
@@ -198,7 +214,7 @@ class Edits:
 
     def maybe(self, file):
         dice = self.dice
-        groups, datasets, links = [], [], []
+        groups, datasets, virtual_ones, links = [], [], [], []
 
         def walk(group, path, above=()):
             groups.append(path or "/")
@@ -209,12 +225,12 @@ class Edits:
                 if not isinstance(group.get(name, getlink=True), h5py.HardLink):
                     links.append(here)
                 elif not isinstance(group[name], h5py.Group):
-                    datasets.append(here)
+                    (virtual_ones if group[name].is_virtual else datasets).append(here)
                 elif h5py.h5o.get_info(group[name].id).addr not in above:
                     walk(group[name], here, above)
 
         walk(file, "")
-        things = groups + datasets
+        things = groups + datasets + virtual_ones
 
         def can_follow(link):
             # The HDF5 library stops at a link that leads nowhere, and writes a damaged file if the copy of a link has the
@@ -242,8 +258,21 @@ class Edits:
         new = f"{dice.choice(groups).rstrip('/')}/{name}"
         some = dice.choice([path for path in things if path != "/"] + links or ["/none"])
         kind = dice.random()
-        if kind < 0.2 or not datasets:
+        if kind < 0.18 or not datasets:
             return f"dataset {new}", self.new_dataset(new)
+        if kind < 0.22:
+            path = dice.choice(datasets)
+            shape = file[path].shape
+
+            def make(file):
+                # Every second row, if there are some.
+                rows = slice(1, None, 2) if shape[0] > 1 else ...
+                same = file[path].dtype if library(file) is h5py else file[path]
+                layout = library(file).VirtualLayout(shape, same)
+                layout[rows] = library(file).VirtualSource(file[path])[rows]
+                file.create_virtual_dataset(new, layout)
+
+            return (f"parts of {path} in {new}", make) if shape else None
         if kind < 0.27:
             is_ordered = dice.random() < 0.3
             return f"group {new} {is_ordered}", lambda file: file.create_group(new, track_order=is_ordered)

@@ -78,7 +78,7 @@ impl PyDataset {
 
     /// The type of the tensors that it makes, as their library has it. For elements with several parts, it is a dict.
     #[getter]
-    fn dtype<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    pub fn dtype<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let about = self.now().about;
         let columns = &about.columns;
         let one = |item: &Item| match item {
@@ -177,6 +177,12 @@ impl PyDataset {
     #[getter]
     fn is_virtual(&self) -> bool {
         self.now().about.is_virtual()
+    }
+
+    /// The parts of a virtual dataset, each with an index for the place that it has here (`vspace`), the name of its file, the
+    /// name of a dataset in it, and an index for its elements there (`src_space`).
+    fn virtual_sources<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+        virtuals::sources(py, &self.now())
     }
 
     fn __len__(&self) -> PyResult<usize> {

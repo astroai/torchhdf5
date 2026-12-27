@@ -14,6 +14,7 @@ from ._axes import Axes, Axis
 from ._keras import keras_layers, load_keras
 from ._models import load_model, save_model
 from ._native import (
+    UNLIMITED,
     Array,
     Attributes,
     Dataset,
@@ -23,6 +24,8 @@ from ._native import (
     HardLink,
     Reference,
     SoftLink,
+    VirtualLayout,
+    VirtualSource,
     Writer,
     is_hdf5,
     join,
@@ -47,6 +50,9 @@ __all__ = [
     "Reference",
     "Samples",
     "SoftLink",
+    "UNLIMITED",
+    "VirtualLayout",
+    "VirtualSource",
     "Writer",
     "is_hdf5",
     "join",

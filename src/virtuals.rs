@@ -1,5 +1,8 @@
 //! Virtual datasets, whose elements are in other datasets, mostly of other files.
 
+pub mod new;
+
+use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::cursor::{Cursor, Sizes};
@@ -8,7 +11,7 @@ use crate::request::{Axis, List, Request};
 use crate::store::check;
 
 /// Elements along one axis: blocks of `block` elements, which begin `stride` elements apart. None has no end.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Slab {
     start: u64,
     stride: u64,
@@ -16,7 +19,7 @@ pub struct Slab {
     block: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Selection {
     Nothing,
     All,
@@ -24,12 +27,26 @@ pub enum Selection {
 }
 
 /// Some elements of the virtual dataset, and the elements of another dataset that they are.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct Mapping {
     pub file: String,
     pub path: String,
     pub source: Selection,
     pub here: Selection,
+}
+
+/// Whether a name has a "%b" in it. Two "%" are one that is meant.
+fn is_numbered(name: &str) -> bool {
+    name.split("%%").any(|part| part.contains("%b"))
+}
+
+/// The name that is meant, with a number for each "%b" if there is one.
+fn named(name: &str, number: Option<u64>) -> Cow<'_, str> {
+    if !name.contains('%') {
+        return name.into();
+    }
+    let put = |part: &str| number.map_or_else(|| part.to_string(), |number| part.replace("%b", &number.to_string()));
+    name.split("%%").map(put).collect::<Vec<_>>().join("%").into()
 }
 
 /// Most real files have fewer mappings than this. More would take more memory than a damaged file should get.
@@ -68,15 +85,16 @@ impl Mapping {
 
     /// Whether the names of the file or the dataset have a number that counts the blocks along an axis without end.
     pub fn is_numbered(&self) -> bool {
-        self.file.contains("%b") || self.path.contains("%b")
+        is_numbered(&self.file) || is_numbered(&self.path)
+    }
+
+    /// The mapping with the names that are meant, if they have no numbers.
+    pub fn plain(self) -> Mapping {
+        Mapping { file: named(&self.file, None).into(), path: named(&self.path, None).into(), ..self }
     }
 
     /// The mapping of one block of such a series.
     pub fn numbered(&self, i: u64) -> Mapping {
-        let put = |name: &str| {
-            let parts: Vec<String> = name.split("%%").map(|part| part.replace("%b", &i.to_string())).collect();
-            parts.join("%")
-        };
         let mut here = self.here.clone();
         if let Selection::Slabs(slabs) = &mut here {
             for slab in slabs.iter_mut().filter(|slab| slab.count.is_none()) {
@@ -84,6 +102,7 @@ impl Mapping {
                 slab.count = Some(1);
             }
         }
+        let put = |name| named(name, Some(i)).into();
         Mapping { file: put(&self.file), path: put(&self.path), source: self.source.clone(), here }
     }
 
@@ -540,6 +559,8 @@ mod tests {
         let mapping = Mapping { file: "a%b%%b.h5".into(), path: "/x".into(), source: Selection::All, here };
         let third = mapping.numbered(3);
         assert_eq!(third.file, "a3%b.h5");
+        assert!(mapping.is_numbered() && !is_numbered("50%%b%.h5"));
+        assert_eq!(named("50%%b%.h5", None), "50%b%.h5");
         assert_eq!(third.here, Selection::Slabs(vec![Slab { start: 22, stride: 4, count: Some(1), block: Some(4) }]));
     }
 }

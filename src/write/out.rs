@@ -1,8 +1,15 @@
 //! Where bytes go: a new file, or one that is there already.
 
+use std::path::Path;
+
 use crate::error::Result;
 
 pub trait Out {
+    /// The path of the file, if it has one.
+    fn path(&self) -> Option<&Path> {
+        None
+    }
+
     /// Room for so many bytes at a multiple of `unit`. The answer is where that is.
     fn aligned(&mut self, bytes: u64, unit: u64) -> u64;
 

@@ -18,7 +18,7 @@ use crate::error::{Result, argument, damaged, unsupported};
 use crate::file::{Attributes, File, Object};
 use crate::filters::Pipeline;
 use crate::heap::{GlobalHeap, LocalHeap};
-use crate::join::{Joined, Piece};
+use crate::join::{Joined, Loaded, Piece, for_files, put_together};
 use crate::layout::Layout;
 use crate::look::share;
 use crate::object::{Header, kind};
@@ -27,8 +27,9 @@ use crate::request::{Axis, Request, apart};
 use crate::space::Space;
 use crate::store::{Needs, Place, Store};
 use crate::sure::until_sure;
-use crate::values::Part;
+use crate::values::{self, Part};
 use crate::virtuals::{Mapping, Selection, are_apart};
+use crate::write::Type;
 
 /// What the header of a dataset says.
 pub struct About {
@@ -209,6 +210,7 @@ fn grow(file: &Arc<File>, space: &mut Space, mappings: &mut Vec<Mapping>) -> Res
     for mapping in std::mem::take(mappings) {
         let is_endless = mapping.end(&[u64::MAX; 32]).is_some();
         if is_endless {
+            let mapping = mapping.plain();
             // The end of the data in the other dataset is the end here.
             let source = open(file, &mapping)?;
             let shape = source.as_ref().map_or(&[0; 32][..], |source| source.about.shape());
@@ -238,7 +240,7 @@ fn grow(file: &Arc<File>, space: &mut Space, mappings: &mut Vec<Mapping>) -> Res
                 all.push(block);
             }
         } else {
-            all.push(mapping);
+            all.push(mapping.plain());
         }
     }
     for (axis, (length, end)) in space.shape.iter_mut().zip(ends).enumerate() {
@@ -489,6 +491,28 @@ impl Dataset {
         })
     }
 
+    /// Its type as the file has it, for another dataset that gets the same one.
+    pub fn kind(&self) -> Result<Type> {
+        let store = &self.file.store;
+        let message = store.look(|| {
+            let header = Header::read(store, self.now()?.about.address)?;
+            header.find(kind::DATATYPE).map_or_else(|| damaged("a dataset has no type"), |message| message.body(store))
+        })?;
+        Ok(Type::Known(message, self.about.datatype.size))
+    }
+
+    /// The parts of a virtual dataset, as the file has them.
+    #[cfg_attr(not(feature = "python"), expect(dead_code, reason = "only Python shows them"))]
+    pub(crate) fn mappings(&self) -> Result<Vec<Mapping>> {
+        let store = &self.file.store;
+        store.look(|| match self.now()?.about.layout {
+            Layout::Virtual(Some((heap, index))) => {
+                Mapping::parse(GlobalHeap::open(store, heap)?.get(index)?, store.sizes)
+            }
+            _ => Ok(vec![]),
+        })
+    }
+
     /// The same dataset as the file has it now, which can be longer.
     pub fn refreshed(&self) -> Result<Dataset> {
         self.file.store.look(|| Ok(self.now()?.into_owned()))
@@ -711,23 +735,7 @@ impl Dataset {
         threads: Option<usize>,
     ) -> Result<()> {
         let requests = &apart(requests)[..];
-        // Which parts of the other datasets are needed.
-        let is_needed = |mapping: &&Mapping| {
-            mapping.here != Selection::Nothing && requests.iter().any(|request| mapping.touches(request))
-        };
-        let needed_ones: Vec<&Mapping> = mappings.iter().filter(is_needed).collect();
-        let sources = self.file.each(needed_ones.len(), |i| open(&self.file, needed_ones[i]))?;
-        let mut parts: Vec<(Dataset, Vec<Request>)> = vec![];
-        for (mapping, source) in needed_ones.into_iter().zip(sources) {
-            let Some(source) = source else { continue };
-            let mut needed = vec![];
-            for request in requests {
-                needed.extend(mapping.requests(request, self.about.shape(), source.about.shape())?);
-            }
-            if !needed.is_empty() {
-                parts.push((source, needed));
-            }
-        }
+        let parts = self.needed(mappings, requests)?;
         // Some elements can be in no part, and some in several. Then the last one counts.
         let count = |requests: &[Request]| requests.iter().map(Request::count).sum::<usize>();
         let are_apart = are_apart(mappings);
@@ -736,7 +744,7 @@ impl Dataset {
         }
         let mut jobs = vec![];
         for (source, needed) in &parts {
-            jobs.push((source, needed, source.like(self, asks)?));
+            jobs.push((source, needed, source.like(self, asks, false)?));
         }
         let threads = threads.unwrap_or_else(pool::available);
         if jobs.len() < threads || !are_apart {
@@ -754,9 +762,65 @@ impl Dataset {
         pool::try_run(jobs.len(), threads, share(read))
     }
 
-    /// The same columns as in another dataset, with the types that they have there.
-    fn like(&self, virtual_one: &Dataset, asks: &[Ask]) -> Result<Vec<Ask>> {
-        let is_same_file = Arc::ptr_eq(&self.file, &virtual_one.file);
+    /// What these boxes of a virtual dataset want of which other dataset.
+    fn needed(&self, mappings: &[Mapping], requests: &[Request]) -> Result<Vec<(Dataset, Vec<Request>)>> {
+        let is_needed = |mapping: &&Mapping| {
+            mapping.here != Selection::Nothing && requests.iter().any(|request| mapping.touches(request))
+        };
+        let needed_ones: Vec<&Mapping> = mappings.iter().filter(is_needed).collect();
+        let sources = self.file.each(needed_ones.len(), |i| open(&self.file, needed_ones[i]))?;
+        let mut parts: Vec<(Dataset, Vec<Request>)> = vec![];
+        for (mapping, source) in needed_ones.into_iter().zip(sources) {
+            let Some(source) = source else { continue };
+            let mut needed = vec![];
+            for request in requests {
+                needed.extend(mapping.requests(request, self.about.shape(), source.about.shape())?);
+            }
+            if !needed.is_empty() {
+                parts.push((source, needed));
+            }
+        }
+        Ok(parts)
+    }
+
+    /// Reads columns of a virtual dataset that are not all numbers. What stands for a text or a list leads into the file
+    /// where it is, so each part is read on its own, and all of it is put in order then.
+    pub(crate) fn load_parts(
+        &self,
+        requests: &[Request],
+        shape: &[usize],
+        asks: &[Ask],
+        threads: Option<usize>,
+    ) -> Result<Vec<Part>> {
+        let requests = &apart(requests)[..];
+        let parts = match &self.about.outside {
+            Outside::Mappings(mappings) => self.needed(mappings, requests)?,
+            _ => vec![],
+        };
+        // An element that is in no part has the fill value.
+        let is_empty = self.about.space.count() == 0;
+        let one = self.about.shape().iter().map(|_| Axis::Range { start: 0, step: 1, count: 1 }).collect();
+        let (one, count) = ([Request::new(one)], if is_empty { 0 } else { 1 });
+        let requests = if is_empty { &[][..] } else { &one };
+        let load = |canvases: &[Canvas<'_>]| {
+            let wants = asks.iter().map(|ask| Want::new(&self.about.columns[ask.column], ask.dtype));
+            let wants = wants.collect::<Result<Vec<_>>>()?;
+            self.elements(Storage::Nowhere, requests, &wants, canvases, Some(1))
+        };
+        let fill = values::load(&self.file.store, &self.about.columns, asks, &[count], 0, Some(1), load)?;
+        let mut found = vec![Loaded { places: vec![], parts: fill, is_same_file: true }];
+        let threads = threads.unwrap_or_else(pool::available);
+        found.extend(for_files(parts.len(), |i| {
+            let (source, wanted) = &parts[i];
+            Loaded::new(self, source, wanted, &source.like(self, asks, true)?, threads.div_ceil(parts.len()))
+        })?);
+        put_together(self, &found, shape, asks)
+    }
+
+    /// The same columns as in another dataset, with the types that they have there. With `is_whole`, its texts and lists come
+    /// as well, and not only what leads to them.
+    fn like(&self, virtual_one: &Dataset, asks: &[Ask], is_whole: bool) -> Result<Vec<Ask>> {
+        let is_text = |item: &Item| matches!(item, Item::Text(_) | Item::LongText);
         let (own, others) = (&self.about.columns, &virtual_one.about.columns);
         let find = |ask: &Ask| {
             let wanted = &others[ask.column];
@@ -769,13 +833,10 @@ impl Dataset {
                     let dtype = ask.dtype.map_or_else(|| number.dtype(), Ok)?;
                     Ok(Ask { column, dtype: Some(dtype) })
                 }
-                // Texts and lists of any length are in the heap of one file. Here nobody would know of which.
-                (one, other) if one == other && own[column].size == wanted.size => match one {
-                    Item::LongText | Item::List(_) | Item::Reference(_) if !is_same_file => {
-                        unsupported("a virtual dataset with texts or lists of other files cannot be read yet")
-                    }
-                    _ => Ok(Ask { column, dtype: None }),
-                },
+                (Item::List(_), Item::List(_)) if is_whole => Ok(Ask { column, dtype: None }),
+                (one, other) if is_whole && (one == other || is_text(one) && is_text(other)) => {
+                    Ok(Ask { column, dtype: None })
+                }
                 _ => unsupported("a part of a virtual dataset has another type than the dataset"),
             }
         };

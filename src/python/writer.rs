@@ -10,6 +10,7 @@ use pyo3::types::PyDict;
 use super::file::check_new;
 use super::how::{How, New, Place, axes, codec};
 use super::value::{Value, kind_of};
+use super::virtuals;
 use crate::Writer;
 
 /// A new HDF5 file. It gets its name when it is closed without an error. Until then, nobody sees anything of it, and a
@@ -137,6 +138,18 @@ impl PyWriter {
             None if soft => writer.link_to_path(name, target),
             None => writer.link(name, target),
         })
+    }
+
+    /// Makes a dataset whose elements are in other ones, as a `VirtualLayout` says. It also takes a dataset that `join` has
+    /// made. What has no part has the `fillvalue`.
+    #[pyo3(signature = (name, layout, fillvalue=None))]
+    fn create_virtual_dataset(
+        &self,
+        name: &str,
+        layout: &Bound<'_, PyAny>,
+        fillvalue: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        virtuals::make(self, name, layout, fillvalue)
     }
 
     /// Gives attributes to a dataset or a group. The name of the file itself is "/".

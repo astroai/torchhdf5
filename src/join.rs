@@ -313,36 +313,63 @@ impl Joined {
         let requests = &apart(requests)[..];
         let found = Lock::new(vec![]);
         self.each(like, requests, threads, |dataset, wanted, threads| {
-            let places: Vec<usize> = wanted.iter().flat_map(places).collect();
-            let compact: Vec<Request> = wanted.iter().map(compact).collect();
-            let parts = dataset.load(&compact, &[places.len()], asks, Some(threads))?;
-            found.lock().push((places, parts, Arc::ptr_eq(&dataset.file, &like.file)));
+            let piece = Loaded::new(like, dataset, wanted, asks, threads)?;
+            found.lock().push(piece);
             Ok(())
         })?;
         let found = std::mem::take(&mut *found.lock());
-        let mut cuts = vec![(0, 0); shape.iter().product()];
-        for (i, (places, ..)) in found.iter().enumerate() {
-            for (from, &place) in places.iter().enumerate() {
-                cuts[place] = (i, from);
-            }
-        }
-        let is_one_file = found.iter().all(|one| one.2);
-        let columns = asks.iter().map(|ask| &like.about.columns[ask.column]);
         if found.is_empty() {
             // Nothing of nothing has the right types as well.
             let mut none = like.about.shape().to_vec();
             none[0] = 0;
             return self.pieces[0].open()?.load(&[crate::dataset::whole(&none)], shape, asks, None);
         }
-        let parts = columns.enumerate().map(|(i, column)| {
-            let count = column.count();
-            let sources: Vec<&Values> = found.iter().map(|one| &one.1[i].values).collect();
-            let cuts: Vec<Cut> = cuts.iter().map(|&(from, at)| (from, at * count..(at + 1) * count)).collect();
-            let shape: Vec<usize> = shape.iter().copied().chain(column.shape()).collect();
-            Ok(Part { names: column.names.clone(), values: merge(&sources, &cuts, &shape, is_one_file)?, shape })
-        });
-        parts.collect()
+        put_together(like, &found, shape, asks)
     }
+}
+
+/// What came of one of several datasets.
+#[derive(Default)]
+pub(crate) struct Loaded {
+    /// Where its elements go. The elements of the first one also go where nothing else does.
+    pub places: Vec<usize>,
+    pub parts: Vec<Part>,
+    pub is_same_file: bool,
+}
+
+impl Loaded {
+    pub(crate) fn new(
+        like: &Dataset,
+        dataset: &Dataset,
+        wanted: &[Request],
+        asks: &[Ask],
+        threads: usize,
+    ) -> Result<Self> {
+        let places: Vec<usize> = wanted.iter().flat_map(places).collect();
+        let compact: Vec<Request> = wanted.iter().map(compact).collect();
+        let parts = dataset.load(&compact, &[places.len()], asks, Some(threads))?;
+        Ok(Self { places, parts, is_same_file: Arc::ptr_eq(&dataset.file, &like.file) })
+    }
+}
+
+/// The columns of a dataset that is made of others. If two have an element for the same place, the later one counts.
+pub(crate) fn put_together(like: &Dataset, found: &[Loaded], shape: &[usize], asks: &[Ask]) -> Result<Vec<Part>> {
+    let mut cuts = vec![(0, 0); shape.iter().product()];
+    for (i, one) in found.iter().enumerate() {
+        for (from, &place) in one.places.iter().enumerate() {
+            cuts[place] = (i, from);
+        }
+    }
+    let is_one_file = found.iter().all(|one| one.is_same_file);
+    let columns = asks.iter().map(|ask| &like.about.columns[ask.column]);
+    let parts = columns.enumerate().map(|(i, column)| {
+        let count = column.count();
+        let sources: Vec<&Values> = found.iter().map(|one| &one.parts[i].values).collect();
+        let cuts: Vec<Cut> = cuts.iter().map(|&(from, at)| (from, at * count..(at + 1) * count)).collect();
+        let shape: Vec<usize> = shape.iter().copied().chain(column.shape()).collect();
+        Ok(Part { names: column.names.clone(), values: merge(&sources, &cuts, &shape, is_one_file)?, shape })
+    });
+    parts.collect()
 }
 
 /// Some elements of one of several sources.

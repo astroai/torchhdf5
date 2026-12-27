@@ -366,6 +366,10 @@ impl Hand<'_> {
 }
 
 impl Out for Hand<'_> {
+    fn path(&self) -> Option<&Path> {
+        Some(&self.state.path)
+    }
+
     fn aligned(&mut self, bytes: u64, unit: u64) -> u64 {
         self.take(bytes, unit).0
     }

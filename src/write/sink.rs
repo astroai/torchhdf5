@@ -89,6 +89,10 @@ impl Sink {
 }
 
 impl Out for Sink {
+    fn path(&self) -> Option<&Path> {
+        Some(&self.path)
+    }
+
     fn aligned(&mut self, bytes: u64, unit: u64) -> u64 {
         let start = self.end.next_multiple_of(unit);
         self.end = start + bytes;

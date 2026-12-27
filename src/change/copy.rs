@@ -20,7 +20,7 @@ use crate::link::{self, Target};
 use crate::object::{Header, kind};
 use crate::space::Space;
 use crate::store::Store;
-use crate::virtuals::Mapping;
+use crate::virtuals;
 use crate::write::dataset::unit;
 use crate::write::elements::heap;
 use crate::write::out::Out;
@@ -359,11 +359,9 @@ impl<'a> Copier<'a> {
             }
             Layout::Virtual(None) => Ok(layout_of(header)?.to_vec()),
             Layout::Virtual(Some((address, index))) => {
-                let mappings = self.heaps.object(store, address, index)?.to_vec();
-                if !self.is_same && Mapping::parse(&mappings, store.sizes)?.iter().any(|mapping| mapping.file == ".") {
-                    return unsupported(
-                        "a virtual dataset with elements of its own file cannot be copied to another one",
-                    );
+                let mut mappings = self.heaps.object(store, address, index)?.to_vec();
+                if !self.is_same {
+                    mappings = virtuals::new::moved(&mappings, store.sizes, self.file.path(), hand.path())?;
                 }
                 let slot = heap(hand, std::iter::once((1, &mappings[..])))?;
                 let mut layout = layout_of(header)?.to_vec();

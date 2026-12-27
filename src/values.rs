@@ -99,11 +99,14 @@ impl Dataset {
     ) -> Result<Vec<Part>> {
         let requests = &in_a_row(requests, shape.iter().fold(1, |all: usize, &length| all.saturating_mul(length)))?;
         let columns = &self.about.columns;
-        if let Some(joined) = self.joined()
-            && asks.iter().any(|ask| !matches!(columns.get(ask.column), Some(Column { item: Item::Number(_), .. })))
-        {
-            let load = || joined.load(self, requests, shape, asks, threads);
-            return self.look_by(load, steady::print);
+        if asks.iter().any(|ask| !matches!(columns.get(ask.column), Some(Column { item: Item::Number(_), .. }))) {
+            if let Some(joined) = self.joined() {
+                let load = || joined.load(self, requests, shape, asks, threads);
+                return self.look_by(load, steady::print);
+            }
+            if self.about.is_virtual() {
+                return self.look_by(|| self.load_parts(requests, shape, asks, threads), steady::print);
+            }
         }
         let at = self.begins_at(requests);
         let store = &self.file.store;
@@ -391,7 +394,7 @@ fn room(at: u64, column: &Column, ask: Ask, shape: &[usize]) -> Result<Array> {
 }
 
 /// Fills tensors for some columns. If the bytes come from one place of the file as they are, that is `at`.
-fn load(
+pub(crate) fn load(
     store: &Store,
     columns: &[Column],
     asks: &[Ask],

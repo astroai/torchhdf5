@@ -16,7 +16,8 @@ use crate::{Data, Field, File, Type};
 
 /// What a type means for a file. It is one of PyTorch, of JAX or of NumPy, with parts or without, or its name. `str` is text of
 /// any length, `"S8"` is text in 8 bytes, `list[torch.uint8]` are lists of any length, and pairs of names and types are a table.
-/// The types that h5py makes for lists, for text and for numbers with names are known as well.
+/// The types that h5py makes for lists, for text and for numbers with names are known as well. A dataset stands for the type
+/// that it has.
 pub fn kind_of(dtype: &Bound<'_, PyAny>) -> PyResult<Type> {
     let py = dtype.py();
     if dtype.is(py.get_type::<PyString>()) {
@@ -25,13 +26,19 @@ pub fn kind_of(dtype: &Bound<'_, PyAny>) -> PyResult<Type> {
     if dtype.is(py.get_type::<Reference>()) {
         return Ok(Type::Reference);
     }
+    if let Ok(dataset) = dtype.cast::<PyDataset>() {
+        return Ok(dataset.get().now().kind()?);
+    }
     if let Ok(name) = dtype.extract::<String>() {
         let name = name.trim_start_matches('|');
         if let Some(Ok(size @ 1..)) = name.strip_prefix('S').map(str::parse) {
             return Ok(Type::Text(size));
         }
-        if name == "str" {
-            return Ok(Type::LongText);
+        // The last two are what a dataset of ours says.
+        match name {
+            "str" | "text" => return Ok(Type::LongText),
+            "reference" => return Ok(Type::Reference),
+            _ => {}
         }
         if name.starts_with('>') {
             return kind_of(&py.import("numpy")?.call_method1("dtype", (name,))?);

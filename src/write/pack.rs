@@ -10,6 +10,7 @@ use super::pen::Type;
 use super::tree::{self, Place};
 use crate::error::{Result, argument};
 use crate::filters::{Desk, Filter, Packed, Pipeline, id};
+use crate::virtuals::new::VirtualSource;
 
 /// How the chunks become smaller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +53,8 @@ pub struct Packing {
     pub kind: Option<Type>,
     /// The bytes of an element that nobody has written, as the file has it. Without this, they are zeros.
     pub fill: Option<Vec<u8>>,
+    /// The parts of a virtual dataset, whose elements are in other ones. It gets no elements of its own.
+    pub parts: Option<Vec<VirtualSource>>,
 }
 
 impl Packing {
@@ -65,10 +68,14 @@ impl Packing {
         Ok(most.clone())
     }
 
+    /// Whether somebody asks for something that needs chunks.
+    pub fn is_packed(&self) -> bool {
+        self.codec.is_some() || self.checksum || self.shuffle == Some(true) || self.split != Split::IfNeeded
+    }
+
     /// Whether a dataset gets chunks. One without limits that has one element or none does not need them.
     pub fn is_chunked(&self, shape: &[u64], most: &[Option<u64>]) -> bool {
-        let is_wanted =
-            self.codec.is_some() || self.checksum || self.shuffle == Some(true) || self.split != Split::IfNeeded;
+        let is_wanted = self.is_packed();
         let can_grow = shape.iter().zip(most).any(|(&length, &most)| most != Some(length));
         // Whoever gives limits may want to change the shape, which only chunks can.
         can_grow || !shape.is_empty() && self.most.is_some() || !shape.is_empty() && !shape.contains(&0) && is_wanted

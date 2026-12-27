@@ -14,6 +14,7 @@ mod load;
 mod mix;
 mod select;
 mod value;
+mod virtuals;
 mod windows;
 mod writer;
 
@@ -66,6 +67,9 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<HardLink>()?;
     module.add_class::<SoftLink>()?;
     module.add_class::<ExternalLink>()?;
+    module.add_class::<virtuals::PySource>()?;
+    module.add_class::<virtuals::PyLayout>()?;
+    module.add("UNLIMITED", virtuals::UNLIMITED)?;
     module.add_class::<windows::Windows>()?;
     module.add_class::<writer::PyWriter>()?;
     module.add_function(wrap_pyfunction!(keep_unpacked, module)?)?;

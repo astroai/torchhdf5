@@ -255,6 +255,33 @@ impl PyGroup {
         self.item(py, name)
     }
 
+    /// Makes a dataset whose elements are in other ones, as a `VirtualLayout` says. It also takes a dataset that `join` has
+    /// made. What has no part has the `fillvalue`.
+    #[pyo3(signature = (name, layout, fillvalue=None))]
+    fn create_virtual_dataset<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        layout: &Bound<'py, PyAny>,
+        fillvalue: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        virtuals::make(self, name, layout, fillvalue)?;
+        self.item(py, name)
+    }
+
+    /// The same for a `with` block, which gives the `VirtualLayout` that is to be filled.
+    #[pyo3(signature = (name, shape, dtype=None, maxshape=None, fillvalue=None))]
+    fn build_virtual_dataset<'py>(
+        slf: &Bound<'py, Self>,
+        name: String,
+        shape: &Bound<'py, PyAny>,
+        dtype: Option<Bound<'py, PyAny>>,
+        maxshape: Option<&Bound<'py, PyAny>>,
+        fillvalue: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<virtuals::Building> {
+        virtuals::Building::new(slf.as_any(), name, shape, dtype, maxshape, fillvalue)
+    }
+
     /// The dataset with this name, which is made if it is not there. If it is, it has to have this shape, and a type to
     /// which this one can be converted, or exactly this type with `exact`.
     #[pyo3(signature = (name, shape, dtype, exact=false, **options))]

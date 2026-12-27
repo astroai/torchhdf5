@@ -10,6 +10,7 @@ use super::{MOST_BYTES, shape_of};
 use crate::datatype::Datatype;
 use crate::error::{Error, Result, argument};
 use crate::object::kind;
+use crate::virtuals;
 
 /// A dataset whose elements are in the file, as far as there are some, and whose header is not.
 pub struct New {
@@ -27,8 +28,13 @@ pub struct New {
 }
 
 enum Storage {
-    Flat { address: u64, bytes: u64 },
+    Flat {
+        address: u64,
+        bytes: u64,
+    },
     Chunked(Chunks),
+    /// Where its parts are in a heap.
+    Virtual(Vec<u8>),
 }
 
 impl New {
@@ -54,6 +60,16 @@ impl New {
         };
         let mut most = None;
         let storage = match &shape {
+            Some(_) if let Some(parts) = &packing.parts => {
+                if data.is_some() || packing.is_packed() {
+                    return argument("a virtual dataset has no elements of its own, so there is nothing to pack");
+                }
+                let parts = virtuals::new::encode(parts, &limits, out.path())?;
+                let slot = elements::heap(out, std::iter::once((1, &parts[..])))?;
+                most = packing.most.is_some().then_some(limits);
+                // How many elements it has is not wanted here.
+                Storage::Virtual(slot[4..].to_vec())
+            }
             Some(shape) if packing.is_chunked(shape, &limits) => {
                 let chunk = packing.chunk(shape, &limits, datatype.size)?;
                 let fill = packing.fill.as_deref().unwrap_or(&[]);
@@ -118,6 +134,10 @@ impl New {
             Storage::Flat { address, bytes } => {
                 messages.push((kind::FILL, pen::fill(fill.as_deref(), false)));
                 messages.push((kind::LAYOUT, pen::flat(address, bytes)));
+            }
+            Storage::Virtual(slot) => {
+                messages.push((kind::FILL, pen::fill(fill.as_deref(), true)));
+                messages.push((kind::LAYOUT, pen::parts(&slot)));
             }
             Storage::Chunked(chunks) => {
                 messages.push((kind::FILL, pen::fill(fill.as_deref(), true)));
