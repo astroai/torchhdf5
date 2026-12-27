@@ -1,4 +1,4 @@
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from types import EllipsisType
 from typing import Any, Literal, SupportsIndex
 
@@ -108,6 +108,8 @@ class Dataset:
     @property
     def chunks(self) -> tuple[int, ...] | None: ...
     @property
+    def parts(self) -> list[int] | None: ...
+    @property
     def filters(self) -> list[tuple[str, list[int]]]: ...
     @property
     def fields(self) -> list[str]: ...
@@ -185,4 +187,14 @@ class Writer:
     def __enter__(self) -> Writer: ...
     def __exit__(self, kind: Any, error: Any, trace: Any) -> None: ...
 
+def join(
+    sources: Iterable[Dataset] | Iterable[Any],
+    name: str | None = None,
+    library: Library = "torch",
+    *,
+    cache: bool = True,
+    other_files: Literal["folder", "anywhere", "never"] = "folder",
+    fill_missing: bool = False,
+    while_written: bool = False,
+) -> Dataset: ...
 def keep_unpacked(bytes: int) -> None: ...

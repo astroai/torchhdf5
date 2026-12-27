@@ -17,6 +17,7 @@ use pyo3::types::{PyBytes, PyDict, PyIterator, PyList, PySlice, PyString, PyTupl
 
 use crate::columns::Item;
 use crate::error::Error;
+use crate::join::{Piece, for_files};
 use crate::store::{Place, Remote};
 use crate::values::{Part, Pointer, load_many_into};
 use crate::virtuals::boxes;
@@ -34,6 +35,9 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Reference>()?;
     module.add_class::<writer::PyWriter>()?;
     module.add_function(wrap_pyfunction!(keep_unpacked, module)?)?;
+    module.add_function(wrap_pyfunction!(join, module)?)?;
+    module.add_function(wrap_pyfunction!(_join, module)?)?;
+    module.add_function(wrap_pyfunction!(_load_files, module)?)?;
     module.add_function(wrap_pyfunction!(_open, module)?)
 }
 
@@ -50,13 +54,15 @@ struct Home {
 enum Way {
     Name(String),
     Address(u64),
+    /// The datasets or the paths of which `join` has made it, and the name of the dataset in these files.
+    Joined(Arc<(Vec<Py<PyAny>>, Option<String>)>),
 }
 
 impl Way {
     fn name(&self) -> Option<&str> {
         match self {
             Way::Name(name) => Some(name),
-            Way::Address(_) => None,
+            Way::Address(_) | Way::Joined(_) => None,
         }
     }
 
@@ -64,7 +70,7 @@ impl Way {
         match self {
             _ if path.starts_with('/') => Way::Name(path.into()),
             Way::Name(name) => Way::Name(format!("{}/{}", name.trim_end_matches('/'), path.trim_end_matches('/'))),
-            Way::Address(_) => self.clone(),
+            Way::Address(_) | Way::Joined(_) => self.clone(),
         }
     }
 }
@@ -223,18 +229,24 @@ fn keep_unpacked(bytes: usize) {
     recent::limit(bytes);
 }
 
+/// How a file was opened, for another process.
+type Choices = (bool, u8, bool, bool);
+
+fn choices(options: &Options) -> Choices {
+    let &Options { cache, others, fill_missing, while_written } = options;
+    (cache, others as u8, fill_missing, while_written)
+}
+
+fn options_of((cache, others, fill_missing, while_written): Choices) -> Options {
+    let others = [Others::Never, Others::Folder, Others::Anywhere][usize::from(others.min(2))];
+    Options { cache, others, fill_missing, while_written }
+}
+
 /// Opens an object of a file again.
 #[pyfunction]
-fn _open(
-    source: Bound<'_, PyAny>,
-    library: Library,
-    options: (bool, u8, bool, bool),
-    way: Bound<'_, PyAny>,
-) -> PyResult<Py<PyAny>> {
+fn _open(source: Bound<'_, PyAny>, library: Library, options: Choices, way: Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
     let py = source.py();
-    let (cache, others, fill_missing, while_written) = options;
-    let others = [Others::Never, Others::Folder, Others::Anywhere][usize::from(others.min(2))];
-    let options = Options { cache, others, fill_missing, while_written };
+    let options = options_of(options);
     let file = open_file(&source, &options)?;
     let home = Arc::new(Home { source: source.unbind(), library, options, file });
     let (object, way) = match way.extract::<u64>() {
@@ -253,7 +265,7 @@ fn _open(
 }
 
 /// What to call to get an object again in another process.
-type Again<'py> = (Bound<'py, PyAny>, (Py<PyAny>, Option<&'static str>, (bool, u8, bool, bool), Py<PyAny>));
+type Again<'py> = (Bound<'py, PyAny>, Bound<'py, PyTuple>);
 
 fn reduce<'py>(py: Python<'py>, home: &Home, file: &Arc<File>, way: &Way) -> PyResult<Again<'py>> {
     let library = match home.library {
@@ -262,14 +274,19 @@ fn reduce<'py>(py: Python<'py>, home: &Home, file: &Arc<File>, way: &Way) -> PyR
         Library::Jax => Some("jax"),
         Library::NumPy => Some("numpy"),
     };
+    let module = py.import("torchhdf5._native")?;
+    let choices = choices(&home.options);
     let way = match way {
+        Way::Joined(sources) => {
+            let (sources, name) = &**sources;
+            let sources: Vec<_> = sources.iter().map(|source| source.clone_ref(py)).collect();
+            return Ok((module.getattr("_join")?, (sources, name, library, choices).into_pyobject(py)?));
+        }
         Way::Name(name) => name.into_pyobject(py)?.into_any().unbind(),
         Way::Address(address) if Arc::ptr_eq(file, &home.file) => address.into_pyobject(py)?.into_any().unbind(),
         Way::Address(_) => return Err(PyTypeError::new_err("only what a name leads to can go to another process")),
     };
-    let Options { cache, others, fill_missing, while_written } = home.options;
-    let open = py.import("torchhdf5._native")?.getattr("_open")?;
-    Ok((open, (home.source.clone_ref(py), library, (cache, others as u8, fill_missing, while_written), way)))
+    Ok((module.getattr("_open")?, (home.source.clone_ref(py), library, choices, way).into_pyobject(py)?))
 }
 
 fn wrap(py: Python<'_>, home: Arc<Home>, object: Object, way: Way) -> PyResult<Py<PyAny>> {
@@ -377,8 +394,8 @@ impl PyGroup {
     /// Everything that `walk` finds, in memory: a dict for each group, with what `dataset[...]` is for each dataset.
     /// Many small datasets are read at the same time. A dataset with several names is the same tensor under each of them.
     ///
-    /// With a list of paths, only these datasets come, in a dict with the paths. `out` is such a dict with tensors, and
-    /// each dataset is read into its tensor.
+    /// With a list of paths, only these datasets and groups come, in a dict with the paths. `out` is such a dict with
+    /// tensors, and each dataset is read into its tensor.
     #[pyo3(signature = (paths=None, *, out=None, threads=None))]
     fn load<'py>(
         &self,
@@ -389,9 +406,20 @@ impl PyGroup {
     ) -> PyResult<Bound<'py, PyDict>> {
         match (paths, out) {
             (Some(_), Some(_)) => Err(PyTypeError::new_err("out has the paths already")),
-            (Some(paths), None) => self.load_some(py, paths, threads),
             (None, Some(out)) => self.load_into(py, out, threads),
-            (None, None) => self.load_all(py, threads),
+            (Some(paths), None) => {
+                let objects = self.objects(py, &paths)?;
+                let objects: Vec<_> = objects.into_iter().map(|object| (self.home.clone(), object)).collect();
+                let whole = PyDict::new(py);
+                for (path, thing) in paths.into_iter().zip(load_whole(py, &objects, threads)?) {
+                    whole.set_item(path, thing)?;
+                }
+                Ok(whole)
+            }
+            (None, None) => {
+                let whole = load_whole(py, &[(self.home.clone(), Object::Group(self.group.clone()))], threads)?;
+                Ok(whole[0].clone().cast_into()?)
+            }
         }
     }
 
@@ -417,15 +445,34 @@ fn threads_for(py: Python<'_>, datasets: &[Dataset], threads: Option<usize>) -> 
     threads.or_else(|| give::is_worker(py, bytes as usize).then_some(1))
 }
 
-impl PyGroup {
-    fn load_all<'py>(&self, py: Python<'py>, threads: Option<usize>) -> PyResult<Bound<'py, PyDict>> {
-        let (found, others) = py.detach(|| self.group.walk_all())?;
-        let datasets: Vec<Dataset> = found
-            .iter()
-            .filter_map(|(_, object)| if let Object::Dataset(dataset) = object { Some(dataset.clone()) } else { None })
-            .collect();
-        let threads = threads_for(py, &datasets, threads);
-        let mut parts = py.detach(|| load_many(&datasets, threads))?.into_iter();
+/// Everything that belongs to these objects, in memory: what `dataset[...]` is for a dataset, and a dict for a group.
+/// Many small datasets are read at the same time.
+fn load_whole<'py>(
+    py: Python<'py>,
+    objects: &[(Arc<Home>, Object)],
+    threads: Option<usize>,
+) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    let walk = |i: usize| match &objects[i].1 {
+        Object::Group(group) => group.walk_all(),
+        _ => Ok(<_>::default()),
+    };
+    let inside = py.detach(|| for_files(objects.len(), walk))?;
+    let dataset = |object: &Object| if let Object::Dataset(dataset) = object { Some(dataset.clone()) } else { None };
+    let all = objects.iter().zip(&inside);
+    let datasets: Vec<Dataset> = all
+        .flat_map(|((_, object), (found, _))| std::iter::once(object).chain(found.iter().map(|one| &one.1)))
+        .filter_map(dataset)
+        .collect();
+    let threads = threads_for(py, &datasets, threads);
+    let mut parts = py.detach(|| load_many(&datasets, threads))?.into_iter();
+    let mut next =
+        |home: &Arc<Home>, dataset: &Dataset| give_whole(py, home, dataset, parts.next().unwrap_or_default());
+    let mut answers = vec![];
+    for ((home, object), (found, others)) in objects.iter().zip(inside) {
+        if let Object::Dataset(dataset) = object {
+            answers.push(next(home, dataset)?);
+            continue;
+        }
         let whole = PyDict::new(py);
         let mut groups = HashMap::from([(String::new(), whole.clone())]);
         // Only a damaged file has a slash in a name.
@@ -444,7 +491,7 @@ impl PyGroup {
                     groups.insert(path, dict);
                 }
                 Object::Dataset(dataset) => {
-                    let value = self.give(py, &dataset, parts.next().unwrap_or_default())?;
+                    let value = next(home, &dataset)?;
                     group.set_item(name, &value)?;
                     if !others.is_empty() {
                         known.insert(dataset.about.address, value);
@@ -458,34 +505,168 @@ impl PyGroup {
                 group.set_item(name, value)?;
             }
         }
-        Ok(whole)
+        answers.push(whole.into_any());
     }
+    Ok(answers)
+}
 
-    /// The datasets at some paths.
-    fn datasets(&self, py: Python<'_>, paths: &[String]) -> PyResult<Vec<Dataset>> {
+/// What was read of a dataset, as an object of Python.
+fn give_whole<'py>(
+    py: Python<'py>,
+    home: &Arc<Home>,
+    dataset: &Dataset,
+    parts: Vec<Part>,
+) -> PyResult<Bound<'py, PyAny>> {
+    if dataset.about.space.is_null {
+        return Ok(py.None().into_bound(py));
+    }
+    let refer = |pointer| Reference::new(home, &dataset.file, pointer);
+    give(py, parts, home.library, dataset.about.shape().is_empty(), &refer)
+}
+
+/// So many files are open at the same time, at most.
+const FILES: usize = 64;
+
+/// The same dataset or group of many files, all of it in memory, as a list.
+#[pyfunction]
+#[pyo3(signature = (paths, name, library, *, cache=true, other_files="folder", fill_missing=false, while_written=false,
+                    threads=None))]
+#[allow(clippy::too_many_arguments)]
+fn _load_files<'py>(
+    py: Python<'py>,
+    paths: Vec<Bound<'py, PyAny>>,
+    name: &str,
+    library: Library,
+    cache: bool,
+    other_files: &str,
+    fill_missing: bool,
+    while_written: bool,
+    threads: Option<usize>,
+) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    let options = Options { cache, others: others_of(other_files)?, fill_missing, while_written };
+    let mut answers = vec![];
+    for paths in paths.chunks(FILES) {
+        let places = paths.iter().map(|path| path.extract::<PathBuf>()).collect::<PyResult<Vec<_>>>()?;
+        let open = |i: usize| {
+            let file = File::open(&places[i], options.clone())?;
+            let object = if name.trim_matches('/').is_empty() {
+                Some(Object::Group(file.root()))
+            } else {
+                file.root().get(name).map_err(|error| error.at(places[i].display()))?
+            };
+            match object {
+                Some(object) => Ok(Some((file, object))),
+                None => Err(Error::Missing(format!("{}: there is no {name}", places[i].display()))),
+            }
+        };
+        let found = py.detach(|| for_files(places.len(), open))?;
+        let objects: Vec<_> = found
+            .into_iter()
+            .flatten()
+            .zip(paths)
+            .map(|((file, object), path)| {
+                (Arc::new(Home { source: path.clone().unbind(), library, options: options.clone(), file }), object)
+            })
+            .collect();
+        answers.extend(load_whole(py, &objects, threads)?);
+    }
+    Ok(answers)
+}
+
+/// Datasets one after the other on their first axis, as if they were one. All of them have the same type, and the same
+/// length on all other axes.
+///
+/// `sources` are datasets, or paths of files that all have a dataset with this `name`. Files are opened when something of
+/// them is wanted, so there can be more of them than a process may have open. `library` and the other choices are those
+/// of `File`. The attributes are those of the first dataset, and `parts` says how many rows each of them has.
+///
+/// ```python
+/// images = h5.join(sorted(glob.glob("train-*.h5")), "images")
+/// images[[70_000, 3, 12_345]]
+/// ```
+#[pyfunction]
+#[pyo3(signature = (sources, name=None, library=Library::PyTorch, *, cache=true, other_files="folder",
+                    fill_missing=false, while_written=false))]
+#[allow(clippy::too_many_arguments)]
+fn join(
+    py: Python<'_>,
+    sources: Bound<'_, PyAny>,
+    name: Option<String>,
+    library: Library,
+    cache: bool,
+    other_files: &str,
+    fill_missing: bool,
+    while_written: bool,
+) -> PyResult<PyDataset> {
+    let options = Options { cache, others: others_of(other_files)?, fill_missing, while_written };
+    let sources: Vec<Bound<'_, PyAny>> = match sources.try_iter() {
+        Ok(all) if !sources.is_instance_of::<PyString>() => all.collect::<PyResult<_>>()?,
+        _ => return Err(PyTypeError::new_err(SOURCES)),
+    };
+    join_all(py, &sources, name, library, options)
+}
+
+const SOURCES: &str = "join takes a list of datasets, or a list of paths and the name of a dataset";
+
+/// Joins the same datasets again, in another process.
+#[pyfunction]
+fn _join(
+    py: Python<'_>,
+    sources: Vec<Bound<'_, PyAny>>,
+    name: Option<String>,
+    library: Library,
+    options: Choices,
+) -> PyResult<PyDataset> {
+    join_all(py, &sources, name, library, options_of(options))
+}
+
+fn join_all(
+    py: Python<'_>,
+    sources: &[Bound<'_, PyAny>],
+    name: Option<String>,
+    library: Library,
+    options: Options,
+) -> PyResult<PyDataset> {
+    let (mut pieces, mut home) = (vec![], None);
+    let (label, choices) = (name.as_deref().map(Arc::<str>::from), Arc::new(options.clone()));
+    for source in sources {
+        match (source.cast::<PyDataset>(), &label) {
+            (Ok(dataset), None) => {
+                home.get_or_insert_with(|| dataset.get().home.clone());
+                pieces.push(Piece::Open(dataset.get().dataset.clone()));
+            }
+            (Err(_), Some(name)) => match source.extract::<PathBuf>() {
+                Ok(path) if !path.to_string_lossy().contains("://") => {
+                    pieces.push(Piece::Closed { path, name: name.clone(), options: choices.clone() });
+                }
+                _ => {
+                    let file = open_file(source, &options)?;
+                    match py.detach(|| file.root().get(name))? {
+                        Some(Object::Dataset(dataset)) => pieces.push(Piece::Open(dataset)),
+                        _ => return Err(PyKeyError::new_err(name.to_string())),
+                    }
+                }
+            },
+            _ => return Err(PyTypeError::new_err(SOURCES)),
+        }
+    }
+    let dataset = py.detach(|| Dataset::join(pieces))?;
+    let home =
+        home.unwrap_or_else(|| Arc::new(Home { source: py.None(), library, options, file: dataset.file.clone() }));
+    let sources = sources.iter().map(|source| source.clone().unbind()).collect();
+    Ok(PyDataset { home, dataset, way: Way::Joined(Arc::new((sources, name))) })
+}
+
+impl PyGroup {
+    /// The objects at some paths.
+    fn objects(&self, py: Python<'_>, paths: &[String]) -> PyResult<Vec<Object>> {
         let found = py.detach(|| self.group.file.each(paths.len(), |i| self.group.get(&paths[i])))?;
-        let dataset = |(object, path): (Option<Object>, &String)| match object {
-            Some(Object::Dataset(dataset)) => Ok(dataset),
-            Some(_) => Err(PyTypeError::new_err(format!("{path} is no dataset"))),
+        let object = |(object, path): (Option<Object>, &String)| match object {
+            Some(Object::Datatype) => Err(PyTypeError::new_err(format!("{path} is no dataset and no group"))),
+            Some(object) => Ok(object),
             None => Err(PyKeyError::new_err(path.clone())),
         };
-        found.into_iter().zip(paths).map(dataset).collect()
-    }
-
-    fn load_some<'py>(
-        &self,
-        py: Python<'py>,
-        paths: Vec<String>,
-        threads: Option<usize>,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        let datasets = self.datasets(py, &paths)?;
-        let threads = threads_for(py, &datasets, threads);
-        let parts = py.detach(|| load_many(&datasets, threads))?;
-        let whole = PyDict::new(py);
-        for ((path, dataset), parts) in paths.into_iter().zip(&datasets).zip(parts) {
-            whole.set_item(path, self.give(py, dataset, parts)?)?;
-        }
-        Ok(whole)
+        found.into_iter().zip(paths).map(object).collect()
     }
 
     fn load_into<'py>(
@@ -495,7 +676,12 @@ impl PyGroup {
         threads: Option<usize>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let paths = out.keys().extract::<Vec<String>>()?;
-        let datasets = self.datasets(py, &paths)?;
+        let dataset = |(object, path): (Object, &String)| match object {
+            Object::Dataset(dataset) => Ok(dataset),
+            _ => Err(PyTypeError::new_err(format!("{path} is no dataset"))),
+        };
+        let objects = self.objects(py, &paths)?.into_iter().zip(&paths);
+        let datasets = objects.map(dataset).collect::<PyResult<Vec<_>>>()?;
         let mut views = out.values().iter().map(|out| View::of(&out)).collect::<PyResult<Vec<_>>>()?;
         let mut places = vec![];
         for ((path, dataset), view) in paths.iter().zip(&datasets).zip(&mut views) {
@@ -515,15 +701,6 @@ impl PyGroup {
         let threads = threads_for(py, &datasets, threads);
         py.detach(|| load_many_into(&datasets, places, threads))?;
         Ok(out)
-    }
-
-    /// What was read of a dataset, as an object of Python.
-    fn give<'py>(&self, py: Python<'py>, dataset: &Dataset, parts: Vec<Part>) -> PyResult<Bound<'py, PyAny>> {
-        if dataset.about.space.is_null {
-            return Ok(py.None().into_bound(py));
-        }
-        let refer = |pointer| Reference::new(&self.home, &dataset.file, pointer);
-        give(py, parts, self.home.library, dataset.about.shape().is_empty(), &refer)
     }
 
     fn item(&self, py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
@@ -726,6 +903,17 @@ impl PyDataset {
         self.dataset.about.chunks().map(|shape| PyTuple::new(py, shape)).transpose()
     }
 
+    /// How many rows it has of each dataset, if `join` has made it of several. Otherwise it is None.
+    #[getter]
+    fn parts(&self) -> Option<Vec<u64>> {
+        self.dataset.lengths()
+    }
+
+    /// All rows in pieces of about so many, which begin and end where chunks do.
+    fn _spans(&self, rows: u64) -> Vec<(u64, u64)> {
+        self.dataset.spans(rows).into_iter().map(|span| (span.start, span.end)).collect()
+    }
+
     /// The filters of the chunks, each with its parameters.
     #[getter]
     fn filters(&self) -> Vec<(String, Vec<u32>)> {
@@ -880,7 +1068,11 @@ impl PyDataset {
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let name = self.way.name().unwrap_or("without a name");
+        let name = match (self.way.name(), self.parts()) {
+            (Some(name), _) => name.to_string(),
+            (None, Some(parts)) => format!("of {} parts", parts.len()),
+            (None, None) => "without a name".into(),
+        };
         let shape = self.shape(py)?.map_or_else(|| Ok("None".into()), |shape| shape.repr()?.extract::<String>())?;
         Ok(format!("<Dataset {name}: shape {shape}, {}>", self.dtype(py)?.str()?))
     }

@@ -14,6 +14,7 @@ use crate::error::{Result, argument, damaged, unsupported};
 use crate::file::{Attributes, File, Object};
 use crate::filters::Pipeline;
 use crate::heap::{GlobalHeap, LocalHeap};
+use crate::join::{Joined, Piece};
 use crate::layout::Layout;
 use crate::object::{Header, kind};
 use crate::read::{Elements, Race, Storage, Where, first, read};
@@ -33,7 +34,6 @@ pub struct About {
     pub pipeline: Pipeline,
     layout: Layout,
     race: Race,
-    /// One element, as bytes.
     /// The bytes of an element that nobody has written. If there are none, they are zeros.
     fill: Vec<u8>,
     outside: Outside,
@@ -49,6 +49,8 @@ enum Outside {
     /// In files without any format.
     Files(Segments),
     Mappings(Vec<Mapping>),
+    /// In other datasets, one after the other.
+    Joined(Joined),
 }
 
 #[derive(Clone)]
@@ -121,8 +123,9 @@ impl About {
 
     /// The shape of the chunks in which the data is written.
     pub fn chunks(&self) -> Option<&[u64]> {
-        match &self.layout {
-            Layout::Chunked(chunks) => Some(&chunks.shape),
+        match (&self.layout, &self.outside) {
+            (Layout::Chunked(chunks), _) => Some(&chunks.shape),
+            (_, Outside::Joined(joined)) => joined.chunks(),
             _ => None,
         }
     }
@@ -336,6 +339,61 @@ impl Source for Memory<'_> {
 }
 
 impl Dataset {
+    /// Datasets of the same kind one after the other on their first axis, as if they were one. The attributes are those of
+    /// the first one.
+    pub fn join(pieces: Vec<Piece>) -> Result<Dataset> {
+        let (joined, first) = Joined::new(pieces)?;
+        let about = &*first.about;
+        let mut shape = about.space.shape.clone();
+        shape[0] = joined.len();
+        let space = Space { most: shape.iter().copied().map(Some).collect(), shape, is_null: false };
+        space.check(about.datatype.size as u64)?;
+        let about = About {
+            address: about.address,
+            space,
+            datatype: about.datatype.clone(),
+            columns: about.columns.clone(),
+            pipeline: about.pipeline.clone(),
+            layout: Layout::Contiguous(None),
+            race: Race::default(),
+            fill: vec![],
+            outside: Outside::Joined(joined),
+        };
+        Ok(Dataset { file: first.file, about: Arc::new(about) })
+    }
+
+    pub(crate) fn joined(&self) -> Option<&Joined> {
+        match &self.about.outside {
+            Outside::Joined(joined) => Some(joined),
+            _ => None,
+        }
+    }
+
+    /// How many rows it has of each dataset, if it is made of several.
+    pub fn lengths(&self) -> Option<Vec<u64>> {
+        self.joined().map(Joined::lengths)
+    }
+
+    /// All rows in pieces of about so many, which begin and end where chunks do, so that nothing is decoded twice.
+    pub fn spans(&self, rows: u64) -> Vec<Range<u64>> {
+        let parts = match (self.joined(), self.about.shape()) {
+            (Some(joined), _) => joined.spans().collect(),
+            (None, []) => vec![],
+            (None, &[length, ..]) => vec![(0..length, self.about.chunks().map_or(1, |shape| shape[0]))],
+        };
+        let mut spans = vec![];
+        for (part, chunk) in parts {
+            let step = rows.div_ceil(chunk).max(1).saturating_mul(chunk);
+            let mut start = part.start;
+            while start < part.end {
+                let end = start.saturating_add(step).min(part.end);
+                spans.push(start..end);
+                start = end;
+            }
+        }
+        spans
+    }
+
     pub fn attributes(&self) -> Attributes {
         Attributes { file: self.file.clone(), address: self.about.address }
     }
@@ -348,6 +406,11 @@ impl Dataset {
         canvases: &[Canvas<'_>],
         threads: Option<usize>,
     ) -> Result<()> {
+        if let Some(joined) = self.joined() {
+            let read =
+                |dataset: &Dataset, wanted: &[Request], threads| dataset.read(wanted, asks, canvases, Some(threads));
+            return joined.each(self, requests, threads, read);
+        }
         let mut wants = vec![];
         for ask in asks {
             let Some(column) = self.about.columns.get(ask.column) else { return argument("there is no such column") };
@@ -364,16 +427,21 @@ impl Dataset {
         &self,
         requests: &[Request],
         dtype: DType,
-        canvas: Canvas<'_>,
+        canvas: &Canvas<'_>,
         threads: Option<usize>,
     ) -> Result<()> {
+        if let Some(joined) = self.joined() {
+            return joined.each(self, requests, threads, |dataset, wanted, threads| {
+                dataset.read_pairs(wanted, dtype, canvas, Some(threads))
+            });
+        }
         let part = match dtype {
             DType::Complex64 => DType::Float32,
             DType::Complex128 => DType::Float64,
             _ => return argument("pairs of numbers become complex numbers"),
         };
         let Some(column) = pairs(&self.about.datatype) else { return argument("these are no pairs of whole numbers") };
-        self.read_wants(requests, &[Want::new(&column, Some(part))?], &[canvas], threads)
+        self.read_wants(requests, &[Want::new(&column, Some(part))?], std::slice::from_ref(canvas), threads)
     }
 
     /// Says that it is needed soon, or the first part of it, if that is one place in a file.
@@ -420,7 +488,9 @@ impl Dataset {
             (Outside::Memory(bytes), _) => Storage::Flat(memory.insert(Memory(bytes)), 0, Where::Anywhere),
             (Outside::Files(files), _) => Storage::Flat(files, 0, Where::Anywhere),
             (Outside::Unreachable(error), _) => return Err(error.clone()),
-            (Outside::Mappings(_), _) => return unsupported("pairs of whole numbers in a virtual dataset"),
+            (Outside::Mappings(_) | Outside::Joined(_), _) => {
+                return unsupported("pairs of whole numbers in a virtual dataset");
+            }
             (_, Layout::Contiguous(Some(address))) => {
                 let bytes = about.space.count() * about.datatype.size as u64;
                 let place = match (&store.place, store.disk()) {

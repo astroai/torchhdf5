@@ -37,7 +37,7 @@ pub struct Texts {
 }
 
 impl Texts {
-    fn push(&mut self, text: &[u8]) -> Result<()> {
+    pub(crate) fn push(&mut self, text: &[u8]) -> Result<()> {
         append(&mut self.bytes, text)?;
         self.ends.push(self.bytes.len());
         Ok(())
@@ -81,6 +81,11 @@ impl Dataset {
     ) -> Result<Vec<Part>> {
         let requests = &in_a_row(requests, shape.iter().fold(1, |all: usize, &length| all.saturating_mul(length)))?;
         let columns = &self.about.columns;
+        if let Some(joined) = self.joined()
+            && asks.iter().any(|ask| !matches!(columns.get(ask.column), Some(Column { item: Item::Number(_), .. })))
+        {
+            return joined.load(self, requests, shape, asks, threads);
+        }
         let at = self.begins_at(requests);
         load(&self.file.store, columns, asks, shape, at, |canvases| self.read(requests, asks, canvases, threads))
     }
@@ -125,7 +130,7 @@ impl Dataset {
         threads: Option<usize>,
     ) -> Result<()> {
         let requests = &in_a_row(requests, elements(out, dtype.size())?)?;
-        self.read_pairs(requests, dtype, Canvas::new(out), threads)
+        self.read_pairs(requests, dtype, &Canvas::new(out), threads)
     }
 }
 

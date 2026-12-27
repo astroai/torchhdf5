@@ -21,6 +21,13 @@ class Ragged:
         return len(self.offsets) - 1
 
     def __getitem__(self, i):
+        if isinstance(i, slice):
+            start, stop, step = i.indices(len(self))
+            if step != 1 or len(self.shape) != 1:
+                raise IndexError("only lists that follow each other can be taken out, one or some at a time")
+            offsets = self.offsets[start : max(start, stop) + 1]
+            part = slice(int(offsets[0]), int(offsets[-1]))
+            return Ragged(_part(self.values, part, True), offsets - offsets[0], (len(offsets) - 1,))
         if not -len(self) <= i < len(self):
             raise IndexError(f"list {i} of {len(self)}")
         i %= len(self)
@@ -43,9 +50,9 @@ class Ragged:
         return f"Ragged({len(self)} lists, values={self.values!r})"
 
 
-def _part(values, part):
+def _part(values, part, together=False):
     if isinstance(values, dict):
-        return {name: _part(value, part) for name, value in values.items()}
-    if isinstance(values, Ragged):
+        return {name: _part(value, part, together) for name, value in values.items()}
+    if isinstance(values, Ragged) and not together:
         return [values[i] for i in range(part.start, part.stop)]
     return values[part]

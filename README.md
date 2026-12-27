@@ -20,18 +20,20 @@ images.crops([[0, 5, 5], [8, 2, 0]], (20, 20))  # one box of 20 x 20 for each ro
 images.ranges([0, 90], [3, 95])  # pieces of different lengths, next to each other in one tensor
 ```
 
-Whole files take one call:
+Whole files take one call, also for checkpoints and models of PyTorch:
 
 ```python
-h5.save("model.h5", {"weights": {"first": tensor}, "names": ["one", "two"]}, attrs={"step": 100})
-h5.load("model.h5")  # the same dict, with tensors
+h5.save("checkpoint.h5", {"model": model.state_dict(), "optimizer": optimizer.state_dict(), "epoch": 3})
+h5.load("checkpoint.h5")  # the same dict, with every value as it was
+h5.load_model(model, "checkpoint.h5", group="model")  # right into the weights of the model
 ```
 
-Several datasets with the same first axis are a dataset for the `DataLoader`, also with several workers:
+And one epoch of training:
 
 ```python
 samples = h5.Samples(image=file["images"], label=file["labels"], dtypes={"image": "float32"})
-loader = torch.utils.data.DataLoader(samples, batch_size=64, shuffle=True, num_workers=4)
+for batch in samples.batches(64, shuffle=True, seed=epoch):
+    batch["image"], batch["label"]
 ```
 
 ## What comes back
@@ -54,6 +56,48 @@ Attributes are plain values of Python: numbers, `str`, lists and dicts.
 Numbers never change silently. A number that does not fit the type that you ask for is an error, and so are floats that
 should become whole numbers.
 
+## Checkpoints and models
+
+`h5.save(path, tree)` takes a dict of tensors, numbers, texts, None, types, devices, and of lists, tuples and dicts of all
+that, such as the `state_dict` of a model, an optimizer, a scheduler, and the state of the random numbers.
+`h5.load(path)` gives back the same. A tensor that is there twice is in the file once, and comes back as one. Sparse
+tensors and floats of 8 bits work too. `group="model"` loads only that part, and `device=` says where the tensors go. An
+object of another class is an error on saving. There is no pickle in the file, so a file from somebody else runs no code.
+
+Tensors are plain datasets under the names of the dict, so every other program with HDF5 reads them. What HDF5 has no
+type for, such as whether something was a list or a tuple, is in the attribute `torchhdf5 notes` as JSON.
+
+`h5.save_model(model, path)` and `h5.load_model(model, path, strict=True)` are for the weights alone. The second one reads
+right into the memory that the model has, or gives memory to a model that was made with `device="meta"`. It has the same
+answer and errors as `model.load_state_dict`. `h5.File(path)[name][...]` reads one weight, and `file.load(names)` some of
+them.
+
+## Training data
+
+| in the files | how to go through it |
+| --- | --- |
+| datasets with a row for each sample | `h5.Samples(image=file["images"], label=file["labels"])` |
+| the same, over many files | `h5.Samples(image=h5.join(paths, "images"), label=h5.join(paths, "labels"))` |
+| a long series, such as a text in tokens or a recording | `h5.Samples(token=file["tokens"], window=1025, stride=1024)` |
+| many recordings, such as the episodes of a robot | `h5.Samples(action=[one["action"] for one in episodes], window=16)` |
+| the same, in one dataset with a list of their ends | `h5.Samples(action=file["action"], window=16, ends=file["ends"][...])` |
+| a dataset or a group for each sample | `h5.Each(file["proteins"])` |
+| a file for each sample | `h5.Each(paths, "features")`, or `h5.Each(paths)` for everything in them |
+
+All of them can go to the `DataLoader` of PyTorch, which then asks for whole batches. No window goes from one recording
+to the next. With `pad=True`, windows also begin close to the end of a recording, and repeat its last row.
+`transform=` is called with each sample or batch.
+
+`h5.join` makes one dataset of many, with everything that a dataset has. Files are opened when something of them is
+wanted, so there can be more than a process may have open.
+
+`samples.batches(64)` is the quickest way through compressed files. For 64 random rows, 64 chunks have to be unpacked,
+and nearly all of that is thrown away. So it reads random chunks, as many as fit into half of its `buffer` of 256 MB,
+mixes all of their rows, and reads the next ones meanwhile. If a file is sorted, for example by the labels, take a larger
+`buffer`. `share=(rank, world_size)` is for several processes that train one model, and `start=1000` goes on after so many
+batches. If your `transform` is slow, let a loader call it in several processes:
+`DataLoader(samples.batches(64), batch_size=None, num_workers=4)`.
+
 ## If you know h5py
 
 | h5py | torchhdf5 |
@@ -61,6 +105,8 @@ should become whole numbers.
 | `torch.from_numpy(data[...])` | `data[...]` |
 | `file.visititems(f)` | `for name, thing in file.walk()` |
 | the same, to read all | `file.load()`, or `file["group"].load()` |
+| `{name: file[name][...] for name in names}` | `file.load(names)`, which reads them at the same time |
+| `np.concatenate([h5py.File(path)["x"][...] for path in paths])` | `h5.join(paths, "x")[...]` |
 | `data[np.unique(rows)]`, then put in order again | `data[rows]` |
 | `torch.stack([... for start in starts])` | `data.crops(starts, shape)` |
 | `[data[a:b] for a, b in ...]`, such as rows of a sparse matrix | `data.ranges(starts, stops)`, which is a `Ragged` |
@@ -102,6 +148,18 @@ answers are the same.
 | Robomimic, robots: the names and shapes of 342 arrays | 1.3 | | 42 |
 | write NCEP again, gzip | 273 | 79 | 872 |
 | write 31 MB without compression | 7.1 | | 7.8 |
+
+Models, on the same machine, with one thread:
+
+| question | torchhdf5 | safetensors | `torch.load` | h5py |
+| --- | --- | --- | --- | --- |
+| read ResNet-18 into a model | 6.8 | 8.2 | 32 | 34 |
+| Qwen2.5-0.5B, 942 MB of `bfloat16`, into a model | 161 | 180 | 452 | 519 |
+| save Qwen2.5-0.5B | 271 | 300 | 823 | 379 |
+
+One epoch over the 21,785 images of Galaxy10 in random batches of 64 takes 0.4 s with `samples.batches`, on 4 processors.
+With random rows for each batch, as a `DataLoader` asks for them, it takes 43 s, and with h5py 660 s. There, 1,362 images
+share a chunk.
 
 A machine of a cluster with a newer Xeon (Platinum 8568Y+) gave 16 processors:
 

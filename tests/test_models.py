@@ -313,8 +313,9 @@ def test_some_datasets(tmp_path):
     assert all(torch.equal(tensor, values[name].double()) for name, tensor in out.items())
     with pytest.raises(KeyError, match="nothing"):
         file.load(["other", "nothing"])
+    assert len(file.load(["3"])["3"]) == 57
     with pytest.raises(TypeError, match="3 is no dataset"):
-        file.load(["3"])
+        file.load(out={"3": torch.zeros(2)})
     with pytest.raises(ValueError, match="3/3: out has the shape"):
         file.load(out={"3/3": torch.zeros(2)})
     with pytest.raises(ValueError, match="C order"):
