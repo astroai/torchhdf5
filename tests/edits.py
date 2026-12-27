@@ -200,19 +200,42 @@ class Edits:
         dice = self.dice
         groups, datasets, links = [], [], []
 
-        def walk(group, path):
+        def walk(group, path, above=()):
             groups.append(path or "/")
+            # A copy that follows links can have a group in itself.
+            above = (*above, h5py.h5o.get_info(group.id).addr)
             for name in group:
                 here = f"{path}/{name}"
                 if not isinstance(group.get(name, getlink=True), h5py.HardLink):
                     links.append(here)
-                elif isinstance(group[name], h5py.Group):
-                    walk(group[name], here)
-                else:
+                elif not isinstance(group[name], h5py.Group):
                     datasets.append(here)
+                elif h5py.h5o.get_info(group[name].id).addr not in above:
+                    walk(group[name], here, above)
 
         walk(file, "")
         things = groups + datasets
+
+        def can_follow(link):
+            # The HDF5 library stops at a link that leads nowhere, and writes a damaged file if the copy of a link has the
+            # link in itself.
+            if isinstance(file.get(link, getlink=True), h5py.ExternalLink):
+                return True
+            target = file.get(link)
+            return isinstance(target, h5py.Dataset) or (target is not None and not any_link(target))
+
+        def any_link(group, above=()):
+            above = (*above, h5py.h5o.get_info(group.id).addr)
+            return any(
+                not isinstance(group.get(name, getlink=True), h5py.HardLink)
+                or (
+                    isinstance(group[name], h5py.Group)
+                    and h5py.h5o.get_info(group[name].id).addr not in above
+                    and any_link(group[name], above)
+                )
+                for name in group
+            )
+
         name = "".join(dice.choices(LETTERS, k=dice.choice([1, 2, 3, 8, 30])))
         if dice.random() < 0.15:
             name = f"q{name[:3]}/{name}"
@@ -231,10 +254,7 @@ class Edits:
             # Nobody copies a group into itself.
             path = dice.choice([path for path in things if not f"{new}/".startswith(f"{path.rstrip('/')}/")] or [""])
             options = {name: dice.random() < 0.2 for name in ("shallow", "expand_soft", "without_attrs")}
-            # h5py stops at a link that leads nowhere.
-            options["expand_soft"] &= all(
-                isinstance(file.get(link, getlink=True), h5py.ExternalLink) or link in file for link in links
-            )
+            options["expand_soft"] &= all(map(can_follow, links))
             step = f"copy {path} to {new} {options}", lambda file: file.copy(path, new, **options)
             return step if path else None
         if kind < 0.38:
