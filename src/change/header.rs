@@ -1,10 +1,14 @@
 //! Object headers that get other messages. They never move, because links and references have their addresses.
 
+use std::borrow::Cow;
+
 use super::{Hand, room};
+use crate::attribute;
 use crate::error::{Result, argument, unsupported};
-use crate::object::{Header, Message, kind, shared};
+use crate::object::{Header, Message, kind, place_of_shared, shared};
 use crate::space::Space;
 use crate::store::Store;
+use crate::write::heap::{self, Item};
 use crate::write::pen::{self, Pen};
 
 /// What stands for free room.
@@ -24,11 +28,22 @@ pub struct Line {
     pub data: Vec<u8>,
     /// The block in which it is, or None if it is new.
     pub part: Option<usize>,
+    /// The address of its data, if the file has them as a piece on their own.
+    pub place: Option<u64>,
 }
 
 impl Line {
     pub fn new(kind: u16, data: Vec<u8>) -> Self {
-        Self { kind, flags: 0, order: 0, data, part: None }
+        Self { kind, flags: 0, order: 0, data, part: None, place: None }
+    }
+
+    /// Where the type is that the message means, if that has a name of its own.
+    pub fn named_type(&self, store: &Store) -> Option<u64> {
+        match (self.kind, self.flags & 2 != 0) {
+            (kind::DATATYPE, true) => place_of_shared(store, &self.data).ok()?,
+            (kind::ATTRIBUTE, false) => attribute::named_type(store, &self.data),
+            _ => None,
+        }
     }
 }
 
@@ -138,7 +153,9 @@ pub struct Draft {
     pub lines: Vec<Line>,
     old: Vec<Line>,
     old_names: u32,
-    header: Header,
+    /// Parts of the file that nobody needs after the change.
+    pub left: Vec<(u64, u64)>,
+    pub header: Header,
 }
 
 impl Draft {
@@ -160,6 +177,7 @@ impl Draft {
                     order: message.order,
                     data: message.data().to_vec(),
                     part: Some(message.part),
+                    place: None,
                 });
             }
         }
@@ -170,7 +188,7 @@ impl Draft {
             let line = lines.iter().find(|line| line.kind == kind::REFERENCE_COUNT);
             line.map_or(1, |line| count(line.data.get(1..).unwrap_or(&[])))
         };
-        Ok(Self { address, names, old_names: names, old: lines.clone(), lines, header })
+        Ok(Self { address, names, old_names: names, old: lines.clone(), lines, left: vec![], header })
     }
 
     pub fn find(&self, kind: u16) -> Option<&Line> {
@@ -226,21 +244,68 @@ impl Draft {
 
 impl Hand<'_> {
     /// Writes a header to a new place, with spare room for so many bytes of messages. With an order, it has numbers for the
-    /// attributes.
-    pub fn new_header(&mut self, lines: &[Line], has_order: bool, spare: usize) -> Result<u64> {
+    /// attributes. With a time, it says when the object was made.
+    pub fn new_header(&mut self, lines: &[Line], has_order: bool, time: Option<u32>, spare: usize) -> Result<u64> {
         let form = Form { is_new: true, head: if has_order { 6 } else { 4 } };
-        check(lines)?;
+        let lines = self.with_heap(lines, has_order)?;
+        check(&lines)?;
         let lines: Vec<&Line> = lines.iter().collect();
         let room = lines.iter().map(|line| form.size(line)).sum::<usize>() + spare;
         let Some((messages, _)) = form.pack(&lines, room) else { return argument("a header has no room") };
         // The size has 4 bytes.
-        let flags = 2 | u8::from(has_order) << 2;
-        self.add_whole(&Pen(b"OHDR\x02".to_vec()).put(&[flags]).u32(room as u32).put(&messages).check().0)
+        let flags = 2 | u8::from(has_order) << 2 | u8::from(time.is_some()) << 5;
+        let head = Pen(b"OHDR\x02".to_vec()).put(&[flags]);
+        // When it was read, when its elements and when itself have changed, and when it was made.
+        let head = time.into_iter().fold(head, |head, time| head.u32(time).u32(time).u32(time).u32(time));
+        self.add_whole(&head.u32(room as u32).put(&messages).check().0)
+    }
+
+    /// Puts attributes into a heap if one of them is too long for a message.
+    fn with_heap<'a>(&mut self, lines: &'a [Line], has_order: bool) -> Result<Cow<'a, [Line]>> {
+        let is_attribute = |line: &Line| line.kind == kind::ATTRIBUTE;
+        if !lines.iter().any(|line| is_attribute(line) && line.data.len() > MOST) {
+            return Ok(lines.into());
+        }
+        let (mut attributes, mut others): (Vec<Line>, Vec<Line>) = lines.iter().cloned().partition(is_attribute);
+        for line in attributes.iter_mut().filter(|line| line.flags & 2 != 0) {
+            line.data = shared(self.store, &line.data, line.kind)?;
+        }
+        let items = attributes.iter().map(|line| Item { order: line.order, message: &line.data, place: line.place });
+        let items: Vec<_> = items.collect();
+        let at = others.iter().position(|line| line.kind == kind::ATTRIBUTE_INFO).unwrap_or(others.len());
+        if at == others.len() {
+            let next = items.iter().map(|item| item.order).max().map_or(0, |last| last.saturating_add(1));
+            let info = if has_order { Pen(vec![0, 1]).u16(next).0 } else { vec![0, 0] };
+            others.push(Line::new(kind::ATTRIBUTE_INFO, info));
+        }
+        let info = &mut others[at].data;
+        // A second flag says that there is a tree for the order, too.
+        let has_orders = info[1] & 2 != 0;
+        info.truncate(if info[1] & 1 != 0 { 4 } else { 2 });
+        info.extend(heap::attributes(self, &items, has_orders)?);
+        Ok(others.into())
     }
 
     /// Writes a header that has changed, in a single step: only one of its blocks changes. If there is no room for that,
     /// some messages go to a new block before.
     pub fn put(&mut self, mut draft: Draft) -> Result<()> {
+        if draft.header.prefix[0] != 1
+            && let Cow::Owned(lines) = self.with_heap(&draft.lines, draft.header.has_attribute_order)?
+        {
+            let stay: Vec<u64> = draft.lines.iter().filter_map(|line| line.place).collect();
+            draft.left.retain(|(address, _)| !stay.contains(address));
+            draft.lines = lines;
+        }
+        let known = self.state.rooms.count_left();
+        std::mem::take(&mut draft.left).into_iter().for_each(|(address, bytes)| self.leave(address, bytes));
+        let done = self.put_lines(draft);
+        if done.is_err() {
+            self.state.rooms.keep_left(known);
+        }
+        done
+    }
+
+    fn put_lines(&mut self, mut draft: Draft) -> Result<()> {
         let is_new = draft.header.prefix[0] != 1;
         let form =
             Form { is_new, head: if draft.header.has_attribute_order { 6 } else { 8 - 4 * usize::from(is_new) } };
@@ -400,6 +465,11 @@ fn old_prefix(header: &Header, count: u16, names: u32, room: usize) -> Pen {
 }
 
 fn check(lines: &[Line]) -> Result<()> {
+    if lines.iter().any(|line| line.kind == kind::ATTRIBUTE && line.data.len() > MOST) {
+        return argument(
+            "an object of the first version of the format has no place for attributes with more than 64 KB",
+        );
+    }
     if lines.iter().any(|line| line.data.len() > MOST) {
         return argument("a dataset or group cannot say so much about itself. A message has at most 64 KB");
     }

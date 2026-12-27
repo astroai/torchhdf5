@@ -446,7 +446,7 @@ def test_wrong_calls(tmp_path):
         (ValueError, "no dataset nothing", lambda: file.link("b", "nothing")),
         (ValueError, "column", lambda: file.write("b", {}, table=True)),
         (ValueError, "the column b has", lambda: file.write("b", {"a": [1, 2], "b": [1]}, table=True)),
-        (ValueError, "64 KB", lambda: file.set_attrs("/", {"a": torch.ones(20_000)})),
+        (ValueError, "64 KB", lambda: file.set_attrs("/", {"a" * 70_000: 1})),
     ]
     for error, text, call in wrong:
         with pytest.raises(error, match=text):

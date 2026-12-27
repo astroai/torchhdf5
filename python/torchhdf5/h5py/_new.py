@@ -4,6 +4,7 @@ from collections.abc import Mapping
 
 import numpy as np
 
+from .. import _native
 from . import _dataset
 from ._base import Empty, HLObject, kind_and_array
 from ._types import Kind, Number, convert, raw_of
@@ -46,15 +47,16 @@ class Gzip(FilterRefBase):
 
 # What HDF5 has for a dataset, and nothing changes here. Chunks are kept by all datasets together, for example.
 TUNING = {"rdcc_nbytes", "rdcc_nslots", "rdcc_w0", "allow_unknown_filter", "efile_prefix"}
-TUNING |= {"virtual_prefix", "dcpl", "dapl", "lcpl"}
+TUNING |= {"virtual_prefix", "dapl", "lcpl"}
 
 
 def create(group, name, shape, dtype, data, options, config):
     """Makes a dataset in a group of torchhdf5."""
     if isinstance(data, HLObject) and not isinstance(data, _dataset.Dataset):
         raise TypeError(f"no dataset can be made of {data!r}")
+    # What says it to the file: a type with a name, of which there is one for all, or else a message.
+    named = dtype._it if isinstance(dtype, HLObject) and isinstance(dtype._it, _native.Datatype) else None
     if isinstance(dtype, HLObject):
-        # A type with a name, or a dataset.
         dtype = dtype.dtype
     has_order = options.pop("track_order", None)
     has_order = bool(config.track_order if has_order is None else has_order)
@@ -65,7 +67,7 @@ def create(group, name, shape, dtype, data, options, config):
     if isinstance(data, Empty):
         _check(None, options)
         kind = Kind.of(data.dtype if dtype is None else dtype)
-        group.create_dataset(name, data=None, dtype=kind.message(), track_order=has_order)
+        group.create_dataset(name, data=None, dtype=named or kind.message(), track_order=has_order)
         return
     if isinstance(data, _dataset.Dataset):
         data = data[()]
@@ -87,7 +89,7 @@ def create(group, name, shape, dtype, data, options, config):
         is_direct = isinstance(kind, Number) and kind.is_usual and array.dtype == kind.dtype
         is_direct = is_direct and array.dtype.kind != "c" and array.ndim > 0
         value = np.ascontiguousarray(array) if is_direct else raw_of(kind, array, group.file)
-    group.create_dataset(name, shape, kind.message(), value, track_order=has_order, **options)
+    group.create_dataset(name, shape, named or kind.message(), value, track_order=has_order, **options)
 
 
 def _axes(shape):
@@ -129,6 +131,7 @@ def _options(kind, shape, options, file):
     if has_times not in (None, True, False):
         raise TypeError("track_times must be either True or False")
     found = {name: options.pop(name) for name in ("scaleoffset", "external") if options.get(name) is not None}
+    found |= {"fill_time": fill_time, "track_times": has_times}
     if found.get("scaleoffset") is not None:
         found["scaleoffset"] = _places(kind, found["scaleoffset"], checksum)
     for name in options:

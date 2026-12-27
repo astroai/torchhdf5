@@ -6,6 +6,7 @@ from collections.abc import ItemsView, KeysView, ValuesView
 
 import numpy as np
 
+from ._objects import ObjectInFile
 from ._types import Kind, check_string_dtype, check_vlen_dtype, is_list, opaque_dtype, string_dtype
 
 
@@ -39,49 +40,14 @@ class H5pyDeprecationWarning(H5pyWarning):
     """What a later version will not do any more."""
 
 
-class Identifier:
-    """What programs ask of the low-level object behind a group, a dataset or a type."""
-
-    def __init__(self, owner):
-        self._owner = owner
-
-    @property
-    def valid(self):
-        return self._owner._home.is_open
-
-    def __bool__(self):
-        return self.valid
-
-    @property
-    def id(self):
-        return self._owner._native.ref.address if self.valid else 0
-
-    @property
-    def ref(self):
-        return self._owner.ref
-
-    @property
-    def name(self):
-        return None if self._owner.name is None else self._owner.name.encode()
-
-    def __eq__(self, other):
-        return isinstance(other, Identifier) and self._owner == other._owner
-
-    def __hash__(self):
-        return hash(self._owner)
-
-    def close(self):
-        """Whatever this has kept open is closed with the file."""
-
-
 class HLObject:
     """A group, a dataset or a type with a name."""
 
     # The class of its identifiers.
-    _low = Identifier
+    _low = ObjectInFile
 
     def __init__(self, bind):
-        if not isinstance(bind, self._low):
+        if not isinstance(bind, self._low) or bind._owner is None:
             raise ValueError(f"{bind!r} is no identifier of a {type(self).__name__}")
         self._native, self._home = bind._owner._native, bind._owner._home
 
@@ -100,7 +66,7 @@ class HLObject:
 
     @property
     def id(self):
-        return self._low(self)
+        return self._low._of(self)
 
     # Some programs use it by this name.
     _id = id
@@ -252,7 +218,7 @@ def fill_objects(data, dtype):
     if is_list(dtype):
         return array_of_lists(data, dtype, np.dtype(check_vlen_dtype(dtype)))
     data = _in_memory(data)
-    if isinstance(data, np.ndarray) and data.dtype.kind == "O":
+    if isinstance(data, np.ndarray) and data.dtype.kind == "O" and dtype.kind == "O":
         # This way it gets the metadata of the dtype.
         return np.asarray(data, order="C").view(dtype)
     if dtype.kind == "S":

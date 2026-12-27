@@ -182,6 +182,10 @@ If the elements have several parts, the tensors come as a dict, and a name in th
   Gives the dataset another shape, or another length for one `axis`. New elements have the fill value. It has to have a `maxshape` that allows this.
 - **`append(data: Any) -> None`**  
   Adds rows at the end of the first axis.
+- **`read_direct_chunk(offset: Shape) -> tuple[int, bytes]`**  
+  The chunk that begins at `offset`, packed as it is in the file, and a number with a bit for each filter that it was written without. It is a `KeyError` if the file does not have it.
+- **`write_direct_chunk(offset: Shape, data: Any, filter_mask: int=0) -> None`**  
+  Writes the chunk that begins at `offset`. `data` are its bytes, which are packed already as the filters of the dataset would do it. `filter_mask` has a bit for each filter that was left out.
 - **`read_direct(dest: Any, source_sel: Any=None, dest_sel: Any=None) -> None`**  
   Reads into an array or a tensor. `source_sel` is an index for the dataset, and `dest_sel` one for `dest`.
 - **`refresh() -> None`**  

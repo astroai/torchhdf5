@@ -32,7 +32,8 @@ pub fn kind_of(dtype: &Bound<'_, PyAny>) -> PyResult<Type> {
         return Ok(dataset.get().now().kind()?);
     }
     if let Ok(named) = dtype.cast::<PyDatatype>() {
-        return kind_of_message(&named.get().named.message);
+        let named = &named.get().named;
+        return Ok(Type::Named(named.clone(), kind_of_message(&named.message)?.size()));
     }
     if let Ok(message) = dtype.cast::<PyBytes>() {
         return kind_of_message(message.as_bytes());

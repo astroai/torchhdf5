@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use super::elements::{self, Data};
 use super::out::Out;
-use super::pack::{Chunks, Packing};
+use super::pack::{Chunks, FillTime, Packing};
 use super::pen::{self, NOWHERE, Pen, Type};
 use super::{MOST_BYTES, shape_of};
 use crate::datatype::Datatype;
@@ -22,6 +22,7 @@ pub struct New {
     /// How long the axes can get, if it has chunks.
     most: Option<Vec<Option<u64>>>,
     fill: Option<Vec<u8>>,
+    fill_time: FillTime,
     storage: Storage,
     /// Something went wrong between two rows.
     is_broken: bool,
@@ -73,7 +74,7 @@ impl New {
             (Some(shape), _) if packing.is_chunked(shape, &limits) => {
                 let chunk = packing.chunk(shape, &limits, datatype.size)?;
                 let fill = packing.fill.as_deref().unwrap_or(&[]);
-                let mut chunks = Chunks::new(kind, &shape[1..], chunk, packing, fill);
+                let mut chunks = Chunks::new(kind, &shape[1..], chunk, packing, fill)?;
                 if data.is_some() {
                     chunks.add(out, &bytes, shape[0], threads)?;
                 }
@@ -89,7 +90,9 @@ impl New {
                 Storage::Flat { address, bytes: len }
             }
         };
-        Ok(Self { kind: message, datatype, shape, most, fill: packing.fill.clone(), storage, is_broken: false })
+        let Packing { fill, fill_time, .. } = packing;
+        let (fill, fill_time) = (fill.clone(), *fill_time);
+        Ok(Self { kind: message, datatype, shape, most, fill, fill_time, storage, is_broken: false })
     }
 
     /// Adds rows at its end. `path` is for messages.
@@ -124,7 +127,7 @@ impl New {
 
     /// Writes what is left, and says what its header has to say.
     pub fn messages(self, out: &mut dyn Out, threads: Option<usize>) -> Result<Vec<(u16, Vec<u8>)>> {
-        let Self { kind, datatype, shape, most, fill, storage, is_broken } = self;
+        let Self { kind, datatype, shape, most, fill, fill_time, storage, is_broken } = self;
         if is_broken {
             return Err(Error::File("a dataset is not complete, because of an earlier error".into()));
         }
@@ -132,15 +135,15 @@ impl New {
         let mut messages = vec![(kind::DATASPACE, space), (kind::DATATYPE, kind)];
         match storage {
             Storage::Flat { address, bytes } => {
-                messages.push((kind::FILL, pen::fill(fill.as_deref(), false)));
+                messages.push((kind::FILL, pen::fill(fill.as_deref(), fill_time, false)));
                 messages.push((kind::LAYOUT, pen::flat(address, bytes)));
             }
             Storage::Virtual(slot) => {
-                messages.push((kind::FILL, pen::fill(fill.as_deref(), true)));
+                messages.push((kind::FILL, pen::fill(fill.as_deref(), fill_time, true)));
                 messages.push((kind::LAYOUT, pen::parts(&slot)));
             }
             Storage::Chunked(chunks) => {
-                messages.push((kind::FILL, pen::fill(fill.as_deref(), true)));
+                messages.push((kind::FILL, pen::fill(fill.as_deref(), fill_time, true)));
                 let filters = chunks.filters();
                 let (index, shape) = chunks.finish(out, threads)?;
                 messages.push((kind::LAYOUT, pen::chunked(index, &shape, datatype.size)));
@@ -156,13 +159,15 @@ pub fn unit(bytes: u64) -> u64 {
     if bytes >= 4096 { 4096 } else { 64 }
 }
 
-/// The message about an attribute. Without a type, it is that of the data.
+/// The message about an attribute. Without a type, it is that of the data. `named` is where the type is, if it has a name in
+/// the same file.
 pub fn attribute(
     out: &mut dyn Out,
     name: &str,
     data: &Data<'_>,
     shape: &[usize],
     kind: Option<&Type>,
+    named: Option<u64>,
 ) -> Result<Vec<u8>> {
     if name.is_empty() || name.contains('\0') {
         return argument("the name of an attribute is empty, or has a zero in it");
@@ -172,10 +177,15 @@ pub fn attribute(
     let count = shape.as_ref().map_or(0, |shape| shape.iter().product::<u64>());
     let bytes = elements::encode(data, &Datatype::parse(&kind)?, count as usize, out)?;
     let space = pen::space(shape.as_deref(), None);
-    if 9 + name.len() + 1 + kind.len() + space.len() + bytes.len() > MOST_BYTES {
-        return argument(format!("the attribute {name} has more than 64 KB. Make it a dataset"));
+    let kind = named.map_or(kind, pen::named);
+    if name.len().max(kind.len()) >= MOST_BYTES {
+        return argument("the name of an attribute, or what its type says, has more than 64 KB");
     }
     // The last number says that the name is UTF-8.
-    let pen = Pen(vec![3, 0]).u16(name.len() as u16 + 1).u16(kind.len() as u16).u16(space.len() as u16).put(&[1]);
+    let pen = Pen(vec![3, named.is_some().into()])
+        .u16(name.len() as u16 + 1)
+        .u16(kind.len() as u16)
+        .u16(space.len() as u16)
+        .put(&[1]);
     Ok(pen.put(name.as_bytes()).put(&[0]).put(&kind).put(&space).put(&bytes).0)
 }

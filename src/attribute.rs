@@ -58,7 +58,7 @@ fn all(store: &Store, header: &Header) -> Result<Vec<Raw>> {
         found.push(Raw { order: message.order.into(), name: name_of(&bytes)?, message: bytes });
     }
     if let Some(info) = header.find(kind::ATTRIBUTE_INFO) {
-        for (order, message) in in_heap(store, info.data())? {
+        for InHeap { order, message, .. } in in_heap(store, info.data())? {
             found.push(Raw { order, name: name_of(&message)?, message });
         }
     }
@@ -70,8 +70,16 @@ fn all(store: &Store, header: &Header) -> Result<Vec<Raw>> {
     Ok(found)
 }
 
-/// The messages of the attributes that are in a heap, with their order. `info` is the message that says where that is.
-pub fn in_heap(store: &Store, info: &[u8]) -> Result<Vec<(u32, Vec<u8>)>> {
+/// An attribute that is in a heap.
+pub struct InHeap {
+    pub order: u32,
+    pub message: Vec<u8>,
+    /// Its address, if it is a piece of the file on its own.
+    pub place: Option<u64>,
+}
+
+/// The attributes that are in a heap. `info` is the message that says where that is.
+pub fn in_heap(store: &Store, info: &[u8]) -> Result<Vec<InHeap>> {
     let mut found = vec![];
     let mut cursor = Cursor::new(info);
     let (version, flags) = (cursor.u8()?, cursor.u8()?);
@@ -84,12 +92,31 @@ pub fn in_heap(store: &Store, info: &[u8]) -> Result<Vec<(u32, Vec<u8>)>> {
         Tree::open(store, names)?.search(&mut All(|record: &[u8]| {
             let mut cursor = Cursor::new(record);
             let (id, flags, order) = (cursor.take(8)?, cursor.u8()?, cursor.u32()?);
-            let message = if flags & 2 != 0 { in_shared_heap(store, id, kind::ATTRIBUTE)? } else { heap.get(id)? };
-            found.push((order, message));
+            let (message, place) = match flags & 2 {
+                0 => (heap.get(id)?, heap.place_of(id)?),
+                _ => (in_shared_heap(store, id, kind::ATTRIBUTE)?, None),
+            };
+            found.push(InHeap { order, message, place });
             Ok(())
         }))?;
     }
     Ok(found)
+}
+
+/// Where the heap and its trees are in the file, without its blocks and without the attributes that are pieces on their own.
+pub fn places(store: &Store, info: &[u8]) -> Result<Vec<(u64, u64)>> {
+    let mut cursor = Cursor::new(info);
+    cursor.skip(1)?;
+    let flags = cursor.u8()?;
+    cursor.skip(if flags & 1 != 0 { 2 } else { 0 })?;
+    let Some(heap) = cursor.address(store.sizes)? else { return Ok(vec![]) };
+    let mut places = FractalHeap::open(store, heap)?.places()?;
+    for _ in 0..1 + (flags >> 1 & 1) {
+        if let Some(tree) = cursor.address(store.sizes)? {
+            places.extend(Tree::open(store, tree)?.places()?);
+        }
+    }
+    Ok(places)
 }
 
 struct Head {
@@ -118,6 +145,13 @@ pub fn name_of(message: &[u8]) -> Result<Vec<u8>> {
         return damaged("an attribute ends too early");
     };
     Ok(name.split(|&byte| byte == 0).next().unwrap_or(&[]).to_vec())
+}
+
+/// Where the type of an attribute is, if that has a name.
+pub fn named_type(store: &Store, message: &[u8]) -> Option<u64> {
+    let head = head(message).ok().filter(|head| head.flags & 1 != 0)?;
+    let start = head.start + if head.version == 1 { head.lengths[0].next_multiple_of(8) } else { head.lengths[0] };
+    crate::object::place_of_shared(store, message.get(start..start + head.lengths[1])?).ok()?
 }
 
 /// The messages of all attributes, with their order. If the object does not know that, they come by name.

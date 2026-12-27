@@ -2,6 +2,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -124,7 +125,26 @@ impl Hash for NamedType {
     }
 }
 
+impl fmt::Debug for NamedType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "NamedType({:#x})", self.address)
+    }
+}
+
+impl PartialEq for NamedType {
+    fn eq(&self, other: &Self) -> bool {
+        self.address == other.address && Arc::ptr_eq(&self.file, &other.file)
+    }
+}
+
+impl Eq for NamedType {}
+
 impl NamedType {
+    /// Where it is in this file, or None if it is in another one.
+    pub(crate) fn address_in(&self, file: &Arc<File>) -> Result<Option<u64>> {
+        Arc::ptr_eq(&self.file, file).then(|| self.attributes().address_now()).transpose()
+    }
+
     pub fn attributes(&self) -> Attributes {
         let NamedType { file, address, version, way, .. } = self.clone();
         Attributes { file, address, version, way }

@@ -136,11 +136,23 @@ pub fn load(
 
 /// All chunks that a dataset has: where each of them begins, and where it is in the file.
 pub fn entries(store: &Store, chunks: &Chunks, bytes: usize, pipeline: &Pipeline, shape: &[u64]) -> Result<Vec<Entry>> {
-    let axes: Vec<Vec<u64>> =
+    let axes: Vec<_> =
         shape.iter().zip(&chunks.shape).map(|(length, chunk)| (0..length.div_ceil(*chunk)).collect()).collect();
+    entries_at(store, chunks, bytes, pipeline, shape, &axes)
+}
+
+/// The same for some chunks: their numbers along each axis.
+pub fn entries_at(
+    store: &Store,
+    chunks: &Chunks,
+    bytes: usize,
+    pipeline: &Pipeline,
+    shape: &[u64],
+    axes: &[Vec<u64>],
+) -> Result<Vec<Entry>> {
     let mut found = vec![];
     let is_filtered = !pipeline.is_empty();
-    index::find(store, chunks, bytes as u64, is_filtered, &Cells { axes: &axes }, &mut |i, place| {
+    index::find(store, chunks, bytes as u64, is_filtered, &Cells { axes }, &mut |i, place| {
         found.push((i, place));
     })?;
     // All filters as a mask, for a chunk without any.
@@ -148,7 +160,7 @@ pub fn entries(store: &Store, chunks: &Chunks, bytes: usize, pipeline: &Pipeline
     let entry = |(mut number, place): (usize, index::Place)| {
         let mut start = vec![0; axes.len()];
         for axis in (0..axes.len()).rev() {
-            start[axis] = (number % axes[axis].len()) as u64 * chunks.shape[axis];
+            start[axis] = axes[axis][number % axes[axis].len()] * chunks.shape[axis];
             number /= axes[axis].len();
         }
         let is_edge =
@@ -231,17 +243,47 @@ impl Hand<'_> {
             }
             Layout::Contiguous(address) => self.flat(about, *address, elements),
             Layout::Chunked(chunks) => {
-                let mut tray = match self.state.trays.remove(&about.address) {
-                    Some(tray) => tray,
-                    None => Tray { form: Form::new(about, chunks)?, waiting: BTreeMap::new(), placed: BTreeMap::new() },
-                };
-                let done = self.chunked(about, chunks, &mut tray, elements);
-                self.state.trays.insert(about.address, tray);
-                done?;
+                self.with_tray(about, chunks, |hand, tray| hand.chunked(about, chunks, tray, elements))?;
                 self.make_room()
             }
             Layout::Virtual(_) => unsupported("a virtual dataset has no elements of its own"),
         }
+    }
+
+    /// Does something with the chunks of a dataset that are not in the file yet.
+    fn with_tray(
+        &mut self,
+        about: &About,
+        chunks: &Chunks,
+        work: impl FnOnce(&mut Self, &mut Tray) -> Result<()>,
+    ) -> Result<()> {
+        let mut tray = match self.state.trays.remove(&about.address) {
+            Some(tray) => tray,
+            None => Tray { form: Form::new(about, chunks)?, waiting: BTreeMap::new(), placed: BTreeMap::new() },
+        };
+        let done = work(self, &mut tray);
+        self.state.trays.insert(about.address, tray);
+        done
+    }
+
+    /// Writes the chunk that begins at `start` as somebody else has packed it.
+    pub fn write_packed(&mut self, about: &About, start: &[u64], chunk: Packed) -> Result<()> {
+        let chunks = about.chunk_at(start)?;
+        let cell = start.iter().zip(&chunks.shape).map(|(start, chunk)| start / chunk).collect();
+        self.reach()?;
+        self.with_tray(about, chunks, |hand, tray| {
+            let (len, bytes, pipeline) = (chunk.bytes().len() as u64, tray.form.bytes as u64, &tray.form.pipeline);
+            if u32::try_from(len).is_err() {
+                return argument("a chunk has less than 4 GiB");
+            }
+            if !pipeline.is_used(chunk.mask) && len != bytes {
+                return argument(format!("the chunk has {bytes} bytes, and got {len}"));
+            }
+            if pipeline.fits(len, chunk.mask, bytes).is_err() {
+                return argument(format!("{len} bytes cannot become the {bytes} that the chunk has"));
+            }
+            hand.place(tray, vec![cell], &[chunk])
+        })
     }
 
     /// Writes to a dataset in one piece.
@@ -601,7 +643,7 @@ impl Hand<'_> {
             return argument(format!("the dataset has {} axes, and {shape:?} has {}", old.len(), shape.len()));
         }
         let mut draft = Draft::read(self.store, about.address)?;
-        let (mut space, chunks) = self.chunks_of(&draft, about.datatype.size)?;
+        let (mut space, _) = self.chunks_of(&draft, about.datatype.size)?;
         for (axis, (length, most)) in shape.iter().zip(&space.most).enumerate() {
             if let Some(most) = most.filter(|most| length > most) {
                 return argument(format!("axis {axis} of the dataset cannot get longer than {most}"));
@@ -619,11 +661,11 @@ impl Hand<'_> {
         space.check(about.datatype.size as u64)?;
         draft.set_shape(&space);
         self.put(draft)?;
-        if is_shorter { self.cut(about, &chunks, &old, shape) } else { Ok(()) }
+        if is_shorter { self.cut(about, &old, shape) } else { Ok(()) }
     }
 
     /// Takes the chunks out of a dataset that are outside of its new shape, and the elements of others that are.
-    fn cut(&mut self, about: &About, _: &Chunks, old: &[u64], shape: &[u64]) -> Result<()> {
+    fn cut(&mut self, about: &About, old: &[u64], shape: &[u64]) -> Result<()> {
         let draft = Draft::read(self.store, about.address)?;
         let (_, chunks) = self.chunks_of(&draft, about.datatype.size)?;
         let form = Form::new(about, &chunks)?;

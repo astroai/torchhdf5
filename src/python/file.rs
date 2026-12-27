@@ -165,7 +165,7 @@ impl Mode {
             if is_new {
                 File::create(&path, &new, options, threads)
             } else {
-                File::open_to_change(&path, options, threads)
+                File::open_or_start(&path, &new, options, threads)
             }
         };
         Ok(source.py().detach(open)?)

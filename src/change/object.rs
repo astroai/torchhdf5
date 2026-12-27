@@ -1,5 +1,7 @@
 //! What a program can do to a file, its groups, datasets and attributes.
 
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
@@ -8,7 +10,7 @@ use bolide_base::lock::Lock;
 use super::data::Elements;
 use super::header::{Draft, Line};
 use super::{Changes, Hand, Live};
-use crate::attribute;
+use crate::attribute::{self, InHeap};
 use crate::columns::Column;
 use crate::dataset::Dataset;
 use crate::datatype::Datatype;
@@ -20,10 +22,8 @@ use crate::request::{Axis, Request};
 use crate::store::{Place, Store};
 use crate::write::dataset::New;
 use crate::write::elements::{self, Data};
-use crate::write::out::Out;
 use crate::write::pack::Packing;
 use crate::write::pen::{self, NOWHERE, Pen};
-use crate::write::sink::Sink;
 use crate::write::{Type, check, check_axes, names, shape_of};
 
 /// A new header has room for so many more bytes, which is enough for some attributes.
@@ -55,7 +55,7 @@ impl Order {
 /// What a new file is like.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NewFile {
-    /// Whether a file with the same name goes away.
+    /// Whether it takes the place of what is in a file with the same name.
     pub replace: bool,
     /// The order of what is in its first group.
     pub order: Order,
@@ -66,8 +66,25 @@ pub struct NewFile {
 /// The files that this process changes.
 static OPEN: Lock<Vec<Weak<File>>> = Lock::new(vec![]);
 
+impl NewFile {
+    fn check(&self) -> Result<()> {
+        if self.user_block != 0 && (self.user_block < 512 || !self.user_block.is_power_of_two()) {
+            return argument("the bytes in front of a file are 512 or more, and a power of 2");
+        }
+        Ok(())
+    }
+
+    /// Makes an HDF5 file without anything in it.
+    fn start(&self, disk: &fs::File, path: &Path) -> Result<()> {
+        let bytes = [vec![0; self.user_block as usize], empty(self.order, self.user_block)].concat();
+        let done = disk.set_len(0).and_then(|()| super::write_all_at(disk, &bytes, 0));
+        done.map_err(|error| Error::io(path, &error))
+    }
+}
+
 impl File {
-    /// Makes an empty file, and opens it to change it.
+    /// Makes an empty file, and opens it to change it. If there is one with the same name, that gets empty, so that all who
+    /// have it open, and all of its names, have the new one too.
     pub fn create(
         path: impl AsRef<Path>,
         new: &NewFile,
@@ -75,27 +92,35 @@ impl File {
         threads: Option<usize>,
     ) -> Result<Arc<File>> {
         let path = path.as_ref();
-        let &NewFile { replace, order, user_block } = new;
-        if user_block != 0 && (user_block < 512 || !user_block.is_power_of_two()) {
-            return argument("the bytes in front of a file are 512 or more, and a power of 2");
-        }
-        if replace && path.is_file() {
-            // Nobody may be changing it.
-            super::open(path)?;
-        }
-        let mut sink = Sink::create(path, replace)?;
-        let bytes = [vec![0; user_block as usize], empty(order, user_block)].concat();
-        let at = sink.aligned(bytes.len() as u64, 1);
-        sink.write_at(&bytes, at)?;
-        sink.finish()?;
-        Self::open_to_change(path, options, threads)
+        new.check()?;
+        let disk = super::open(path, OpenOptions::new().create(new.replace).create_new(!new.replace))?;
+        new.start(&disk, path)?;
+        Self::change(disk, path, options, threads)
     }
 
     /// Opens a file that is there, to read and to change it. No other program can do so meanwhile. `threads` is how many
     /// of them pack chunks, and all processors if there is no number.
     pub fn open_to_change(path: impl AsRef<Path>, options: Options, threads: Option<usize>) -> Result<Arc<File>> {
+        Self::open_or_start(path, &NewFile::default(), options, threads)
+    }
+
+    /// The same, but says what a file without a single byte becomes.
+    pub fn open_or_start(
+        path: impl AsRef<Path>,
+        new: &NewFile,
+        options: Options,
+        threads: Option<usize>,
+    ) -> Result<Arc<File>> {
         let path = path.as_ref();
-        let disk = super::open(path)?;
+        let disk = super::open(path, &mut OpenOptions::new())?;
+        if disk.metadata().is_ok_and(|about| about.is_file() && about.len() == 0) {
+            new.check()?;
+            new.start(&disk, path)?;
+        }
+        Self::change(disk, path, options, threads)
+    }
+
+    fn change(disk: Arc<fs::File>, path: &Path, options: Options, threads: Option<usize>) -> Result<Arc<File>> {
         let place = Place::Near(Arc::new(Live(disk.clone())));
         let change = |store: &mut Store| {
             let changes = Changes::open(store, disk.clone(), path.to_path_buf(), threads)?;
@@ -225,9 +250,18 @@ impl Group {
                 (None, None) => return argument("a dataset without elements needs a type"),
             };
             let threads = hand.state.threads;
+            let named = named_in(&self.file, Some(&kind))?;
             let new = New::store(hand, &kind, shape, data.as_ref(), packing, threads)?;
             let lines = new.messages(hand, threads)?.into_iter().map(|(kind, data)| Line::new(kind, data));
-            let address = hand.new_header(&lines.collect::<Vec<_>>(), !packing.forgets_order, SPARE)?;
+            let mut lines: Vec<_> = lines.collect();
+            if let Some(address) = named {
+                // One more object needs the type.
+                hand.count_names(address, 1)?;
+                lines.iter_mut().filter(|line| line.kind == kind::DATATYPE).for_each(|line| {
+                    (line.flags, line.data) = (2, pen::named(address));
+                });
+            }
+            let address = hand.new_header(&lines, !packing.forgets_order, packing.time, SPARE)?;
             hand.insert(&way, Target::Object(address))
         })?;
         match self.get(path)? {
@@ -242,7 +276,7 @@ impl Group {
         Datatype::parse(&message)?;
         self.file.store.change(|hand| {
             let way = self.way(path)?;
-            let address = hand.new_header(&[Line::new(kind::DATATYPE, message)], order.attributes, SPARE)?;
+            let address = hand.new_header(&[Line::new(kind::DATATYPE, message)], order.attributes, None, SPARE)?;
             hand.insert(&way, Target::Object(address))
         })?;
         match self.get(path)? {
@@ -320,6 +354,11 @@ impl Group {
     }
 }
 
+/// Where a type is in this file, if it has a name there.
+fn named_in(file: &Arc<File>, kind: Option<&Type>) -> Result<Option<u64>> {
+    if let Some(Type::Named(named, _)) = kind { named.address_in(file) } else { Ok(None) }
+}
+
 /// The last name of a path.
 fn name_at(path: &str) -> &str {
     path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
@@ -391,19 +430,28 @@ impl Attributes {
         shape: &[usize],
         kind: Option<&Type>,
     ) -> Result<()> {
-        let message = crate::write::dataset::attribute(hand, name, data, shape, kind)?;
+        let named = named_in(&self.file, kind)?;
+        let message = crate::write::dataset::attribute(hand, name, data, shape, kind, named)?;
+        if let Some(address) = named {
+            hand.count_names(address, 1)?;
+        }
         let mut draft = self.draft(hand)?;
         let at = position(hand.store, &draft, name)?;
         hand.list_attributes(&mut draft)?;
         let at = if at.is_none() { position(hand.store, &draft, name)? } else { at };
+        let old = at.and_then(|at| draft.lines[at].named_type(hand.store));
         match at {
-            Some(at) => (draft.lines[at].data, draft.lines[at].flags) = (message, 0),
+            Some(at) => {
+                let line = &mut draft.lines[at];
+                (line.data, line.flags, line.place) = (message, 0, None);
+            }
             None => {
                 let order = draft.next_attribute()?;
                 draft.lines.push(Line { order, ..Line::new(kind::ATTRIBUTE, message) });
             }
         }
-        hand.put(draft)
+        hand.put(draft)?;
+        old.map_or(Ok(()), |address| hand.lose_name(address))
     }
 
     pub fn remove(&self, name: &str) -> Result<()> {
@@ -416,8 +464,9 @@ impl Attributes {
         let Some(at) = position(hand.store, &draft, name)? else {
             return argument(format!("there is no attribute {name}"));
         };
-        draft.lines.remove(at);
-        hand.put(draft)
+        let old = draft.lines.remove(at).named_type(hand.store);
+        hand.put(draft)?;
+        old.map_or(Ok(()), |address| hand.lose_name(address))
     }
 
     fn draft(&self, hand: &Hand<'_>) -> Result<Draft> {
@@ -481,27 +530,38 @@ impl Hand<'_> {
         self.put(draft)
     }
 
-    /// Says that an object has one name less. If it was the last one, others can have its room.
+    /// Says that an object has one name less. If it was the last one, others can have its room, and what it leads to has one
+    /// name less too.
     fn lose_name(&mut self, object: u64) -> Result<()> {
-        let mut draft = Draft::read(self.store, object)?;
-        if draft.names > 1 {
-            draft.names -= 1;
-            return self.put(draft);
-        }
-        // What cannot be read just stays where it is.
-        if draft.find(kind::LAYOUT).is_some() {
-            _ = self.leave_dataset(&draft, object);
-        } else if draft.find(kind::DATATYPE).is_none() {
-            let links = Header::read(self.store, object).and_then(|header| link::links(self.store, &header));
-            self.leave_header(&draft, object);
-            for link in links.unwrap_or_default() {
-                if let Target::Object(address) = link.target {
-                    self.lose_name(address)?;
-                }
+        let (mut losers, mut gone) = (vec![object], HashSet::new());
+        while let Some(object) = losers.pop() {
+            // Only in a damaged file does something lead to an object that has no name any more.
+            if gone.contains(&object) {
+                continue;
             }
-            return Ok(());
+            let mut draft = Draft::read(self.store, object)?;
+            if draft.names > 1 {
+                draft.names -= 1;
+                self.put(draft)?;
+                continue;
+            }
+            gone.insert(object);
+            if self.list_attributes(&mut draft).is_ok() {
+                draft.left.iter().for_each(|&(address, bytes)| self.leave(address, bytes));
+            }
+            losers.extend(draft.lines.iter().filter_map(|line| line.named_type(self.store)));
+            // What cannot be read just stays where it is.
+            if draft.find(kind::LAYOUT).is_some() {
+                _ = self.leave_dataset(&draft, object);
+            } else if draft.find(kind::DATATYPE).is_none() {
+                let links = Header::read(self.store, object).and_then(|header| link::links(self.store, &header));
+                losers.extend(links.unwrap_or_default().iter().filter_map(|link| match link.target {
+                    Target::Object(address) => Some(address),
+                    _ => None,
+                }));
+            }
+            self.leave_header(&draft, object);
         }
-        self.leave_header(&draft, object);
         Ok(())
     }
 
@@ -513,7 +573,7 @@ impl Hand<'_> {
     }
 
     /// Makes messages of attributes that are in a heap.
-    fn list_attributes(&mut self, draft: &mut Draft) -> Result<()> {
+    pub(super) fn list_attributes(&mut self, draft: &mut Draft) -> Result<()> {
         let Some(info) = draft.lines.iter_mut().find(|line| line.kind == kind::ATTRIBUTE_INFO) else { return Ok(()) };
         let start = if info.data.get(1).is_some_and(|flags| flags & 1 != 0) { 4 } else { 2 };
         let addresses = info.data.get(start..).unwrap_or(&[]);
@@ -521,15 +581,12 @@ impl Hand<'_> {
             return Ok(());
         }
         let found = attribute::in_heap(self.store, &info.data)?;
-        // The heap and its trees stay in the file as bytes that nobody uses.
+        // If the heap has blocks, they stay in the file as bytes that nobody uses.
+        draft.left.extend(attribute::places(self.store, &info.data)?);
         info.data[start..].fill(0xff);
-        for (order, message) in found {
-            if message.len() > usize::from(u16::MAX) {
-                return Err(Error::Unsupported(
-                    "an attribute has more than 64 KB, so its object cannot change yet".into(),
-                ));
-            }
-            draft.lines.push(Line { order: order as u16, ..Line::new(kind::ATTRIBUTE, message) });
+        for InHeap { order, message, place } in found {
+            draft.left.extend(place.map(|place| (place, message.len() as u64)));
+            draft.lines.push(Line { order: order as u16, place, ..Line::new(kind::ATTRIBUTE, message) });
         }
         Ok(())
     }

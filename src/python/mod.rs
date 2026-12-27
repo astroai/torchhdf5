@@ -33,7 +33,7 @@ use bolide_base::{recent, steady};
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyFileExistsError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{IntoPyDict, PyBytes, PyDict, PyIterator, PyList, PySlice, PyString, PyTuple};
+use pyo3::types::{IntoPyDict, PyBytes, PyDict, PyIterator, PyList, PyMemoryView, PySlice, PyString, PyTuple};
 
 use crate::columns::{Column, Item};
 use crate::error::Error;
@@ -101,6 +101,8 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(raw::_elsewhere, module)?)?;
     module.add_function(wrap_pyfunction!(raw::_name_type, module)?)?;
     module.add_function(wrap_pyfunction!(raw::_stored, module)?)?;
+    module.add_function(wrap_pyfunction!(raw::_describe, module)?)?;
+    module.add_function(wrap_pyfunction!(raw::_named_type, module)?)?;
     let flush = wrap_pyfunction!(_flush_all, module)?;
     let py = module.py();
     py.import("atexit")?.call_method1("register", (&flush,))?;

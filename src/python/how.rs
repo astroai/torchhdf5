@@ -5,7 +5,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList};
 
 use super::value::{Value, known_kind};
-use crate::{Codec, Error, Packing, Split, Type};
+use crate::datatype::Class;
+use crate::{Codec, Datatype, Error, FillTime, Packing, Split, Type};
 
 /// How somebody wants a dataset to be stored.
 #[derive(Default)]
@@ -20,6 +21,16 @@ pub struct How<'py> {
     pub most: Option<Vec<Option<usize>>>,
     pub fill: Option<Bound<'py, PyAny>>,
     pub forgets_order: bool,
+    pub more: More,
+}
+
+/// What h5py has for new datasets apart from what everybody needs.
+#[derive(Clone, Copy, Default)]
+pub struct More {
+    fill_time: FillTime,
+    time: Option<u32>,
+    /// How many places of floats stay, or how many bits whole numbers get. None stands for True.
+    scale: Option<Option<i32>>,
 }
 
 impl How<'_> {
@@ -43,8 +54,14 @@ impl How<'_> {
             None => None,
         };
         let most = self.most.as_ref().map(|most| most.iter().map(|most| most.map(|most| most as u64)).collect());
-        let How { codec, shuffle, checksum, forgets_order, .. } = *self;
-        Ok(Packing { codec, split, shuffle, checksum, most, kind: Some(kind), fill, parts: None, forgets_order })
+        let How { codec, shuffle, checksum, forgets_order, more: More { fill_time, time, scale }, .. } = *self;
+        let is_float = matches!(Datatype::parse(&kind.message())?.class, Class::Float(_));
+        if is_float && scale == Some(None) {
+            return Err(PyValueError::new_err("scaleoffset for floats is the number of decimal places that stay"));
+        }
+        let scale = scale.map(|scale| scale.unwrap_or(0));
+        let (kind, parts) = (Some(kind), None);
+        Ok(Packing { codec, split, shuffle, scale, checksum, most, kind, fill, parts, forgets_order, fill_time, time })
     }
 }
 
@@ -194,15 +211,35 @@ pub fn codec_of_h5py(name: Option<&Bound<'_, PyAny>>, more: Option<&Bound<'_, Py
     }
 }
 
-/// Whether what h5py also takes for a new dataset can be left out here.
-pub fn check_h5py(options: &Bound<'_, PyDict>) -> PyResult<()> {
-    const TUNING: [&str; 6] =
-        ["track_times", "fill_time", "rdcc_nbytes", "rdcc_nslots", "rdcc_w0", "allow_unknown_filter"];
-    for (name, value) in options {
+/// What h5py also takes for a new dataset. Some of it changes nothing here.
+pub fn more_of_h5py(options: Option<&Bound<'_, PyDict>>) -> PyResult<More> {
+    const TUNING: [&str; 4] = ["rdcc_nbytes", "rdcc_nslots", "rdcc_w0", "allow_unknown_filter"];
+    let More { mut fill_time, mut time, mut scale } = More::default();
+    for (name, value) in options.into_iter().flatten() {
         let name: String = name.extract()?;
         match &name[..] {
+            "track_times" => {
+                if value.extract::<Option<bool>>()? == Some(true) {
+                    let now = std::time::UNIX_EPOCH.elapsed();
+                    time = now.ok().and_then(|now| now.as_secs().try_into().ok());
+                }
+            }
+            "fill_time" => {
+                fill_time = match value.extract::<Option<String>>()?.as_deref() {
+                    None | Some("ifset") => FillTime::IfThere,
+                    Some("alloc") => FillTime::Always,
+                    Some("never") => FillTime::Never,
+                    Some(_) => return Err(PyValueError::new_err("fill_time is \"alloc\", \"never\" or \"ifset\"")),
+                }
+            }
+            "scaleoffset" => {
+                scale = match value.cast::<PyBool>() {
+                    Ok(value) => value.is_true().then_some(None),
+                    Err(_) => value.extract::<Option<i32>>()?.map(Some),
+                }
+            }
             name if TUNING.contains(&name) => {}
-            "scaleoffset" | "external" | "efile_prefix" | "virtual_prefix" | "dcpl" | "dapl" | "lcpl" | "dcpl_id" => {
+            "external" | "efile_prefix" | "virtual_prefix" | "dcpl" | "dapl" | "lcpl" | "dcpl_id" => {
                 if !value.is_none() {
                     return Err(Error::Unsupported(format!("{name} for new datasets")).into());
                 }
@@ -210,5 +247,5 @@ pub fn check_h5py(options: &Bound<'_, PyDict>) -> PyResult<()> {
             _ => return Err(PyTypeError::new_err(format!("a dataset has no argument {name:?}"))),
         }
     }
-    Ok(())
+    Ok(More { fill_time, time, scale })
 }

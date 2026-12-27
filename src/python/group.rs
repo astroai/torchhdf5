@@ -246,7 +246,7 @@ impl PyGroup {
         track_order: Option<bool>,
         options: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
-        options.map_or(Ok(()), how::check_h5py)?;
+        let more = how::more_of_h5py(options)?;
         let how = How {
             codec: how::codec_of_h5py(compression, compression_opts)?,
             chunks,
@@ -257,6 +257,7 @@ impl PyGroup {
             most: maxshape.map(|most| axes(&most)).transpose()?,
             fill: fillvalue,
             forgets_order: track_order == Some(false),
+            more,
         };
         self.make(py, name, data, shape.map(|shape| axes(&shape)).transpose()?, &how, attrs)?;
         self.item(py, name)

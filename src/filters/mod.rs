@@ -4,7 +4,7 @@ mod apply;
 mod bits;
 mod blocks;
 mod lossy;
-mod scaleoffset;
+pub mod scaleoffset;
 mod szip;
 
 use std::ops::Range;
@@ -194,6 +194,11 @@ impl Pipeline {
             }
         }
         if len > most.saturating_add(4096) { damaged("a chunk would be larger than its filters allow") } else { Ok(()) }
+    }
+
+    /// Whether some filter is left for a chunk with this mask.
+    pub fn is_used(&self, mask: u32) -> bool {
+        self.used(mask).next().is_some()
     }
 
     fn used(&self, mask: u32) -> impl Iterator<Item = &Filter> {

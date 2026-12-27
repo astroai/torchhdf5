@@ -167,7 +167,7 @@ impl<'a> Copier<'a> {
         let has = |kind| header.find(kind).is_some();
         let new = if has(kind::LAYOUT) {
             late.extend(self.dataset(hand, address, &header, &mut lines)?);
-            hand.new_header(&lines, header.has_attribute_order, SPARE)?
+            hand.new_header(&lines, header.has_attribute_order, header.time(), SPARE)?
         } else if [kind::SYMBOL_TABLE, kind::LINK_INFO, kind::LINK, kind::GROUP_INFO].into_iter().any(has) {
             let links = if self.how.is_shallow && level > 0 { vec![] } else { link::links(store, &header)? };
             self.open.insert(address);
@@ -186,7 +186,7 @@ impl<'a> Copier<'a> {
             self.loops.extend(loops.into_iter().map(|(name, original)| (new, name, original)));
             new
         } else if has(kind::DATATYPE) {
-            hand.new_header(&lines, header.has_attribute_order, SPARE)?
+            hand.new_header(&lines, header.has_attribute_order, header.time(), SPARE)?
         } else {
             return unsupported("this object is neither a group nor a dataset");
         };
@@ -509,6 +509,7 @@ impl<'a> Copier<'a> {
             if line.kind == kind::LAYOUT {
                 draft.set(line.kind, line.data)
             } else {
+                hand.list_attributes(&mut draft)?;
                 draft.lines.push(line)
             }
             hand.put(draft)?;

@@ -2,6 +2,7 @@
 
 import errno
 import io
+import itertools
 import os
 import tempfile
 from collections import defaultdict
@@ -12,9 +13,11 @@ from weakref import WeakSet, WeakValueDictionary
 import torchhdf5
 
 from .. import _native
-from ._base import Identifier, text_of
-from ._groups import Group, GroupIdentifier
+from ._base import text_of
+from ._groups import Group
+from ._objects import ObjectInFile
 from ._types import NAMES
+from .h5f import FileID
 
 
 class H5PYConfig:
@@ -53,6 +56,7 @@ def _pair(what, names):
 
 
 _config = H5PYConfig()
+_numbers = itertools.count(1)
 
 
 def get_config():
@@ -71,7 +75,7 @@ class Shared:
         # What it was opened with.
         self.notes = {}
         # An object that gets the bytes in the end, and the file that has them until then.
-        self.back = self.temporary = None
+        self.back = self.temporary = self._descriptor = None
         place = None if path is None else _place(path)
         if place is not None:
             self.everywhere[place].add(self)
@@ -86,6 +90,12 @@ class Shared:
         self.native.flush()
         self._give_back()
 
+    def descriptor(self, path):
+        """The number that the system has for the file, which stays open for that."""
+        if self._descriptor is None:
+            self._descriptor = os.open(path, os.O_RDONLY)
+        return self._descriptor
+
     def leave(self):
         with self.lock:
             self.users -= 1
@@ -95,6 +105,9 @@ class Shared:
             self.native.close()
             self._give_back()
         finally:
+            if self._descriptor is not None:
+                os.close(self._descriptor)
+                self._descriptor = None
             self.back, temporary = None, self.temporary
             if temporary is not None:
                 temporary.close()
@@ -132,6 +145,8 @@ class Home:
         self.shared, self.native = shared, shared.native
         self.filename, self.driver = filename, driver
         self.is_open = True
+        # Every file that is open has another number.
+        self.number = next(_numbers)
         # Files to which this one leads.
         self._others = WeakValueDictionary()
         with shared.lock:
@@ -142,9 +157,15 @@ class Home:
         if self.native.mode == "r+" and self.shared.notes["swmr"] and (mode == "r" or swmr is False):
             raise ValueError("a file that others read while it is written opens other files in the same way")
         mode = mode or self.native.mode
+        locking = self.shared.notes["locking"] if locking is None else locking
         home = self._others.get((filename, mode))
         if home is None or not home.is_open:
-            file = File(filename, mode, swmr=bool(self.shared.notes["swmr"] if swmr is None else swmr) and mode == "r")
+            file = File(
+                filename,
+                mode,
+                swmr=bool(self.shared.notes["swmr"] if swmr is None else swmr) and mode == "r",
+                locking=locking,
+            )
             home = self._others[(filename, mode)] = file._home
         return home
 
@@ -154,14 +175,6 @@ class Home:
             self.shared.leave()
 
     __del__ = close
-
-
-class FileIdentifier(GroupIdentifier):
-    """What programs ask of the low-level object behind a file."""
-
-    @property
-    def name(self):
-        return os.fsencode(self._owner.filename)
 
 
 class File(Group):
@@ -194,7 +207,7 @@ class File(Group):
         track_times=False,
         **kwds,
     ):
-        if isinstance(name, Identifier):
+        if isinstance(name, ObjectInFile):
             self._native, self._home = name._owner._native.file, name._owner._home
             return
         mode = {"w-": "x", None: "r"}.get(mode, mode)
@@ -218,7 +231,8 @@ class File(Group):
         def open_it(source, mode):
             # What is missing in a virtual dataset has the fill value, as in h5py.
             choices = {"swmr": swmr, "other_files": "anywhere", "fill_missing": True}
-            return torchhdf5.File(source, mode, "numpy", **choices, **new)
+            is_empty = mode in ("a", "r+") and os.path.exists(source) and os.path.getsize(source) == 0
+            return torchhdf5.File(source, mode, "numpy", **choices, **({"track_order": False} if is_empty else new))
 
         with Shared.lock:
             if is_object and mode == "r":
@@ -232,7 +246,11 @@ class File(Group):
             self._home = Home(shared, shown, driver or ("fileobj" if is_object else "sec2"))
         for key, value in {"libver": _versions(libver), "swmr": swmr, "locking": locking}.items():
             shared.notes.setdefault(key, value)
-        shared.notes.setdefault("meta_block_size", 2048 if meta_block_size is None else meta_block_size)
+        cache = tuple(usual if own is None else own for own, usual in zip((rdcc_nslots, rdcc_nbytes, rdcc_w0), CACHE))
+        access = {"cache": (0, *cache), "file_locking": LOCKING[locking]}
+        access["alignment"] = alignment_threshold, alignment_interval
+        access["meta_block_size"] = 2048 if meta_block_size is None else meta_block_size
+        shared.notes.setdefault("access", access)
         if userblock_size and self.userblock_size != userblock_size:
             self.close()
             raise ValueError(f"Requested userblock size ({userblock_size}) does not match that of the file")
@@ -242,7 +260,7 @@ class File(Group):
         """A file that is only in memory. `file_image` are the bytes of one."""
         return cls(io.BytesIO(file_image or b""), kwargs.pop("mode", "r+" if file_image else "w"), **kwargs)
 
-    _low = FileIdentifier
+    _low = FileID
 
     @property
     def filename(self):
@@ -271,7 +289,7 @@ class File(Group):
 
     @property
     def meta_block_size(self):
-        return self._home.shared.notes["meta_block_size"]
+        return self._home.shared.notes["access"]["meta_block_size"]
 
     @property
     def swmr_mode(self):
@@ -313,6 +331,13 @@ class File(Group):
         if not self:
             return "<Closed HDF5 file>"
         return f'<HDF5 file "{os.path.basename(self.filename)}" (mode {self.mode})>'
+
+
+# How many chunks the HDF5 library would keep for each dataset, how many bytes, and which of them go first.
+CACHE = (8191, 1 << 23, 0.75)
+# Whether a file is locked, and whether it is fine if the system cannot do that.
+LOCKING = {None: (True, True), "best-effort": (True, True)}
+LOCKING |= {True: (True, False), "true": (True, False), False: (False, False), "false": (False, False)}
 
 
 def _on_disk(path, mode, locking, open_it):

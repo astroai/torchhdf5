@@ -51,21 +51,20 @@ class LowModule(ModuleType):
         return Low(f"{self.__name__}.{name}")
 
 
-for name in ("h5a", "h5d", "h5ds", "h5f", "h5fd", "h5g", "h5i", "h5o", "h5p", "h5pl", "h5z", "_errors", "_proxy"):
+for name, known in h5py._MODULES.items():
+    if name not in ("version", "_hl") and not name.startswith("_hl."):
+        known.__class__ = LowModule
+for name in ("_proxy",):
     module = LowModule(name)
     setattr(h5py, name, module)
     sys.modules[f"h5py.{name}"] = module
-for known in (h5py.h5, h5py.h5t, h5py.h5r, h5py.h5s, h5py._objects):
-    known.__class__ = LowModule
 for name in ("compat", "selections", "selections2"):
     sys.modules[f"h5py._hl.{name}"] = LowModule(name)
     setattr(h5py._hl, name, sys.modules[f"h5py._hl.{name}"])
-h5py._selector.__class__ = LowModule
 h5py._virtual.vds_support = True
 for name in ("_drivers", "direct_vfd", "make_fapl", "make_fcpl", "make_fid", "ros3", "mpi"):
     setattr(h5py._files, name, {} if name == "_drivers" else False if name in ("direct_vfd", "ros3", "mpi") else Low(name))
 h5py._base.is_empty_dataspace = Low("is_empty_dataspace")
-h5py._base.Identifier.__getattr__ = lambda self, name: getattr(Low("id"), name)
 
 
 class Reader:
@@ -95,7 +94,8 @@ REASONS = {
     "where something is in the file is decided here, and not by options": """
         test_file2.py::TestFileMetaBlockSize::test_file_create_with_meta_block_size_4096
         test_file_alignment.py::TestFileAlignment::test_alignment_set_above_threshold
-        test_file.py::TestPageBuffering::test_only_with_page_strategy
+        test_file.py::TestPageBuffering
+        test_file.py::TestSpaceStrategy::test_create_with_space_strategy
     """,
     "files of the drivers `split` and `family`, and drivers of one's own": """
         test_file.py::TestDrivers::test_split
@@ -120,6 +120,31 @@ REASONS = {
     """,
     "new datasets of bit fields": """
         test_dtype.py::test_create_bitfield
+    """,
+    "a chunk with more bytes than fit into it is an error here": """
+        test_h5d_direct_chunk.py::TestReadDirectChunk::test_read_uncompressed_offsets
+    """,
+    "only files are counted, and not the groups of which a program knows": """
+        test_file2.py::TestDealloc::test_autoclose
+    """,
+    "whole numbers get more bits than somebody asks for, if they would change otherwise": """
+        test_dataset.py::TestCreateScaleOffset::test_int_with_minbits_lossy
+    """,
+    "there is no HDF5 library that writes its errors somewhere": """
+        test_errors.py::test_unsilence_errors
+    """,
+    "filters that are written in C for the HDF5 library": """
+        test_h5z.py::test_register_filter
+    """,
+    "a virtual dataset of whole numbers with floats in its parts is an error, since it would lose something": """
+        test_vds/test_lowlevel_vds.py::TestEigerLowLevel::test_eiger_low_level
+        test_vds/test_lowlevel_vds.py::TestPercivalLowLevel::test_percival_low_level
+    """,
+    "a virtual dataset looks for its parts next to its file, and not in a folder that a program names": """
+        test_vds/test_lowlevel_vds.py::test_virtual_prefix
+    """,
+    "Python's objects in memory are no elements of a file, and have no type here": """
+        test_dtype.py::TestOffsets::test_compound_vlen
     """,
 }
 KNOWN = {name: reason for reason, names in REASONS.items() for name in names.split()}

@@ -24,6 +24,13 @@ pub struct Packed {
 }
 
 impl Packed {
+    /// What somebody else has packed.
+    pub fn of(bytes: &[u8], mask: u32) -> Result<Self> {
+        let mut own = Buffer::default();
+        own.sized(bytes.len())?.copy_from_slice(bytes);
+        Ok(Self { bytes: own, mask })
+    }
+
     pub fn bytes(&self) -> &[u8] {
         self.bytes.bytes()
     }
@@ -82,6 +89,10 @@ impl Pipeline {
                     bytes[..len].copy_from_slice(input);
                     bytes[len..].copy_from_slice(&sum);
                     Some(len + 4)
+                }
+                id::SCALEOFFSET => {
+                    is_sorted = false;
+                    super::scaleoffset::apply(filter, input, back)?
                 }
                 _ => None,
             };

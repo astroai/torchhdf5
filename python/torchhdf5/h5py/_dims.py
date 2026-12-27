@@ -31,7 +31,10 @@ class DimensionProxy:
 
     def __getitem__(self, item):
         if isinstance(item, int):
-            return self._wrap(self._axis.values()[item])
+            scales = self._axis.values()
+            if item >= len(scales):
+                raise RuntimeError(f"Unable to synchronously iterate (axis {self._number} has {len(scales)} scales)")
+            return self._wrap(scales[item])
         for name, scale in self._axis.items():
             if name == item:
                 return self._wrap(scale)

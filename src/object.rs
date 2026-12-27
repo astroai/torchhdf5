@@ -86,6 +86,16 @@ impl Header {
         Ok(header)
     }
 
+    /// When the object has changed, in seconds since 1970, if the file says that.
+    pub fn time(&self) -> Option<u32> {
+        let seconds = |bytes: &[u8]| bytes.first_chunk().map(|bytes| u32::from_le_bytes(*bytes));
+        if self.prefix[0] != 1 && self.prefix[5] & 0x20 != 0 {
+            // Behind when it was read.
+            return seconds(&self.prefix[10..]);
+        }
+        self.find(kind::TIME).and_then(|message| seconds(message.data().get(4..)?))
+    }
+
     pub fn find(&self, kind: u16) -> Option<&Message> {
         self.messages.iter().find(|message| message.kind == kind)
     }
@@ -208,19 +218,24 @@ impl Blocks {
     }
 }
 
+/// The object that has a message which several others share, or None if it is in the heap for that.
+pub fn place_of_shared(store: &Store, data: &[u8]) -> Result<Option<u64>> {
+    let mut cursor = Cursor::new(data);
+    match (cursor.u8()?, cursor.u8()?) {
+        (3, 1) => return Ok(None),
+        (1, _) => cursor.skip(6 + store.sizes.length)?,
+        (2 | 3, _) => {}
+        (version, _) => return unsupported(format!("version {version} of shared messages is not known yet")),
+    }
+    cursor.place(store.sizes).map(Some)
+}
+
 /// A message that several objects share, and which lies somewhere else.
 pub fn shared(store: &Store, data: &[u8], kind: u16) -> Result<Vec<u8>> {
-    let mut cursor = Cursor::new(data);
-    let (version, place) = (cursor.u8()?, cursor.u8()?);
-    match version {
-        1 => cursor.skip(6 + store.sizes.length)?,
-        2 | 3 => {}
-        _ => return unsupported(format!("version {version} of shared messages is not known yet")),
-    }
-    if version == 3 && place == 1 {
-        return in_shared_heap(store, cursor.take(8)?, kind);
-    }
-    let header = Header::read(store, cursor.place(store.sizes)?)?;
+    let Some(address) = place_of_shared(store, data)? else {
+        return in_shared_heap(store, Cursor::new(&data[2..]).take(8)?, kind);
+    };
+    let header = Header::read(store, address)?;
     match header.find(kind) {
         Some(message) if !message.is_shared() => Ok(message.data().to_vec()),
         _ => damaged("a shared message is not where it should be"),

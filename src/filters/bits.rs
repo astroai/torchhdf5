@@ -89,6 +89,49 @@ impl<'a> Bits<'a> {
     }
 }
 
+/// Writes numbers whose highest bit comes first.
+pub struct Writer<'a> {
+    out: &'a mut [u8],
+    at: usize,
+    /// The bits that wait, from the highest one on. There are fewer than 8 between two numbers.
+    next: u64,
+    waiting: u32,
+}
+
+impl<'a> Writer<'a> {
+    /// There has to be room for so many bytes more than there are bits for.
+    pub const SPARE: usize = 8;
+
+    pub fn new(out: &'a mut [u8]) -> Self {
+        Self { out, at: 0, next: 0, waiting: 0 }
+    }
+
+    /// Writes the lowest bits of a number, of which there are up to 64. The others have to be zero.
+    #[inline(always)]
+    pub fn put(&mut self, number: u64, bits: u32) {
+        if bits > 56 {
+            self.put(number >> 32, bits - 32);
+            return self.put(number & u64::from(u32::MAX), 32);
+        }
+        if bits == 0 {
+            return;
+        }
+        self.next |= number << (64 - self.waiting - bits);
+        self.waiting += bits;
+        self.out[self.at..self.at + 8].copy_from_slice(&self.next.to_be_bytes());
+        let bytes = self.waiting / 8;
+        self.at += bytes as usize;
+        self.next <<= 8 * bytes;
+        self.waiting %= 8;
+    }
+
+    /// Writes the last bits, and zeros behind them.
+    pub fn finish(self) {
+        self.out[self.at..].fill(0);
+        self.out[self.at] = (self.next >> 56) as u8;
+    }
+}
+
 /// A number, or some bytes, inside of an element.
 enum Part {
     Number { at: usize, size: usize, is_big: bool, bits: u32, shift: u32 },
@@ -218,6 +261,19 @@ mod tests {
         bits.check().unwrap();
         bits.get(1);
         assert!(bits.check().is_err());
+    }
+
+    #[test]
+    fn what_is_written_is_read() {
+        for bits in 1..=64 {
+            let numbers: Vec<u64> = (1..100u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - bits)).collect();
+            let mut out = vec![0xff; (99 * bits as usize).div_ceil(8) + Writer::SPARE];
+            let mut writer = Writer::new(&mut out);
+            numbers.iter().for_each(|&number| writer.put(number, bits));
+            writer.finish();
+            let mut read = Bits::new(&out);
+            assert!(numbers.iter().all(|&number| read.get(bits) == number), "{bits} bits");
+        }
     }
 
     #[test]

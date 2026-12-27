@@ -118,6 +118,16 @@ impl Rooms {
         self.left.push(piece);
     }
 
+    /// How many parts will be free after the next step.
+    pub fn count_left(&self) -> usize {
+        self.left.len()
+    }
+
+    /// Forgets the last parts of which somebody has said so, because there was no step.
+    pub fn keep_left(&mut self, count: usize) {
+        self.left.truncate(count);
+    }
+
     /// The next step is done.
     pub fn done(&mut self) {
         for piece in std::mem::take(&mut self.left) {

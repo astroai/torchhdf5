@@ -130,7 +130,7 @@ impl Hand<'_> {
             && let Some(table) = self.new_table(links)?
         {
             let lines: Vec<_> = [Line::new(kind::SYMBOL_TABLE, table)].into_iter().chain(others).collect();
-            return self.new_header(&lines, order.attributes, 160);
+            return self.new_header(&lines, order.attributes, None, 160);
         }
         let info = Pen(vec![0, u8::from(is_ordered)]);
         let info = if is_ordered { info.u64(links.len() as u64) } else { info }.all(&[NOWHERE; 2]).0;
@@ -139,7 +139,7 @@ impl Hand<'_> {
             lines.push(Line::new(kind::LINK, pen::link(name, &target(to)?, is_ordered.then_some(number))));
         }
         lines.extend(others);
-        self.new_header(&lines, order.attributes, 160)
+        self.new_header(&lines, order.attributes, None, 160)
     }
 
     /// What a group knows about the order of its links and of its attributes.

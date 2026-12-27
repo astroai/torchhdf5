@@ -1,6 +1,6 @@
 //! Heaps, where the format keeps things that have no fixed size: names, long messages, text and lists.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -248,6 +248,8 @@ impl GlobalHeaps {
 /// A heap that grows by blocks of doubling size. New groups have their links in one, and objects their attributes.
 pub struct FractalHeap<'a> {
     store: &'a Store,
+    /// Where it begins, and the bytes of its first part.
+    place: (u64, u64),
     id: usize,
     pipeline: Option<Pipeline>,
     has_checksums: bool,
@@ -263,6 +265,8 @@ pub struct FractalHeap<'a> {
     root_rows: u32,
     root_packed: (u64, u32),
     blocks: RefCell<HashMap<u64, Rc<Bytes>>>,
+    /// The records about large objects, by their numbers.
+    large: OnceCell<HashMap<u64, Vec<u8>>>,
 }
 
 impl<'a> FractalHeap<'a> {
@@ -271,7 +275,8 @@ impl<'a> FractalHeap<'a> {
         let fixed = 4 + 1 + 2 + 2 + 1 + 4 + 12 * sizes.length + 3 * sizes.offset + 2 + 2 + 2 + 2;
         let filters = Cursor::new(&store.bytes(address, 9)?[7..]).u16()?;
         let packed = if filters > 0 { sizes.length + 4 + usize::from(filters) } else { 0 };
-        let head = store.checked(address, (fixed + packed + 4) as u64, Some(b"FRHP"))?;
+        let place = (address, (fixed + packed + 4) as u64);
+        let head = store.checked(address, place.1, Some(b"FRHP"))?;
         let mut cursor = Cursor::new(&head);
         cursor.skip(1)?;
         let id = cursor.u16()?.into();
@@ -299,6 +304,7 @@ impl<'a> FractalHeap<'a> {
         let length = (largest.ilog2() as usize).div_ceil(8).min(bytes_for(most));
         Ok(Self {
             store,
+            place,
             id,
             pipeline,
             has_checksums: flags & 2 != 0,
@@ -311,6 +317,7 @@ impl<'a> FractalHeap<'a> {
             root_rows,
             root_packed,
             blocks: RefCell::default(),
+            large: OnceCell::new(),
         })
     }
 
@@ -340,28 +347,9 @@ impl<'a> FractalHeap<'a> {
     }
 
     /// An object that is too large for the blocks.
-    fn huge(&self, mut cursor: Cursor<'_>) -> Result<Vec<u8>> {
+    fn huge(&self, cursor: Cursor<'_>) -> Result<Vec<u8>> {
         let sizes = self.store.sizes;
-        let direct = sizes.offset + sizes.length + if self.pipeline.is_some() { 4 + sizes.length } else { 0 };
-        let record = if direct < self.id {
-            cursor.take(direct)?.to_vec()
-        } else {
-            let key = cursor.uint((self.id.max(1) - 1).min(8))?;
-            let Some(tree) = self.huge else { return damaged("a heap has no index of its large objects") };
-            let mut found = None;
-            Tree::open(self.store, tree)?.search(&mut All(|record: &[u8]| {
-                let mut cursor = Cursor::new(record);
-                let about = cursor.take(direct)?;
-                if cursor.length(sizes)? == key {
-                    found = Some(about.to_vec());
-                }
-                Ok(())
-            }))?;
-            match found {
-                Some(record) => record,
-                None => return damaged("a large object is missing in its heap"),
-            }
-        };
+        let record = self.record_of(cursor)?;
         let mut cursor = Cursor::new(&record);
         let (address, len) = (cursor.place(sizes)?, cursor.length(sizes)?);
         let bytes = self.store.bytes(address, len)?;
@@ -372,6 +360,52 @@ impl<'a> FractalHeap<'a> {
             }
             None => Ok(bytes.to_vec()),
         }
+    }
+
+    /// Bytes of what the heap says about a large object.
+    fn about_large(&self) -> usize {
+        let sizes = self.store.sizes;
+        sizes.offset + sizes.length + if self.pipeline.is_some() { 4 + sizes.length } else { 0 }
+    }
+
+    /// What the heap says about a large object, whose identifier goes on here.
+    fn record_of(&self, mut cursor: Cursor<'_>) -> Result<Vec<u8>> {
+        let direct = self.about_large();
+        if direct < self.id {
+            return Ok(cursor.take(direct)?.to_vec());
+        }
+        let key = cursor.uint((self.id.max(1) - 1).min(8))?;
+        if self.large.get().is_none() {
+            let Some(tree) = self.huge else { return damaged("a heap has no index of its large objects") };
+            let mut found = HashMap::new();
+            Tree::open(self.store, tree)?.search(&mut All(|record: &[u8]| {
+                let mut cursor = Cursor::new(record);
+                let about = cursor.take(direct)?;
+                found.insert(cursor.length(self.store.sizes)?, about.to_vec());
+                Ok(())
+            }))?;
+            _ = self.large.set(found);
+        }
+        match self.large.get().and_then(|large| large.get(&key)) {
+            Some(record) => Ok(record.clone()),
+            None => damaged("a large object is missing in its heap"),
+        }
+    }
+
+    /// Where the bytes of the object with this identifier are, if they are a piece of the file on its own.
+    pub fn place_of(&self, id: &[u8]) -> Result<Option<u64>> {
+        let mut cursor = Cursor::new(id);
+        if cursor.u8()? >> 4 != 1 || self.pipeline.is_some() {
+            return Ok(None);
+        }
+        Cursor::new(&self.record_of(cursor)?).address(self.store.sizes)
+    }
+
+    /// Where the heap is in the file, without its blocks and its large objects.
+    pub fn places(&self) -> Result<Vec<(u64, u64)>> {
+        let mut places = self.huge.map_or(Ok(vec![]), |tree| Tree::open(self.store, tree)?.places())?;
+        places.push(self.place);
+        Ok(places)
     }
 
     fn size_of_row(&self, row: u32) -> u64 {

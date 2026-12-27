@@ -4,8 +4,9 @@ from collections.abc import MutableMapping
 
 import numpy as np
 
+from .. import _native
 from .._native import _attribute, _have_order
-from ._base import Empty, ItemsViewHDF5, KeysViewHDF5, ValuesViewHDF5, array_for, kind_and_array, text_of
+from ._base import Empty, HLObject, ItemsViewHDF5, KeysViewHDF5, ValuesViewHDF5, array_for, kind_and_array, text_of
 from ._types import Heaps, Kind, LongText, convert, raw_of
 
 
@@ -18,6 +19,10 @@ class AttributeManager(MutableMapping):
     @property
     def _it(self):
         return self._parent._it.attrs
+
+    @property
+    def _id(self):
+        return self._parent.id
 
     def _load(self, name):
         """The kind of an attribute, and its value as an array, or None if it has none."""
@@ -45,7 +50,13 @@ class AttributeManager(MutableMapping):
         return array[()] if array.ndim == 0 else array
 
     def get_id(self, name):
-        return AttributeId(self, text_of(name))
+        from .h5a import AttrID
+
+        return AttrID(self, text_of(name))
+
+    def _message(self, name):
+        """The message about the type of an attribute."""
+        return _attribute(self._it, name)[0]
 
     def __setitem__(self, name, value):
         self.create(name, data=value)
@@ -59,8 +70,10 @@ class AttributeManager(MutableMapping):
     def create(self, name, data, shape=None, dtype=None):
         """Gives a value to an attribute, which takes the place of an old one."""
         name = text_of(name)
+        named = dtype._it if isinstance(dtype, HLObject) and isinstance(dtype._it, _native.Datatype) else None
+        dtype = dtype.dtype if isinstance(dtype, HLObject) else dtype
         if isinstance(data, Empty):
-            self._it.create(name, None, dtype=Kind.of(data.dtype if dtype is None else dtype).message())
+            self._it.create(name, None, dtype=named or Kind.of(data.dtype if dtype is None else dtype).message())
             return
         kind, array = kind_and_array(data, dtype)
         own = kind.axes
@@ -74,7 +87,7 @@ class AttributeManager(MutableMapping):
         if int(np.prod(shape + own)) != array.size:
             raise ValueError("Shape of new attribute conflicts with shape of data")
         array = _fit(kind, array).reshape(shape + own)
-        self._it.create(name, raw_of(kind, array, self._parent._it.file), dtype=kind.message(), shape=shape)
+        self._it.create(name, raw_of(kind, array, self._parent._it.file), dtype=named or kind.message(), shape=shape)
 
     def modify(self, name, value):
         """Changes the value of an attribute, which keeps its type and its shape."""
@@ -131,21 +144,6 @@ class AttributeManager(MutableMapping):
         if not self._parent:
             return "<Attributes of closed HDF5 object>"
         return f"<Attributes of HDF5 object at {id(self._parent._native)}>"
-
-
-class AttributeId:
-    """What the low-level API says about an attribute."""
-
-    def __init__(self, manager, name):
-        self.name = name.encode()
-        self._manager, self._name = manager, name
-        kind, array = manager._load(name)
-        self.dtype = kind.dtype
-        self.shape = None if array is None else array.shape[: array.ndim - len(kind.axes)]
-
-    def get_storage_size(self):
-        kind, array = self._manager._load(self._name)
-        return 0 if array is None else kind.size * array.size
 
 
 def _fit(kind, array):

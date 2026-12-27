@@ -192,8 +192,10 @@ class Edits:
             key = [*key[: dice.randrange(len(key) + 1)], Ellipsis]
         return tuple(key)
 
-    def attribute(self):
+    def attribute(self, can_be_long=False):
         dice = self.dice
+        if can_be_long and dice.random() < 0.1:
+            return self.data(dice.randrange(8000, 20000), "f8")
         kinds = [
             lambda: dice.randrange(-9, 9),
             dice.random,
@@ -299,7 +301,8 @@ class Edits:
         path = dice.choice(things)
         if kind < 0.6:
             name = dice.choice(["a", "b", "units", "the long name of an attribute", f"k{dice.randrange(30)}"])
-            value = self.attribute()
+            # Objects of the first version have no place for an attribute with more than 64 KB.
+            value = self.attribute(h5py.h5o.get_info(file[path].id).hdr.version > 1)
             return f"attribute {path} {name}", lambda file: file[path].attrs.__setitem__(name, value)
         if kind < 0.63:
             names = list(file[path].attrs)

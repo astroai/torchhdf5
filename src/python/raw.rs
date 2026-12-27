@@ -30,6 +30,19 @@ pub fn _type_of<'py>(py: Python<'py>, dataset: &Bound<'py, PyDataset>) -> PyResu
     Ok(PyBytes::new(py, &py.detach(|| dataset.kind())?.message()))
 }
 
+/// The type with a name that a dataset has, or its attribute with this name. It is None if their type has no name.
+#[pyfunction]
+#[pyo3(signature = (attributes, name=None))]
+pub fn _named_type(py: Python<'_>, attributes: &Bound<'_, PyAttributes>, name: Option<&str>) -> PyResult<Py<PyAny>> {
+    let own = attributes.get();
+    let (home, file) = (own.home.clone(), &own.attributes.file);
+    let found = py.detach(|| {
+        let address = own.attributes.named_type(name)?;
+        address.map(|address| Ok::<_, Error>((address, file.at(address)?))).transpose()
+    })?;
+    found.map_or_else(|| Ok(py.None()), |(address, object)| wrap(py, home, object, Way::Address(address)))
+}
+
 /// Selected elements: the shape of the selection, the bytes, and what the heaps of the file have for them.
 #[pyfunction]
 #[pyo3(signature = (dataset, key, threads=None))]
@@ -61,13 +74,14 @@ pub fn _fill_of<'py>(
     py.detach(|| now.fill_raw())?.map(|raw| give_raw(py, raw, &refer)).transpose()
 }
 
-/// A reference to some elements of a dataset.
+/// A reference to some elements of a dataset. None stands for no element.
 #[pyfunction]
 pub fn _region(dataset: &Bound<'_, PyDataset>, key: &Bound<'_, PyAny>) -> PyResult<Reference> {
     let own = dataset.get();
     let now = own.now();
     let shape = now.about.shape();
-    let region = region(&select(key, shape)?.requests, shape)?;
+    let requests = if key.is_none() { vec![] } else { select(key, shape)?.requests };
+    let region = region(&requests, shape)?;
     let pointer = Pointer { address: now.about.address, region: Some(region.into()) };
     Ok(Reference::new(&own.home, &now.file, pointer))
 }
@@ -149,6 +163,21 @@ pub fn _attribute<'py>(
 pub fn _reference(group: &Bound<'_, PyGroup>, address: u64) -> Reference {
     let group = group.get();
     Reference::new(&group.home, &group.group.file, Pointer { address, region: None })
+}
+
+/// What a file writes about the object at this address: how many hard links lead to it, when it has changed, and
+/// the kind, the flags and the bytes of each message.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+pub fn _describe<'py>(
+    py: Python<'py>,
+    group: &Bound<'py, PyGroup>,
+    address: u64,
+) -> PyResult<(u32, Option<u32>, Vec<(u16, u8, Bound<'py, PyBytes>)>)> {
+    let file = &group.get().group.file;
+    let found = py.detach(|| file.describe(address))?;
+    let message = |(kind, flags, data): (u16, u8, Vec<u8>)| (kind, flags, PyBytes::new(py, &data));
+    Ok((found.names, found.time, found.messages.into_iter().map(message).collect()))
 }
 
 /// Puts lists into the heap of a file that can change. Each is some bytes, for elements of so many of them. The answer has

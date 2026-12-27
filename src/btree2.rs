@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::cursor::Cursor;
+use crate::cursor::{Cursor, Sizes};
 use crate::error::{Result, damaged, unsupported};
 use crate::store::Store;
 
@@ -39,6 +39,9 @@ impl<F: FnMut(&[u8]) -> Result<()>> Search for All<F> {
 pub struct Tree<'a> {
     store: &'a Store,
     pub kind: u8,
+    address: u64,
+    /// Bytes of a node.
+    node: usize,
     record: usize,
     root: Option<(u64, usize)>,
     /// How many bytes a pointer to a node of this level takes behind its address: for the number of records in the
@@ -49,11 +52,7 @@ pub struct Tree<'a> {
 impl<'a> Tree<'a> {
     pub fn open(store: &'a Store, address: u64) -> Result<Self> {
         let sizes = store.sizes;
-        let head = store.checked(
-            address,
-            (4 + 2 + 4 + 2 + 2 + 2 + sizes.offset + 2 + sizes.length + 4) as u64,
-            Some(b"BTHD"),
-        )?;
+        let head = store.checked(address, Self::head(sizes), Some(b"BTHD"))?;
         let mut cursor = Cursor::new(&head);
         let (version, kind) = (cursor.u8()?, cursor.u8()?);
         if version != 0 {
@@ -76,7 +75,7 @@ impl<'a> Tree<'a> {
             most = (here + 1).saturating_mul(most).saturating_add(here);
             pointers.push((own, bytes_for(most)));
         }
-        Ok(Self { store, kind, record, root: root.map(|root| (root, count)), pointers })
+        Ok(Self { store, kind, address, node, record, root: root.map(|root| (root, count)), pointers })
     }
 
     /// How many bytes a record has.
@@ -85,10 +84,27 @@ impl<'a> Tree<'a> {
     }
 
     pub fn search(&self, search: &mut impl Search) -> Result<()> {
-        match self.root {
-            Some(root) => self.node(root, self.pointers.len() - 1, None, None, search, &mut HashSet::new()),
-            None => Ok(()),
+        self.search_all(search).map(|_| ())
+    }
+
+    /// The same, and the addresses of all nodes in which it was.
+    fn search_all(&self, search: &mut impl Search) -> Result<HashSet<u64>> {
+        let mut seen = HashSet::new();
+        if let Some(root) = self.root {
+            self.node(root, self.pointers.len() - 1, None, None, search, &mut seen)?;
         }
+        Ok(seen)
+    }
+
+    /// Where the tree is in the file.
+    pub fn places(&self) -> Result<Vec<(u64, u64)>> {
+        let nodes = self.search_all(&mut All(|_: &[u8]| Ok(())))?;
+        let head = (self.address, Self::head(self.store.sizes));
+        Ok(nodes.into_iter().map(|node| (node, self.node as u64)).chain([head]).collect())
+    }
+
+    fn head(sizes: Sizes) -> u64 {
+        (4 + 2 + 4 + 2 + 2 + 2 + sizes.offset + 2 + sizes.length + 4) as u64
     }
 
     fn node(

@@ -13,7 +13,8 @@ mod room;
 mod scales;
 
 pub use copy::Copying;
-pub use data::entries;
+pub use data::{entries, entries_at};
+pub use header::Draft;
 pub use object::{NewFile, Order};
 
 use std::collections::BTreeMap;
@@ -183,9 +184,9 @@ fn write_all_at(file: &fs::File, mut bytes: &[u8], mut at: u64) -> io::Result<()
     Ok(())
 }
 
-/// Opens a file to read and write, and keeps other programs from doing the same.
-pub fn open(path: &Path) -> Result<Arc<fs::File>> {
-    let disk = fs::OpenOptions::new().read(true).write(true).open(path).map_err(|error| Error::io(path, &error))?;
+/// Opens a file to read and write, and keeps other programs from doing the same. `how` says whether it can be a new one.
+fn open(path: &Path, how: &mut fs::OpenOptions) -> Result<Arc<fs::File>> {
+    let disk = how.read(true).write(true).open(path).map_err(|error| Error::io(path, &error))?;
     // Some file systems have no locks.
     if let Err(TryLockError::WouldBlock) = disk.try_lock() {
         let text = format!("{} is open in another program, or a second time in this one", path.display());

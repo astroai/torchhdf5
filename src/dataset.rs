@@ -45,6 +45,8 @@ pub struct About {
     race: Race,
     /// The bytes of an element that nobody has written. If there are none, they are zeros.
     fill: Vec<u8>,
+    /// What the file calls the fill value. A dataset can have one and say that nothing gets it.
+    pub(crate) named_fill: Vec<u8>,
     outside: Outside,
 }
 
@@ -111,16 +113,18 @@ impl About {
         let columns = Column::of(&datatype)?;
         let layout = Layout::parse(&layout, store.sizes, &space, datatype.size as u64)?;
         let pipeline = body(kind::FILTERS)?.map(|message| Pipeline::parse(&message)).transpose()?.unwrap_or_default();
-        let value = match (body(kind::FILL)?, body(kind::OLD_FILL)?) {
+        let (value, is_used) = match (body(kind::FILL)?, body(kind::OLD_FILL)?) {
             (Some(message), _) => fill_value(&message)?,
-            (None, Some(message)) => old_fill_value(&message)?,
-            (None, None) => None,
+            (None, Some(message)) => (old_fill_value(&message)?, true),
+            (None, None) => (None, true),
         };
-        let fill = match value {
+        let named_fill = match value {
             Some(value) if value.len() == datatype.size => value,
             None => vec![],
             _ => return damaged("the fill value has another type than the dataset"),
         };
+        // What is in no part of a virtual dataset has it in any case.
+        let fill = if is_used || matches!(layout, Layout::Virtual(_)) { named_fill.clone() } else { vec![] };
         let outside = match (&layout, body(kind::EXTERNAL_FILES)?) {
             (Layout::Compact(bytes), _) => {
                 if (bytes.len() as u64) < space.count() * datatype.size as u64 {
@@ -142,7 +146,7 @@ impl About {
             _ => Outside::Nothing,
         };
         let race = Race::default();
-        Ok(Self { address, version, space, datatype, columns, pipeline, layout, race, fill, outside })
+        Ok(Self { address, version, space, datatype, columns, pipeline, layout, race, fill, named_fill, outside })
     }
 
     /// Whether what somebody wants of an older version of this dataset is still there.
@@ -275,21 +279,23 @@ fn find(file: &Arc<File>, mapping: &Mapping) -> Result<Option<Dataset>> {
     }
 }
 
-fn fill_value(message: &[u8]) -> Result<Option<Vec<u8>>> {
+/// The fill value, and whether elements that nobody has written get it.
+fn fill_value(message: &[u8]) -> Result<(Option<Vec<u8>>, bool)> {
+    const NEVER: u8 = 1;
     let mut cursor = Cursor::new(message);
     let version = cursor.u8()?;
-    let has_value = match version {
+    let (time, has_value) = match version {
         1 | 2 => {
-            cursor.skip(2)?;
-            cursor.u8()? != 0
+            cursor.skip(1)?;
+            (cursor.u8()?, cursor.u8()? != 0)
         }
-        3 => cursor.u8()? & 0x20 != 0,
+        3 => {
+            let flags = cursor.u8()?;
+            (flags >> 2 & 3, flags & 0x20 != 0)
+        }
         _ => return unsupported(format!("version {version} of fill values is not known yet")),
     };
-    if !has_value {
-        return Ok(None);
-    }
-    old_fill_value(cursor.rest())
+    Ok((if has_value { old_fill_value(cursor.rest())? } else { None }, time != NEVER))
 }
 
 /// An empty value stands for zeros.
@@ -420,6 +426,7 @@ impl Dataset {
             layout: Layout::Contiguous(None),
             race: Race::default(),
             fill: vec![],
+            named_fill: vec![],
             outside: Outside::Joined(joined),
         };
         Ok(Dataset { file: first.file, about: Arc::new(about), way: first.way })
@@ -483,7 +490,7 @@ impl Dataset {
 
     /// The value of an element that nobody has written: one part, or one for each column.
     pub fn fill_value(&self) -> Result<Vec<Part>> {
-        let About { datatype, fill, .. } = &*self.about;
+        let About { datatype, named_fill: fill, .. } = &*self.about;
         let data = if fill.is_empty() { vec![0; datatype.size] } else { fill.clone() };
         let space = Space { shape: vec![], most: vec![], is_null: false };
         self.file.store.look(|| {
@@ -653,6 +660,7 @@ impl Dataset {
             layout: layout.clone(),
             race: Race::default(),
             fill: vec![],
+            named_fill: vec![],
             outside: Outside::Nothing,
         };
         Some(Dataset { file: self.file.clone(), about: Arc::new(about), way: None })

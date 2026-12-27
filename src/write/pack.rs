@@ -8,8 +8,9 @@ use torchhdf5_codecs::Buffer;
 use super::out::Out;
 use super::pen::Type;
 use super::tree::{self, Place};
+use crate::datatype::Datatype;
 use crate::error::{Result, argument};
-use crate::filters::{Desk, Filter, Packed, Pipeline, id};
+use crate::filters::{Desk, Filter, Packed, Pipeline, id, scaleoffset};
 use crate::virtuals::new::VirtualSource;
 
 /// How the chunks become smaller.
@@ -45,6 +46,9 @@ pub struct Packing {
     /// Whether the first bytes of all numbers come first, then all second bytes, and so on. This helps the codec, so it
     /// is what happens if nobody says no.
     pub shuffle: Option<bool>,
+    /// How many decimal places of floats stay, which makes them smaller. Whole numbers all stay, and get at least so many bits,
+    /// for which 0 is a good choice.
+    pub scale: Option<i32>,
     /// Whether each chunk gets a checksum. Then nobody reads a chunk that has changed on a disk or on its way.
     pub checksum: bool,
     /// How long each axis can get, where None is no limit. Without this, all of them stay as they are.
@@ -57,6 +61,20 @@ pub struct Packing {
     pub parts: Option<Vec<VirtualSource>>,
     /// Whether the dataset has its attributes by name, and not in the order in which they were made.
     pub forgets_order: bool,
+    /// What the file says about when other libraries have to fill new room.
+    pub fill_time: FillTime,
+    /// When the dataset was made, in seconds since 1970, if the file has to say so.
+    pub time: Option<u32>,
+}
+
+/// When room for elements that nobody has written gets the fill value. Here, nobody ever sees it without.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FillTime {
+    Always,
+    Never,
+    /// If the dataset has a fill value.
+    #[default]
+    IfThere,
 }
 
 impl Packing {
@@ -72,7 +90,11 @@ impl Packing {
 
     /// Whether somebody asks for something that needs chunks.
     pub fn is_packed(&self) -> bool {
-        self.codec.is_some() || self.checksum || self.shuffle == Some(true) || self.split != Split::IfNeeded
+        self.codec.is_some()
+            || self.checksum
+            || self.scale.is_some()
+            || self.shuffle == Some(true)
+            || self.split != Split::IfNeeded
     }
 
     /// Whether a dataset gets chunks. One without limits that has one element or none does not need them.
@@ -104,11 +126,16 @@ impl Packing {
     }
 
     /// What is done to the chunks of such elements.
-    pub fn pipeline(&self, kind: &Type, chunk: &[u64]) -> Pipeline {
+    pub fn pipeline(&self, kind: &Type, chunk: &[u64]) -> Result<Pipeline> {
         let size = kind.size() as u32;
         let mut filters = vec![];
+        if let Some(scale) = self.scale {
+            let fill = self.fill.as_deref().unwrap_or(&[]);
+            filters.push(scaleoffset::of(&Datatype::parse(&kind.message())?, scale, chunk.iter().product(), fill)?);
+        }
         // Text and addresses in the heap are no numbers with similar bytes.
-        if self.shuffle.unwrap_or(self.codec.is_some() && kind.is_number() && size > 1) {
+        let helps = self.codec.is_some() && self.scale.is_none() && kind.is_number() && size > 1;
+        if self.shuffle.unwrap_or(helps) {
             filters.push(Filter::new(id::SHUFFLE, vec![size]));
         }
         filters.extend(self.codec.map(|codec| match codec {
@@ -125,7 +152,7 @@ impl Packing {
         if self.checksum {
             filters.push(Filter::new(id::FLETCHER32, vec![]));
         }
-        Pipeline(filters)
+        Ok(Pipeline(filters))
     }
 }
 
@@ -166,17 +193,17 @@ thread_local! {
 
 impl Chunks {
     /// For a dataset without rows so far, with chunks of this shape.
-    pub fn new(kind: &Type, rest: &[u64], shape: Vec<u64>, packing: &Packing, fill: &[u8]) -> Self {
-        Self {
+    pub fn new(kind: &Type, rest: &[u64], shape: Vec<u64>, packing: &Packing, fill: &[u8]) -> Result<Self> {
+        Ok(Self {
             rest: rest.to_vec(),
             size: kind.size() as u64,
-            pipeline: packing.pipeline(kind, &shape),
+            pipeline: packing.pipeline(kind, &shape)?,
             is_number: kind.is_number(),
             shape,
             fill: fill.to_vec(),
             places: vec![],
             waiting: vec![],
-        }
+        })
     }
 
     /// The message about what was done to the chunks.

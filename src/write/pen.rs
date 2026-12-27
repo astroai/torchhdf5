@@ -2,8 +2,10 @@
 
 use bolide_base::DType;
 
+use super::pack::FillTime;
 use crate::btree2::bytes_for;
 use crate::cursor::lookup3;
+use crate::file::NamedType;
 use crate::object::kind;
 
 /// An address that leads nowhere.
@@ -55,9 +57,9 @@ pub fn space(shape: Option<&[u64]>, most: Option<&[Option<u64>]>) -> Vec<u8> {
 }
 
 /// The value of elements that nobody has written, or none for zeros. `is_early` says that there is room for all of them.
-pub fn fill(value: Option<&[u8]>, has_chunks: bool) -> Vec<u8> {
-    // Room is made late, or for one chunk after the other. The value is only written if there is one.
-    let flags = if has_chunks { 0x0b } else { 0x0a };
+pub fn fill(value: Option<&[u8]>, time: FillTime, has_chunks: bool) -> Vec<u8> {
+    // Room is made late, or for one chunk after the other.
+    let flags = if has_chunks { 3 } else { 2 } | (time as u8) << 2;
     match value {
         None => vec![3, flags],
         Some(value) => Pen(vec![3, flags | 0x20]).u32(value.len() as u32).put(value).0,
@@ -82,6 +84,8 @@ pub enum Type {
     Labels(DType, Vec<(String, i64)>),
     /// A type that is in a file already.
     Known(Vec<u8>, usize),
+    /// One that has a name in a file. What is new in the same file only says where the type is.
+    Named(NamedType, usize),
 }
 
 impl Type {
@@ -96,7 +100,7 @@ impl Type {
             }
             Type::Reference => 8,
             Type::Labels(dtype, _) => dtype.size(),
-            Type::Known(_, size) => *size,
+            Type::Known(_, size) | Type::Named(_, size) => *size,
         }
     }
 
@@ -144,6 +148,7 @@ impl Type {
                 labels.iter().fold(pen, |pen, (_, value)| pen.put(&value.to_le_bytes()[..dtype.size()])).0
             }
             Type::Known(message, _) => message.clone(),
+            Type::Named(named, _) => named.message.to_vec(),
         }
     }
 }
@@ -180,6 +185,11 @@ fn number(dtype: DType) -> Vec<u8> {
         DType::Complex64 => complex(float(4, 8, 23), 4),
         DType::Complex128 => complex(float(8, 11, 52), 8),
     }
+}
+
+/// What an object or an attribute has instead of the message about its type, if that is the type at this address.
+pub fn named(address: u64) -> Vec<u8> {
+    Pen(vec![2, 2]).u64(address).0
 }
 
 /// Where a link leads.

@@ -1,12 +1,15 @@
 """Datasets, as h5py has them."""
 
+import json
 import math
+import os
 from collections import namedtuple
 
 import numpy as np
 
-from .._native import _elements, _fill_of, _region, _stored, _type_of
-from ._base import Empty, HLObject, Identifier, _in_memory, _kind_of_all, fill_objects
+from .._native import _elements, _fill_of, _region, _type_of
+from ._base import Empty, HLObject, _in_memory, _kind_of_all, fill_objects
+from ._objects import path_of
 from ._types import (
     Array,
     Bool,
@@ -21,74 +24,16 @@ from ._types import (
     is_list,
     raw_of,
 )
+from .h5d import DatasetID
+from .h5s import SpaceID
+
+VDSmap = namedtuple("VDSmap", ["vspace", "file_name", "dset_name", "src_space"])
 
 # So many bytes come from the file at once for whoever goes through the rows.
 AT_ONCE = 1 << 20
 
 # Numbers that are a level of gzip, if somebody gives them as a compression.
 _LEGACY_GZIP_COMPRESSION_VALS = frozenset(range(10))
-
-StoreInfo = namedtuple("StoreInfo", ["chunk_offset", "filter_mask", "byte_offset", "size"])
-
-
-class DatasetIdentifier(Identifier):
-    """What programs ask of the low-level object behind a dataset."""
-
-    def _places(self):
-        """Where its elements are in the file."""
-        return [StoreInfo(*place) for place in _stored(self._owner._it)]
-
-    def get_offset(self):
-        """The first byte of a dataset without chunks, or None if it has some, or no elements in the file."""
-        places = self._places() if self._owner.chunks is None else []
-        return places[0].byte_offset if places else None
-
-    def get_storage_size(self):
-        """How many bytes its elements take in the file."""
-        return sum(place.size for place in self._places())
-
-    def get_num_chunks(self, space=None):
-        """How many chunks the file has."""
-        self._need_chunks()
-        return len(self._places())
-
-    def get_chunk_info(self, index, space=None):
-        """Where a chunk is in the file, by its number."""
-        self._need_chunks()
-        return self._places()[index]
-
-    def get_chunk_info_by_coord(self, chunk_offset):
-        """The same for the chunk that begins with this element."""
-        self._need_chunks()
-        wanted = tuple(chunk_offset)
-        # What nobody has written is nowhere.
-        missing = StoreInfo(wanted, 0, None, 0)
-        return next((place for place in self._places() if place.chunk_offset == wanted), missing)
-
-    def chunk_iter(self, callback):
-        """Calls a function with the place of each chunk, until it gives something else than None."""
-        self._need_chunks()
-        for place in self._places():
-            answer = callback(place)
-            if answer is not None:
-                return answer
-        return None
-
-    def _need_chunks(self):
-        if self._owner.chunks is None:
-            raise TypeError("Chunked dataset required")
-
-    @property
-    def shape(self):
-        return self._owner.shape
-
-    @property
-    def rank(self):
-        return self._owner.ndim
-
-    @property
-    def dtype(self):
-        return self._owner.dtype
 
 
 class Dataset(HLObject):
@@ -97,14 +42,22 @@ class Dataset(HLObject):
     @classmethod
     def _of(cls, native, home):
         dataset = super()._of(native, home)
-        dataset._known = None
+        dataset._known, dataset._tuning = None, {}
         return dataset
 
     def __init__(self, bind, *, readonly=False):
         super().__init__(bind)
-        self._known = None
+        self._known, self._tuning = None, {}
 
-    _low = DatasetIdentifier
+    _low = DatasetID
+
+    def _access(self):
+        """How the HDF5 library would keep its chunks in memory, as somebody has asked for it."""
+        own = self._tuning
+        known = self._home.shared.notes["access"]["cache"][1:]
+        cache = tuple(own.get(name) or usual for name, usual in zip(("rdcc_nslots", "rdcc_nbytes", "rdcc_w0"), known))
+        folders = {name: os.fsencode(own.get(name) or b"") for name in ("efile_prefix", "virtual_prefix")}
+        return {"chunk_cache": cache, **folders}
 
     @property
     def _kind(self):
@@ -233,14 +186,18 @@ class Dataset(HLObject):
     def virtual_sources(self):
         if not self.is_virtual:
             raise RuntimeError("Not a virtual dataset")
-        return self._it.virtual_sources()
+        found = []
+        for vspace, file, name, source in self._it.virtual_sources():
+            vspace = SpaceID._of_index(vspace, self.shape, self.maxshape)
+            found.append(VDSmap(vspace, file, name, SpaceID._of_index(source)))
+        return found
 
     @property
     def is_scale(self):
         return self._it.is_scale
 
     def make_scale(self, name=""):
-        self._it.make_scale(name)
+        self._it.make_scale(path_of(name))
 
     # --- reading ---
 
@@ -263,7 +220,7 @@ class Dataset(HLObject):
             raise ValueError("Field names only allowed for compound types")
         if len(args) == 1 and isinstance(args[0], RegionReference):
             array = self._region(args[0], names, new_dtype)
-            return array if array.ndim else array[()]
+            return array if isinstance(array, Empty) or array.ndim else array[()]
         if self.shape == () and args not in ((), (Ellipsis,)):
             raise ValueError("Illegal slicing argument for scalar dataspace")
         array = self._read(args, names, new_dtype)
@@ -323,7 +280,7 @@ class Dataset(HLObject):
         if boxes is None:
             return self._read((), names, new_dtype)
         if not boxes:
-            return self._read((slice(0, 0),), names, new_dtype)
+            return self._read((slice(0, 0),), names, new_dtype) if self.shape else Empty(self.dtype)
         sides = _sides(boxes)
         if sides is None:
             parts = [self._read(box, names, new_dtype).reshape(-1, *self._kind.axes) for box in boxes]
@@ -450,14 +407,17 @@ class Dataset(HLObject):
         try:
             native[(*args, *map(_quoted, names))] = value
         except ValueError as error:
-            if "do not fit" in str(error):
-                raise TypeError(f"Can't broadcast {array.shape} -> the selection: {error}") from None
+            if "values with the shape" in str(error):
+                selected = tuple(json.loads(str(error).rsplit("do not fit ", 1)[1]))
+                raise TypeError(f"Can't broadcast {array.shape} -> {selected}") from None
             raise
 
     def _write_mask(self, mask, names, kind, array):
         """Rows of the first axis, one after the other, each with those elements that the mask has there."""
         mask = np.asarray(mask)
         count = int(mask.sum())
+        if array.shape not in ((), (1,), (count,), (count, *kind.axes)):
+            raise TypeError("Broadcasting is not supported for point-wise selections")
         array = np.broadcast_to(array, (count, *array.shape[1:]) if array.ndim else (count,))
         whole = self._read((), names)
         whole[mask] = array
@@ -649,13 +609,13 @@ def values_for(value, kind):
         value = value[()]
     if is_list(base):
         array = fill_objects(value, base)
+    elif base.kind == "S" and check_string_dtype(base).encoding == "utf-8" and _kind_of_all(value) is str:
+        array = fill_objects(value, base)
     elif isinstance(value, np.ndarray) and base.kind != "O" and not (base.names and value.dtype.kind == "O"):
         # HDF5 converts these numbers.
         if value.dtype.kind == "U" and base.kind == "S":
             raise TypeError(f"No conversion path for dtype: {value.dtype!r}")
         array = _converted(np.ascontiguousarray(value).reshape(value.shape), kind)
-    elif base.kind == "S" and check_string_dtype(base).encoding == "utf-8" and _kind_of_all(value) is str:
-        array = fill_objects(value, base)
     elif base.kind == "O":
         array = fill_objects(value, base)
     else:
@@ -743,6 +703,9 @@ def _plain_index(args, shape):
     """An index that torchhdf5 understands as h5py does."""
     if shape is None:
         raise ValueError("Empty datasets cannot be sliced")
+    count = sum(np.ndim(arg) if _is_bool(arg) and np.ndim(arg) else arg is not Ellipsis for arg in args)
+    if count > len(shape) and not any(arg is None for arg in args):
+        raise ValueError(f"{count} indexing arguments for {len(shape)} dimensions")
     found = []
     for arg in args:
         if arg is None:

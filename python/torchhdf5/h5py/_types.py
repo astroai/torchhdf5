@@ -109,7 +109,9 @@ def special_dtype(**kwds):
 
 
 def _note(dtype, name):
-    return dtype.metadata.get(name) if dtype.metadata else None
+    # Some programs ask this about a class.
+    notes = getattr(dtype, "metadata", None)
+    return notes.get(name) if notes else None
 
 
 def check_vlen_dtype(dt):

@@ -13,14 +13,39 @@ It needs NumPy. What is new here is better written with `torchhdf5` itself, whic
 """
 
 import math
-import os
 import sys
-from functools import wraps
-from threading import RLock
+from importlib.machinery import ModuleSpec
 from types import ModuleType
 
 from .._native import UNLIMITED
-from . import _attrs, _base, _dataset, _dims, _files, _groups, _new, _types, _virtual
+from . import (
+    _attrs,
+    _base,
+    _dataset,
+    _dims,
+    _errors,
+    _files,
+    _groups,
+    _new,
+    _objects,
+    _virtual,
+    h5a,
+    h5ac,
+    h5d,
+    h5ds,
+    h5f,
+    h5fd,
+    h5g,
+    h5i,
+    h5l,
+    h5o,
+    h5p,
+    h5pl,
+    h5r,
+    h5s,
+    h5t,
+    h5z,
+)
 from ._attrs import AttributeManager
 from ._base import Empty, H5pyDeprecationWarning, H5pyWarning, HLObject
 from ._dataset import Dataset, MultiBlockSlice
@@ -61,23 +86,6 @@ def registered_drivers():
     return frozenset({"core", "fileobj", "ros3", "sec2", "stdio"})
 
 
-# h5py does one thing at a time, and some programs take part in that. Nothing here has to wait for others.
-_phil = RLock()
-if hasattr(os, "register_at_fork"):
-    # In a new process, no lock may belong to a thread that is not there.
-    for _lock in (_phil, _files.Shared.lock):
-        os.register_at_fork(before=_lock.acquire, after_in_parent=_lock.release, after_in_child=_lock.release)
-
-
-def _with_phil(work):
-    @wraps(work)
-    def locked(*args, **named):
-        with _phil:
-            return work(*args, **named)
-
-    return locked
-
-
 def _module(name, **parts):
     """A module of h5py that some programs import, with what they want from it."""
     module = ModuleType(f"{__name__}.{name}")
@@ -85,19 +93,10 @@ def _module(name, **parts):
     return module
 
 
-def _some(module, *names):
-    return {name: getattr(module, name) for name in names}
-
-
-_DTYPES = [name for name in vars(_types) if name.endswith("_dtype")] + ["check_dtype", "special_dtype", "string_info"]
 h5 = _module(
     "h5", get_config=get_config, get_libversion=lambda: version.hdf5_version_tuple, H5PYConfig=_files.H5PYConfig
 )
-h5t = _module("h5t", **_some(_types, *_DTYPES))
-h5r = _module("h5r", Reference=Reference, RegionReference=RegionReference)
-h5s = _module("h5s", UNLIMITED=UNLIMITED)
 h5py_warnings = _module("h5py_warnings", H5pyWarning=H5pyWarning, H5pyDeprecationWarning=H5pyDeprecationWarning)
-_objects = _module("_objects", phil=_phil, with_phil=_with_phil)
 _selector = _module("_selector", MultiBlockSlice=MultiBlockSlice)
 filters = _module(
     "filters",
@@ -107,7 +106,7 @@ filters = _module(
     FilterRefBase=_new.FilterRefBase,
     guess_chunk=_dataset.guess_chunk,
 )
-vars(_base).update(phil=_phil, with_phil=_with_phil, is_hdf5=is_hdf5, product=math.prod)
+vars(_base).update(phil=_objects.phil, with_phil=_objects.with_phil, is_hdf5=is_hdf5, product=math.prod)
 _hl = _module(
     "_hl",
     __path__=[],
@@ -123,17 +122,38 @@ _hl = _module(
 )
 
 
+# Its modules, by the names that they have in h5py.
+_MODULES = {
+    **{
+        name: globals()[name]
+        for name in ("h5", "h5a", "h5ac", "h5d", "h5ds", "h5f", "h5fd", "h5g", "h5i", "h5l", "h5o")
+    },
+    **{name: globals()[name] for name in ("h5p", "h5pl", "h5r", "h5s", "h5t", "h5z", "h5py_warnings", "version")},
+    **{"_hl": _hl, "_errors": _errors, "_objects": _objects, "_selector": _selector},
+    **{f"_hl.{name}": module for name, module in vars(_hl).items() if not name.startswith("__")},
+}
+
+
 def install():
     """Puts this in the place of h5py for everything that is imported after this."""
-    if "h5py" in sys.modules and sys.modules["h5py"] is not sys.modules[__name__]:
-        raise RuntimeError("h5py is imported already. install() has to come before that")
-    sys.modules["h5py"] = sys.modules[__name__]
-    for name in ("h5", "h5t", "h5r", "h5s", "_hl", "_objects", "_selector", "h5py_warnings"):
-        sys.modules[f"h5py.{name}"] = globals()[name]
-    for name in ("attrs", "base", "dataset", "dims", "files", "group", "datatype", "vds", "filters"):
-        sys.modules[f"h5py._hl.{name}"] = getattr(_hl, name)
-    sys.modules["h5py.version"] = version
+    known = sys.modules.get("h5py")
+    if known is not None:
+        if getattr(known, "__spec__", None) is not _spec:
+            raise RuntimeError("h5py is imported already. install() has to come before that")
+        return
+    module = ModuleType("h5py", __doc__)
+    vars(module).update((name, value) for name, value in globals().items() if not name.startswith("__"))
+    # Some programs ask for the version, for the name, or where something is from.
+    vars(module).update(__version__=__version__, __all__=__all__, __path__=[], __spec__=_spec)
+    sys.modules["h5py"] = module
+    for name, part in _MODULES.items():
+        sys.modules[f"h5py.{name}"] = part
+        for thing in list(vars(part).values()):
+            if isinstance(thing, type) and thing.__module__ == part.__name__:
+                thing.__module__ = f"h5py.{name}"
 
+
+_spec = ModuleSpec("h5py", None, is_package=True)
 
 __all__ = [
     "AttributeManager",
@@ -164,9 +184,22 @@ __all__ = [
     "filters",
     "get_config",
     "h5",
+    "h5a",
+    "h5ac",
+    "h5d",
+    "h5ds",
+    "h5f",
+    "h5fd",
+    "h5g",
+    "h5i",
+    "h5l",
+    "h5o",
+    "h5p",
+    "h5pl",
     "h5r",
     "h5s",
     "h5t",
+    "h5z",
     "install",
     "is_hdf5",
     "opaque_dtype",

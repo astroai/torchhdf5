@@ -257,6 +257,39 @@ impl PyDataset {
         Ok(py.detach(|| now.resize(&shape))?)
     }
 
+    /// The chunk that begins at `offset`, packed as it is in the file, and a number with a bit for each filter that it was
+    /// written without. It is a `KeyError` if the file does not have it.
+    fn read_direct_chunk<'py>(
+        &self,
+        py: Python<'py>,
+        offset: &Bound<'_, PyAny>,
+    ) -> PyResult<(u32, Bound<'py, PyBytes>)> {
+        let (now, start) = (self.now(), axes::<u64>(offset)?);
+        match py.detach(|| now.packed(&start))? {
+            Some((mask, bytes)) => Ok((mask, PyBytes::new(py, &bytes))),
+            None => Err(PyKeyError::new_err(format!("nobody has written the chunk that begins at {start:?}"))),
+        }
+    }
+
+    /// Writes the chunk that begins at `offset`. `data` are its bytes, which are packed already as the filters of the dataset
+    /// would do it. `filter_mask` has a bit for each filter that was left out.
+    #[pyo3(signature = (offset, data, filter_mask=0))]
+    fn write_direct_chunk(
+        &self,
+        py: Python<'_>,
+        offset: &Bound<'_, PyAny>,
+        data: &Bound<'_, PyAny>,
+        filter_mask: u32,
+    ) -> PyResult<()> {
+        let (now, start) = (self.now(), axes::<u64>(offset)?);
+        let data = match data.cast::<PyBytes>() {
+            Ok(bytes) => bytes.clone(),
+            Err(_) => PyMemoryView::from(data)?.call_method0("tobytes")?.cast_into()?,
+        };
+        let bytes = data.as_bytes();
+        Ok(py.detach(|| now.put_packed(&start, filter_mask, bytes))?)
+    }
+
     /// Adds rows at the end of the first axis.
     fn append(&self, data: &Bound<'_, PyAny>) -> PyResult<()> {
         let now = self.now();

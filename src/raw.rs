@@ -2,12 +2,15 @@
 
 use bolide_base::{Array, DType, steady};
 
-use crate::attribute::Attribute;
+use crate::attribute::{self, Attribute};
 use crate::canvas::Canvas;
+use crate::change::Draft;
 use crate::columns::{Column, Item, Want};
 use crate::dataset::Dataset;
 use crate::datatype::{Class, Datatype};
 use crate::error::Result;
+use crate::file::{Attributes, File};
+use crate::object::{Header, kind, place_of_shared};
 use crate::request::{Request, in_a_row};
 use crate::store::Store;
 use crate::values::{Pointer, Texts, Values, lists, resolve};
@@ -44,6 +47,48 @@ pub enum InHeap {
     Regions(Vec<Option<Pointer>>),
 }
 
+/// What a file writes about an object, in front of everything that belongs to it.
+#[derive(Hash)]
+pub struct Described {
+    /// How many hard links lead to it.
+    pub names: u32,
+    /// When it has changed, in seconds since 1970, if the file says that.
+    pub time: Option<u32>,
+    /// The kind, the flags and the bytes of each message.
+    pub messages: Vec<(u16, u8, Vec<u8>)>,
+}
+
+impl File {
+    /// What the file writes about the object at this address.
+    pub fn describe(&self, address: u64) -> Result<Described> {
+        self.store.look(|| {
+            let draft = Draft::read(&self.store, address)?;
+            let messages = draft.lines.into_iter().map(|line| (line.kind, line.flags, line.data)).collect();
+            Ok(Described { names: draft.names, time: draft.header.time(), messages })
+        })
+    }
+}
+
+impl Attributes {
+    /// Where the type is that a dataset shares with others because it has a name of its own, or that an attribute of this name
+    /// shares.
+    pub fn named_type(&self, name: Option<&str>) -> Result<Option<u64>> {
+        let store = &self.file.store;
+        store.look(|| {
+            let header = Header::read(store, self.address_now()?)?;
+            let Some(name) = name else {
+                let message = header.find(kind::DATATYPE).filter(|message| message.is_shared());
+                return message.map_or(Ok(None), |message| place_of_shared(store, message.data()));
+            };
+            let all = attribute::messages(store, &header)?;
+            let mut own = all
+                .iter()
+                .filter(|(_, message)| attribute::name_of(message).is_ok_and(|found| found == name.as_bytes()));
+            Ok(own.next().and_then(|(_, message)| attribute::named_type(store, message)))
+        })
+    }
+}
+
 impl Dataset {
     /// Reads some boxes, one after the other, which have so many elements together.
     pub fn load_raw(&self, requests: &[Request], count: usize, threads: Option<usize>) -> Result<Raw> {
@@ -63,7 +108,7 @@ impl Dataset {
 impl Dataset {
     /// An element that nobody has written, or None if all of its bytes are 0.
     pub fn fill_raw(&self) -> Result<Option<Raw>> {
-        let fill = self.about.fill();
+        let fill = &self.about.named_fill;
         if fill.is_empty() {
             return Ok(None);
         }

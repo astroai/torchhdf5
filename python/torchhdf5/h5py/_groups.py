@@ -8,10 +8,13 @@ from contextlib import contextmanager
 import numpy as np
 
 from .. import _native
-from ._base import HLObject, Identifier, ItemsViewHDF5, KeysViewHDF5, ValuesViewHDF5, text_of
+from ._base import HLObject, ItemsViewHDF5, KeysViewHDF5, ValuesViewHDF5, text_of
 from ._dataset import Dataset
-from ._new import create
+from ._new import TUNING, create
+from ._objects import as_new
 from ._types import Kind, Reference
+from .h5g import GroupID
+from .h5t import TypeID, typewrap
 
 
 class HardLink:
@@ -50,18 +53,14 @@ class ExternalLink:
         return f'<ExternalLink to "{self.path}" in file "{self.filename}"'
 
 
-class GroupIdentifier(Identifier):
-    """What programs ask of the low-level object behind a group."""
-
-
-class TypeIdentifier(Identifier):
-    """What programs ask of the low-level object behind a type."""
-
-
 class Datatype(HLObject):
     """A type with a name of its own in the file."""
 
-    _low = TypeIdentifier
+    _low = TypeID
+
+    @property
+    def id(self):
+        return typewrap(self._it._message, self)
 
     @property
     def dtype(self):
@@ -91,7 +90,7 @@ def wrap(native, home):
 class Group(HLObject):
     """A group. It is used like a dict, and a path with slashes leads through groups."""
 
-    _low = GroupIdentifier
+    _low = GroupID
 
     # --- like a dict ---
 
@@ -161,13 +160,19 @@ class Group(HLObject):
     def __setitem__(self, name, obj):
         name = text_of(name)
         if isinstance(obj, HLObject):
-            self._it[name] = obj._it
+            with as_new("create link", OSError):
+                self._it[name] = obj._it
         elif isinstance(obj, SoftLink):
-            self._it[name] = _native.SoftLink(obj.path)
+            with as_new("synchronously create soft link", OSError):
+                self._it[name] = _native.SoftLink(obj.path)
         elif isinstance(obj, ExternalLink):
-            self._it[name] = _native.ExternalLink(obj.filename, obj.path)
+            with as_new("create external link", RuntimeError):
+                self._it[name] = _native.ExternalLink(obj.filename, obj.path)
         elif isinstance(obj, np.dtype):
-            _native._name_type(self._it, name, Kind.of(obj).message())
+            with as_new("commit datatype synchronously", KeyError):
+                _native._name_type(self._it, name, Kind.of(obj).message())
+        elif name in self:
+            raise OSError("Unable to create link (name already exists)")
         else:
             self.create_dataset(name, data=obj)
 
@@ -240,7 +245,8 @@ class Group(HLObject):
         if track_times not in (None, True, False):
             raise TypeError("track_times must be either True or False")
         track_order = bool(self._home.config.track_order if track_order is None else track_order)
-        return self._new(name, lambda name: self._it.create_group(name, track_order=track_order))
+        with as_new("synchronously create group"):
+            return self._new(name, lambda name: self._it.create_group(name, track_order=track_order))
 
     def require_group(self, name):
         """The group with this name, which is made if it is not there."""
@@ -253,13 +259,27 @@ class Group(HLObject):
 
     def create_dataset(self, name, shape=None, dtype=None, data=None, **kwds):
         """Makes a dataset, from `data` or with a `shape` and a `dtype`. Without a name, it has none until it gets one."""
-        return self._new(name, lambda name: create(self._it, name, shape, dtype, data, dict(kwds), self._home.config))
+        plist = kwds.pop("dcpl", None)
+        if plist is not None:
+            # Whatever is said by name counts more.
+            kwds = {**plist._options(), **kwds}
+        return self._new_dataset(name, shape, dtype, kwds, data)
+
+    def _new_dataset(self, name, shape, dtype, options, data=None):
+        config = self._home.config
+        with as_new("synchronously create dataset"):
+            found = self._new(name, lambda name: create(self._it, name, shape, dtype, data, dict(options), config))
+        found._tuning = {name: value for name, value in options.items() if name in TUNING}
+        return found
 
     def create_dataset_like(self, name, other, **kwupdate):
         """Makes a dataset with the shape, the type and the filters of another one, and without its elements."""
         same = ("shape", "dtype", "chunks", "compression", "compression_opts", "scaleoffset", "shuffle", "fletcher32")
         for key in (*same, "fillvalue"):
             kwupdate.setdefault(key, getattr(other, key))
+        plist = other.id.get_create_plist()
+        kwupdate.setdefault("track_times", plist.get_obj_track_times())
+        kwupdate.setdefault("track_order", plist.get_attr_creation_order() > 0)
         if other.maxshape != other.shape:
             kwupdate.setdefault("maxshape", other.maxshape)
         return self.create_dataset(name, **kwupdate)
@@ -283,11 +303,13 @@ class Group(HLObject):
                 raise TypeError(f"Datatypes do not exactly match (existing {dataset.dtype} vs new {dtype})")
         elif not np.can_cast(dtype, dataset.dtype):
             raise TypeError(f"Datatypes cannot be safely cast (existing {dataset.dtype} vs new {dtype})")
+        dataset._tuning = {name: value for name, value in kwds.items() if name in TUNING}
         return dataset
 
     def create_virtual_dataset(self, name, layout, fillvalue=None):
         """Makes a dataset whose elements are in others, as a `VirtualLayout` says."""
-        return self._new(name, lambda name: self._it.create_virtual_dataset(name, layout._native, fillvalue, False))
+        with as_new("synchronously create dataset"):
+            return self._new(name, lambda name: self._it.create_virtual_dataset(name, layout._native, fillvalue, False))
 
     @contextmanager
     def build_virtual_dataset(self, name, shape, dtype, maxshape=None, fillvalue=None):
@@ -323,13 +345,21 @@ class Group(HLObject):
         else:
             dest = text_of(dest)
         flags = {"shallow": shallow, "expand_soft": expand_soft, "expand_external": expand_external}
-        self._it.copy(source, dest, name, **flags, expand_refs=expand_refs, without_attrs=without_attrs)
+        try:
+            with as_new("synchronously copy object", RuntimeError):
+                self._it.copy(source, dest, name, **flags, expand_refs=expand_refs, without_attrs=without_attrs)
+        except KeyError as error:
+            raise RuntimeError(f"Unable to synchronously copy object (object {error} doesn't exist)") from None
 
     def move(self, source, dest):
         """Gives something another name."""
         source, dest = text_of(source), text_of(dest)
         if source != dest:
-            self._it.move(source, dest)
+            try:
+                with as_new("move link"):
+                    self._it.move(source, dest)
+            except KeyError:
+                raise ValueError("Unable to move link (name doesn't exist)") from None
 
     def visit(self, func):
         """Calls a function with the path of everything below this group, until it gives something else than None."""

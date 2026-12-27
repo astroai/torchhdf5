@@ -5,6 +5,7 @@
 
 pub mod dataset;
 pub mod elements;
+pub mod heap;
 pub mod out;
 pub mod pack;
 pub mod pen;
@@ -19,7 +20,7 @@ use crate::object::kind;
 use dataset::{New, attribute};
 pub use elements::{Data, Field};
 use out::Out;
-pub use pack::{Codec, Packing, Split};
+pub use pack::{Codec, FillTime, Packing, Split};
 pub use pen::Type;
 use pen::{NOWHERE, Pen};
 use sink::Sink;
@@ -143,7 +144,7 @@ impl Writer {
     /// Gives an attribute to a group or to a dataset. The path of the root is empty.
     pub fn attribute(&mut self, path: &str, name: &str, data: Data<'_>, shape: &[usize]) -> Result<()> {
         let Some(id) = self.find(path)? else { return argument(format!("there is no {path} in this file")) };
-        let message = attribute(&mut self.sink, name, &data, shape, None)?;
+        let message = attribute(&mut self.sink, name, &data, shape, None, None)?;
         let attributes = &mut self.objects[id].attributes;
         if attributes.len() >= MOST_BYTES {
             return argument("an object has at most 65535 attributes");
@@ -198,9 +199,17 @@ impl Writer {
                 messages.push((kind::REFERENCE_COUNT, Pen(vec![0]).u32(object.names).0));
             }
             if !object.attributes.is_empty() {
-                let count = object.attributes.len() as u16;
-                messages.push((kind::ATTRIBUTE_INFO, Pen(vec![0, 1]).u16(count).all(&[NOWHERE; 2]).0));
-                messages.extend(object.attributes.into_iter().map(|(_, message)| (kind::ATTRIBUTE, message)));
+                let info = Pen(vec![0, 1]).u16(object.attributes.len() as u16);
+                if object.attributes.iter().any(|(_, message)| message.len() > MOST_BYTES) {
+                    let all = (0..).zip(&object.attributes);
+                    let items: Vec<_> =
+                        all.map(|(order, (_, message))| heap::Item { order, message, place: None }).collect();
+                    let places = heap::attributes(&mut self.sink, &items, false)?;
+                    messages.push((kind::ATTRIBUTE_INFO, info.put(&places).0));
+                } else {
+                    messages.push((kind::ATTRIBUTE_INFO, info.all(&[NOWHERE; 2]).0));
+                    messages.extend(object.attributes.into_iter().map(|(_, message)| (kind::ATTRIBUTE, message)));
+                }
             }
             addresses[id] = self.sink.add(&pen::object(&messages))?;
         }
