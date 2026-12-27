@@ -3,9 +3,9 @@ members = ["codecs", "module"]
 
 # What torchhdf5 shares with the other readers. A program that uses several of them needs the same commit in all.
 [workspace.dependencies]
-bolide-base = { git = "https://github.com/astroai/bolide", rev = "26263dfbb3021800b0c0001416f3517e926cb7e2" }
-bolide-map = { git = "https://github.com/astroai/bolide", rev = "26263dfbb3021800b0c0001416f3517e926cb7e2" }
-bolide-pack = { git = "https://github.com/astroai/bolide", rev = "26263dfbb3021800b0c0001416f3517e926cb7e2" }
+bolide-base = { git = "https://github.com/astroai/bolide", rev = "09ae4a79d4eea18c6947daedf4394adca62b8fb6" }
+bolide-map = { git = "https://github.com/astroai/bolide", rev = "09ae4a79d4eea18c6947daedf4394adca62b8fb6" }
+bolide-pack = { git = "https://github.com/astroai/bolide", rev = "09ae4a79d4eea18c6947daedf4394adca62b8fb6" }
 
 [package]
 name = "torchhdf5"

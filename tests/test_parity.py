@@ -27,7 +27,6 @@ def test_real_files(path):
 
 # What h5py reads and we do not, or the other way round, in the files with which the HDF Group tests its library.
 KNOWN = {
-    "h5ex_d_zfp.h5": "zfp",
     "filter_fail.h5": "a filter that nobody has",
     "h5clear_mdc_image.h5": "an image of the metadata cache",
     "tcomplex_be.h5": "h5py does not turn around the bytes of numbers in lists",
