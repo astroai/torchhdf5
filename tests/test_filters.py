@@ -305,7 +305,8 @@ def test_load_filters(tmp_path):
 def test_functions_of_h5py():
     h5z = ours_h5py.h5z
     assert Path(h5z.__file__) == Path(h5py.h5z.__file__)
-    for number in 0, 1, 2, 4, 299, 307, 32001, 32013, 32024:
+    # That of Windows has no szip, which is number 4. Here, it is always there.
+    for number in 0, 1, 2, *([4] if "szip" in h5py.filters.decode else []), 299, 307, 32001, 32013, 32024:
         assert h5z.filter_avail(number) == h5py.h5z.filter_avail(number), number
     assert h5z.get_filter_info(307) == h5z.get_filter_info(32013) == 3
     assert h5z.get_filter_info(5) == h5z.FILTER_CONFIG_DECODE_ENABLED

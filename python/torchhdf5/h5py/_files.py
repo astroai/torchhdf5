@@ -1,5 +1,6 @@
 """Files."""
 
+import contextlib
 import errno
 import io
 import itertools
@@ -8,7 +9,7 @@ import tempfile
 from collections import defaultdict
 from threading import RLock
 from types import SimpleNamespace
-from weakref import WeakSet, WeakValueDictionary
+from weakref import WeakSet, WeakValueDictionary, finalize
 
 import torchhdf5
 
@@ -100,7 +101,8 @@ class Shared:
     def descriptor(self, path):
         """The number that the system has for the file, which stays open for that."""
         if self._descriptor is None:
-            self._descriptor = os.open(path, os.O_RDONLY)
+            flags = os.O_RDWR if self.native.mode == "r+" else os.O_RDONLY
+            self._descriptor = os.open(path, flags | getattr(os, "O_BINARY", 0))
         return self._descriptor
 
     def leave(self):
@@ -357,6 +359,9 @@ LOCKING |= {True: (True, False), "true": (True, False), False: (False, False), "
 
 def _on_disk(path, mode, locking, open_it):
     """A file with a path. If this process has it open already, both are the same one."""
+    if os.name == "nt" and mode != "x" and os.path.isdir(path):
+        # Windows does not say that it is a folder, and neither does h5py there.
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
     known = Shared.of(path)
     if known and mode == "w":
         text = "Unable to synchronously create file (unable to truncate a file which is already open)"
@@ -396,6 +401,22 @@ def _changes_alone(path, start):
     return head[8] >= 3 and head[11] & 0b101 == 1
 
 
+class _Temporary:
+    """A file that goes away with this object. Windows lets nobody else open one of `NamedTemporaryFile`."""
+
+    def __init__(self, folder, content):
+        descriptor, self.name = tempfile.mkstemp(".h5", dir=folder)
+        self.close = finalize(self, _remove, self.name, os.getpid())
+        with open(descriptor, "wb") as file:
+            file.write(content)
+
+
+def _remove(path, process):
+    if os.getpid() == process:
+        with contextlib.suppress(OSError):
+            os.remove(path)
+
+
 def _in_memory(back, path, mode, open_it):
     """A file that nobody else sees, for a file that is only in memory."""
     folder = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
@@ -410,9 +431,7 @@ def _in_memory(back, path, mode, open_it):
             before = file.read()
     if mode == "x" and before:
         raise FileExistsError(errno.EEXIST, "Unable to synchronously create file (there is something in it)", path)
-    temporary = tempfile.NamedTemporaryFile(suffix=".h5", dir=folder)
-    temporary.write(before)
-    temporary.flush()
+    temporary = _Temporary(folder, before)
     shared = Shared(open_it(temporary.name, "w" if not before else "r+" if mode == "a" else mode))
     shared.back, shared.temporary = back, temporary
     return shared

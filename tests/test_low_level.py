@@ -2,7 +2,6 @@
 
 import subprocess
 import sys
-import tempfile
 
 import h5py
 import numpy as np

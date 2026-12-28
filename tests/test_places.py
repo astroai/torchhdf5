@@ -150,8 +150,9 @@ def test_a_closed_file(tmp_path, mode):
     assert whole.tolist() == [*range(6)] and part.tolist() == [2, 3] and some.tolist() == [*range(15)]
     assert (x.name, x.shape, chunks.compression) == ("/x", (6,), "gzip")
     assert repr(file).endswith(": closed>") and repr(group) == "<Group /group: closed>"
-    ways = [file.keys, file.load, file.flush, file.walk, group.keys, x.read, attrs.keys, lambda: file["x"], lambda: x[2]]
-    ways += [lambda: chunks[:], lambda: chunks[[3, 500]], lambda: file["none"][:], lambda: attrs["unit"], lambda: len(file)]
+    ways = [file.keys, file.load, file.flush, file.walk, group.keys, x.read, attrs.keys, lambda: file["x"]]
+    ways += [lambda: chunks[:], lambda: chunks[[3, 500]], lambda: x[2], lambda: file["none"][:]]
+    ways += [lambda: attrs["unit"], lambda: len(file)]
     ways += [lambda: samples[1], lambda: samples[[0, 1]], lambda: "x" in file, lambda: pickle.dumps(x)]
     ways += [lambda: h5.join([x, x])[:]]
     if mode == "r+":
