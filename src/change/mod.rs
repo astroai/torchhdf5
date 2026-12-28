@@ -37,6 +37,7 @@ use crate::object::Header;
 use crate::store::Store;
 use crate::write::out::{Out, Piece, keep};
 use crate::write::pen::Pen;
+use crate::write::tree;
 
 /// The file grows by at least so many bytes, so that its length is not written for each dataset.
 const GROWTH: (u64, u64) = (64 << 10, 64 << 20);
@@ -83,7 +84,7 @@ struct Front {
     base: u64,
     version: u8,
     bytes: Vec<u8>,
-    /// Where the file ends, as it says.
+    /// Where the file ends, as it says, or as it is if it is longer.
     end: u64,
 }
 
@@ -94,7 +95,7 @@ impl Front {
             return unsupported("only files with addresses of 8 bytes can be changed");
         }
         let base = store.position(0, 0)?;
-        let bytes = store.bytes(0, 48.min(store.len()))?.to_vec();
+        let bytes = store.bytes(0, 52.min(store.len()))?.to_vec();
         let version = bytes[8];
         let short = |at: usize| usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
         let halves = match version {
@@ -107,6 +108,9 @@ impl Front {
         if front.end > store.len() {
             return damaged("a part of the file is missing");
         }
+        // Some programs put bytes of their own behind the end. Or the number is damaged, and new things must not come to
+        // where others are.
+        front.end = store.len();
         Ok((front, halves))
     }
 
@@ -183,7 +187,8 @@ impl Changes {
         const FREE: u16 = 0x17;
         const HALVES: u16 = 0x13;
         let (front, halves) = Front::read(store)?;
-        let mut halves = halves.unwrap_or(Halves { list: 4, group: 16, chunks: 32 });
+        let mut halves =
+            halves.unwrap_or(Halves { list: tree::HALVES.0, group: tree::HALVES.1, chunks: tree::OF_CHUNKS });
         if let Some(extension) = store.extension() {
             let header = Header::read(store, extension)?;
             if let Some(message) = header.find(HALVES) {
@@ -204,9 +209,7 @@ impl Changes {
         if [halves.list, halves.group, halves.chunks].iter().any(|half| !(1..=1 << 14).contains(half)) {
             return damaged("the superblock has impossible sizes");
         }
-        let mut rooms = Rooms::new(front.end, front.base);
-        // Some programs put bytes of their own behind the end.
-        rooms.clean = store.len();
+        let rooms = Rooms::new(front.end, front.base);
         let trays = BTreeMap::new();
         let state = State { claim, path, front, rooms, halves, threads, piece: None, trays, waiting: 0, clock: 0 };
         Ok(Self(Some(Box::new(state))))
@@ -394,6 +397,10 @@ impl Out for Hand<'_> {
 
     fn is_newer(&self) -> bool {
         self.state.front.version >= 3
+    }
+
+    fn half_of_chunks(&self) -> usize {
+        self.state.halves.chunks
     }
 
     fn take_piece(&mut self) -> Option<Piece> {

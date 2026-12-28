@@ -1,5 +1,6 @@
 """Files that change. `edits.py` has the random ones."""
 
+import ctypes
 import multiprocessing
 import os
 import pickle
@@ -732,3 +733,73 @@ def test_groups_with_many_links(tmp_path, kind, start):
             for name in names[:1000]:
                 del file["group"][name]
     assert path.stat().st_size < size + 200_000
+
+
+@pytest.mark.parametrize("half", [5, 64])
+@pytest.mark.parametrize("version", [1, 2, 3])
+def test_other_sizes_of_nodes(tmp_path, version, half):
+    """A program can say how many chunks or links a node has. Only then, a superblock has version 1."""
+    libraries = list(Path(h5py.__file__).parents[1].glob("h5py.libs/*hdf5-*"))
+    if not libraries:
+        pytest.skip("there is no library of h5py to call")
+    library = ctypes.CDLL(str(libraries[0]))
+    made, access = h5py.h5p.create(h5py.h5p.FILE_CREATE), h5py.h5p.create(h5py.h5p.FILE_ACCESS)
+    assert library.H5Pset_istore_k(ctypes.c_int64(made.id), ctypes.c_uint(half)) >= 0
+    assert library.H5Pset_sym_k(ctypes.c_int64(made.id), ctypes.c_uint(half - 1), ctypes.c_uint(half - 2)) >= 0
+    lowest = [h5py.h5f.LIBVER_EARLIEST, h5py.h5f.LIBVER_V18, h5py.h5f.LIBVER_V110][version - 1]
+    access.set_libver_bounds(lowest, h5py.h5f.LIBVER_LATEST)
+    path = tmp_path / "a.h5"
+    numbers = np.arange(10_000).reshape(100, 100)
+    with h5py.File(h5py.h5f.create(bytes(path), h5py.h5f.ACC_EXCL, made, access)) as file:
+        file["plain"] = numbers
+        file.create_dataset("chunks", data=numbers, chunks=(3, 3))
+        for i in range(200):
+            file[f"links/{i}"] = i
+    assert path.read_bytes()[8] == version
+    with h5.File(path, "r+") as file:
+        file["more"] = numbers
+        file.create_dataset("more chunks", data=numbers, chunks=(3, 3), maxshape=(None, 100))
+        file["chunks"][50:] = 7
+        for i in range(0, 200, 3):
+            del file[f"links/{i}"]
+        for i in range(200, 300):
+            file[f"links/{i}"] = i
+            file[f"other links/{i}"] = i
+    links = {str(i) for i in range(300) if i >= 200 or i % 3}
+    with h5py.File(path, "r+") as file:
+        assert (file["chunks"][:50] == numbers[:50]).all() and (file["chunks"][50:] == 7).all()
+        assert all((file[name][...] == numbers).all() for name in ("plain", "more", "more chunks"))
+        assert set(file["links"]) == links and all(file["links"][name][()] == int(name) for name in links)
+        assert set(file["other links"]) == {str(i) for i in range(200, 300)}
+        file["more chunks"].resize(150, axis=0)
+        file["more chunks"][100:] = 9
+        file["other links/x"] = 1
+    with h5.File(path) as file:
+        assert (file["more chunks"][100:] == 9).all() and (file["more chunks"][:100].numpy() == numbers).all()
+        assert set(file["links"]) == links and len(file["other links"]) == 101
+
+
+def test_bytes_behind_the_end(tmp_path):
+    """Nobody knows whose they are, so they stay. If a damaged file says that it ends too early, they are its own."""
+    path = tmp_path / "a.h5"
+    with h5py.File(path, "w") as file:
+        file["one"] = np.arange(1000)
+    length = path.stat().st_size
+    with path.open("ab") as file:
+        file.write(b"somebody" * 100)
+    with h5.File(path, "r+"):
+        pass
+    assert path.read_bytes()[length:] == b"somebody" * 100
+    with h5.File(path, "r+") as file:
+        file["two"] = np.arange(5000)
+    assert path.read_bytes()[length:][:800] == b"somebody" * 100
+    with h5py.File(path) as file:
+        assert (file["one"][...] == np.arange(1000)).all() and (file["two"][...] == np.arange(5000)).all()
+    with path.open("r+b") as file:
+        file.seek(40)
+        file.write((900).to_bytes(8, "little"))
+    with h5.File(path, "r+") as file:
+        file["three"] = np.arange(5000)
+    with h5py.File(path) as file:
+        assert (file["one"][...] == np.arange(1000)).all() and (file["two"][...] == np.arange(5000)).all()
+        assert (file["three"][...] == np.arange(5000)).all()

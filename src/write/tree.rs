@@ -4,8 +4,8 @@ use super::out::Out;
 use super::pen::{NOWHERE, Pen};
 use crate::error::Result;
 
-/// Half of the most children of a node. A file of this kind cannot say other numbers than these.
-const OF_CHUNKS: usize = 32;
+/// Half of the most children of a node, if a file says nothing else.
+pub const OF_CHUNKS: usize = 32;
 const OF_LISTS: usize = 16;
 /// The most links of a list.
 const LINKS: usize = 8;
@@ -82,7 +82,8 @@ pub fn chunks(out: &mut dyn Out, places: &[Place], grid: &[u64], chunk: &[u64], 
     // The last key is behind the last chunk on every axis.
     let end: Vec<u64> = start(places.len() as u64 - 1).iter().zip(chunk).map(|(start, chunk)| start + chunk).collect();
     keys.push(Pen::default().u64(0).all(&end).u64(element).0);
-    tree(out, 1, OF_CHUNKS, keys, places.iter().map(|place| place.address).collect())
+    let half = out.half_of_chunks();
+    tree(out, 1, half, keys, places.iter().map(|place| place.address).collect())
 }
 
 /// A table of links, which is quicker to search than a list. Each leads to an address, or to a path. The answer is a message

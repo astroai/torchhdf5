@@ -1,5 +1,6 @@
 """Files to begin with: python fuzz/seeds.py [FOLDER]... Small HDF5 files in these folders are added."""
 
+import random
 import shutil
 import sys
 from pathlib import Path
@@ -28,6 +29,11 @@ def main(folders):
             path = files / f"{name}_{version}.h5"
             with h5py.File(path, "w", libver=version) as file:
                 file.create_dataset("x", data=data, chunks=(20, 20), **dict(options))
+    # The same ones with random steps at the end, for the target that changes them.
+    dice, changed = random.Random(0), HERE / "corpus/changes"
+    changed.mkdir(parents=True, exist_ok=True)
+    for path in sorted(files.glob("*.h5")):
+        (changed / path.name).write_bytes(path.read_bytes() + dice.randbytes(32))
 
 
 if __name__ == "__main__":

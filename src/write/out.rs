@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use super::tree::OF_CHUNKS;
 use crate::error::Result;
 
 /// A piece of the heap for texts and lists that has room for more. It has the usual length.
@@ -23,6 +24,11 @@ pub trait Out {
     /// Whether others can read the file while it changes. Only newer programs know such files.
     fn is_newer(&self) -> bool {
         false
+    }
+
+    /// Half of the most chunks of a node of their index, if that is a tree. Some files have another number than most.
+    fn half_of_chunks(&self) -> usize {
+        OF_CHUNKS
     }
 
     /// Room for so many bytes at a multiple of `unit`. The answer is where that is.
