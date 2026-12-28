@@ -3,7 +3,7 @@
 
 use bolide_base::{Array, DType, Element, pool};
 
-use crate::error::{Result, unsupported};
+use crate::error::{Result, argument, unsupported};
 use crate::look::share;
 
 /// A number that somebody has noted about a dataset, which can have another type than its elements.
@@ -92,15 +92,19 @@ pub fn other_sign(dtype: DType) -> DType {
 /// So many numbers are one piece of work.
 const PIECE: usize = 1 << 16;
 
-/// What these numbers stand for, as `Float32` or `Float64`, with NaN for those that are missing.
-pub fn unpack(raw: &Array, meaning: &Meaning, dtype: DType, threads: Option<usize>) -> Result<Array> {
+/// What these numbers stand for, as `Float32` or `Float64`, with NaN for those that are missing. They can come from several
+/// datasets that note other things: the first of `parts` is about so many numbers, and so on.
+pub fn unpack(raw: &Array, parts: &[(usize, &Meaning)], dtype: DType, threads: Option<usize>) -> Result<Array> {
+    if parts.iter().map(|(count, _)| count).sum::<usize>() != raw.shape().iter().product::<usize>() {
+        return argument("these parts have together another number of elements");
+    }
     let mut out = Array::new(dtype, raw.shape())?;
     let threads = threads.unwrap_or_else(pool::available).max(1);
     macro_rules! of_type {
         ($($dtype:ident $number:ty),*) => {
             match (raw.dtype(), dtype) {
-                $((DType::$dtype, DType::Float32) => fill::<$number, f32>(raw, meaning, &mut out, threads),)*
-                $((DType::$dtype, DType::Float64) => fill::<$number, f64>(raw, meaning, &mut out, threads),)*
+                $((DType::$dtype, DType::Float32) => fill::<$number, f32>(raw, parts, &mut out, threads),)*
+                $((DType::$dtype, DType::Float64) => fill::<$number, f64>(raw, parts, &mut out, threads),)*
                 _ => return unsupported(format!(
                     "{} as {} with a scale. That is there for float32 and float64", raw.dtype().name(), dtype.name()
                 )),
@@ -113,25 +117,29 @@ pub fn unpack(raw: &Array, meaning: &Meaning, dtype: DType, threads: Option<usiz
     Ok(out)
 }
 
-fn fill<P: Packed, F: Float>(raw: &Array, meaning: &Meaning, out: &mut Array, threads: usize) -> Result<()> {
-    let least = meaning.least.and_then(P::of).unwrap_or(P::LEAST);
-    let most = meaning.most.and_then(P::of).unwrap_or(P::MOST);
-    let missing: Vec<P> = meaning.missing.iter().filter_map(|&note| P::of(note)).collect();
-    let (scale, offset) = (meaning.scale, meaning.offset);
-    let work = |(raw, out): (&[P], &mut [F])| {
+fn fill<P: Packed, F: Float>(raw: &Array, parts: &[(usize, &Meaning)], out: &mut Array, threads: usize) -> Result<()> {
+    let work = |(meaning, raw, out): (&Meaning, &[P], &mut [F])| {
+        let least = meaning.least.and_then(P::of).unwrap_or(P::LEAST);
+        let most = meaning.most.and_then(P::of).unwrap_or(P::MOST);
+        let (scale, offset) = (meaning.scale, meaning.offset);
         for (out, &raw) in out.iter_mut().zip(raw) {
             let is_there = raw >= least && raw <= most;
             *out = F::of(if is_there { raw.double() * scale + offset } else { f64::NAN });
         }
-        for &missing in &missing {
+        for missing in meaning.missing.iter().filter_map(|&note| P::of(note)) {
             for (out, &raw) in out.iter_mut().zip(raw) {
                 *out = if raw == missing { F::of(f64::NAN) } else { *out };
             }
         }
         Result::Ok(())
     };
-    let raw = raw.numbers::<P>().chunks(PIECE);
-    let pieces: Vec<_> = raw.zip(out.numbers_mut::<F>().chunks_mut(PIECE)).collect();
+    let (mut raw, mut out, mut pieces) = (raw.numbers::<P>(), out.numbers_mut::<F>(), vec![]);
+    for &(count, meaning) in parts {
+        let (some, others) = raw.split_at(count);
+        let (to, rest) = std::mem::take(&mut out).split_at_mut(count);
+        pieces.extend(some.chunks(PIECE).zip(to.chunks_mut(PIECE)).map(|(raw, out)| (meaning, raw, out)));
+        (raw, out) = (others, rest);
+    }
     let threads = if pieces.len() < 2 { 1 } else { threads };
     pool::run_each(pieces, threads, share(work))
 }
@@ -149,7 +157,7 @@ mod tests {
         let raw = Array::of(&[-1i16, 0, 1, 9, i16::MIN], &[5]).unwrap();
         let about =
             Meaning { least: Some(Note::Float(-5.)), ..meaning(0.5, 10., &[Note::Whole(9), Note::Whole(1 << 40)]) };
-        let found = unpack(&raw, &about, DType::Float32, Some(1)).unwrap();
+        let found = unpack(&raw, &[(5, &about)], DType::Float32, Some(1)).unwrap();
         let found: &[f32] = found.numbers();
         assert_eq!(found[..3], [9.5, 10., 10.5]);
         assert!(found[3].is_nan() && found[4].is_nan());
@@ -159,7 +167,7 @@ mod tests {
     fn floats_keep_what_they_are() {
         let numbers = [0.1f32, f32::NAN, 1e20, f32::INFINITY, -3e-42];
         let about = meaning(1., 0., &[Note::Float(1e20)]);
-        let found = unpack(&Array::of(&numbers, &[5]).unwrap(), &about, DType::Float32, None).unwrap();
+        let found = unpack(&Array::of(&numbers, &[5]).unwrap(), &[(5, &about)], DType::Float32, None).unwrap();
         let found: &[f32] = found.numbers();
         assert_eq!([found[0], found[3], found[4]], [numbers[0], numbers[3], numbers[4]]);
         assert!(found[1].is_nan() && found[2].is_nan());
@@ -168,7 +176,18 @@ mod tests {
     #[test]
     fn other_types_are_an_error() {
         let raw = Array::of(&[1u8, 2], &[2]).unwrap();
-        assert!(unpack(&raw, &meaning(1., 0., &[]), DType::Int32, None).is_err());
-        assert!(unpack(&Array::of(&[[1f32, 2.]], &[1]).unwrap(), &meaning(1., 0., &[]), DType::Float32, None).is_err());
+        let same = &meaning(1., 0., &[]);
+        assert!(unpack(&raw, &[(2, same)], DType::Int32, None).is_err());
+        assert!(unpack(&Array::of(&[[1f32, 2.]], &[1]).unwrap(), &[(1, same)], DType::Float32, None).is_err());
+        assert!(unpack(&raw, &[(1, same)], DType::Float32, None).is_err());
+    }
+
+    #[test]
+    fn parts_have_meanings_of_their_own() {
+        let raw = Array::of(&[1u8, 2, 3, 4], &[2, 2]).unwrap();
+        let (one, other) = (meaning(10., 0., &[]), meaning(1., 0.5, &[Note::Whole(3)]));
+        let found = unpack(&raw, &[(1, &one), (0, &one), (3, &other)], DType::Float64, None).unwrap();
+        let found: &[f64] = found.numbers();
+        assert!(found[..2] == [10., 2.5] && found[2].is_nan() && found[3] == 4.5);
     }
 }

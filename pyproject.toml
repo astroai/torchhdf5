@@ -33,3 +33,5 @@ ignore = ["B905"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# The files of tests that pass are gigabytes.
+tmp_path_retention_policy = "failed"

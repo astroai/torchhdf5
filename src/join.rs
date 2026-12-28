@@ -158,6 +158,12 @@ impl Joined {
         self.files.iter().map(|file| &file.store).collect()
     }
 
+    /// One of the datasets, as it is now.
+    #[cfg_attr(not(feature = "python"), expect(dead_code, reason = "only Python looks at their notes"))]
+    pub(crate) fn piece(&self, i: usize) -> Option<Result<Dataset>> {
+        self.pieces.get(i).map(Piece::open)
+    }
+
     /// The shape of the chunks, if all of them have the same.
     pub(crate) fn chunks(&self) -> Option<&[u64]> {
         let first = self.chunks.first()?;

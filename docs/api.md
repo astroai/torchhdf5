@@ -391,7 +391,8 @@ length on all other axes.
 
 `sources` are datasets, or paths of files that all have a dataset with this `name`. Files are opened when something of
 them is wanted, so there can be more of them than a process may have open. `library` and the other choices are those
-of `File`. The attributes are those of the first dataset, and `parts` says how many rows each of them has.
+of `File`. The attributes are those of the first dataset, and `parts` says how many rows each of them has. If each file
+has its own notes about what its numbers stand for, `Decoded` of the answer uses all of them.
 
 ```python
 images = h5.join(sorted(glob.glob("train-*.h5")), "images")
@@ -618,6 +619,8 @@ A dataset without any of these notes gives what it gives without this class.
 
 If `units` is something like "hours since 1970-01-01", the numbers come as `Times`. Texts of single characters come as
 whole texts.
+
+With datasets of many files that `join` has put together, each part has the notes of its own file.
 
 - **`shape`**
 - **`ndim`**

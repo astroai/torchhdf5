@@ -7,7 +7,8 @@ use super::*;
 ///
 /// `sources` are datasets, or paths of files that all have a dataset with this `name`. Files are opened when something of
 /// them is wanted, so there can be more of them than a process may have open. `library` and the other choices are those
-/// of `File`. The attributes are those of the first dataset, and `parts` says how many rows each of them has.
+/// of `File`. The attributes are those of the first dataset, and `parts` says how many rows each of them has. If each file
+/// has its own notes about what its numbers stand for, `Decoded` of the answer uses all of them.
 ///
 /// ```python
 /// images = h5.join(sorted(glob.glob("train-*.h5")), "images")

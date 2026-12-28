@@ -30,7 +30,25 @@ with h5py.File("data.h5", "r", library="numpy") as file:
 
 The module `torchhdf5.h5py` has the classes, functions and errors of h5py 3.16, and gives the same arrays of NumPy, with
 the same types. It also has most of the functions that few programs call directly, in `h5py.h5d`, `h5py.h5s` and so on.
-The tests of h5py itself run with it, and those of AnnData, xarray and Minari.
+
+The tests of h5py itself run with it: 808 pass, and `tests/h5py_own.py` has a reason for each of the 37 that are left out.
+So do the tests of other packages, which call h5py in all kinds of ways. `tests/packages.py` runs them:
+
+| Package | Tests that pass | with h5py itself |
+|---|--:|--:|
+| PyNWB | 7,962 | 7,958 |
+| AnnData | 2,944 | 2,944 |
+| HDMF | 2,913 | 2,912 |
+| Minari | 738 | 738 |
+| silx | 606 | 610 |
+| hdf5plugin | 591 | 594 |
+| xarray | 522 | 522 |
+| h5netcdf | 470 | 475 |
+| Keras | 275 | 275 |
+| nexusformat | 197 | 197 |
+| h5io | 81 | 81 |
+
+`tests/packages.py` also says why the others fail.
 
 ```python
 import torchhdf5.h5py as h5py

@@ -487,6 +487,43 @@ def test_units_of_time(tmp_path, units, begin):
     assert h5.Decoded(file["other"])[...].tolist() == [1]
 
 
+def test_many_files_with_notes_of_their_own(tmp_path):
+    """Programs that pack the pressure of each month as well as they can write another scale into each file."""
+    dice, truth, times = np.random.default_rng(9), [], []
+    for i, rows in enumerate((5, 0, 7, 1, 4)):
+        raw = dice.integers(-9, 9, (rows, 3), dtype="i2")
+        scale, offset, missing = 0.5 + i, 10.0 * i, i - 5
+        truth.append(np.where(raw == missing, np.nan, raw * scale + offset))
+        times += [datetime(2024, 1 + i, 1) + timedelta(hours=hour) for hour in range(rows)]
+        with h5py.File(tmp_path / f"{i}.nc", "w") as file:
+            file["x"], file["same"], file["t"] = raw, raw, np.arange(rows) * (1 if i % 2 else 60)
+            file["x"].attrs.update({"scale_factor": scale, "add_offset": offset, "_FillValue": np.int16(missing)})
+            file["same"].attrs["scale_factor"] = 2.0
+            file["t"].attrs["units"] = f"{'hours' if i % 2 else 'minutes'} since 2024-{1 + i:02}-01"
+            file["sign"] = raw
+            file["sign"].attrs["_Unsigned"] = "true" if i == 2 else "false"
+    truth, paths = np.concatenate(truth), [tmp_path / f"{i}.nc" for i in range(5)]
+    nested = h5.join([h5.join(paths[:2], "x"), *(h5.File(path)["x"] for path in paths[2:4]), h5.join(paths[4:], "x")])
+    for joined in (h5.join(paths, "x"), nested):
+        found = pickle.loads(pickle.dumps(h5.Decoded(joined, "float64")))
+        assert found.dtype == "float64" and len(found) == 17
+        some = [16, 0, 5, 4, 5, -1, 12]
+        keys = [..., (), slice(None), slice(3, 14), slice(2, 2), slice(1, None, 4), 11, -17, some]
+        keys += [np.array(some), np.arange(17) % 3 == 0, (slice(4, 13), 1), (some, slice(0, 2)), (..., 2), (6, 1), []]
+        for key in keys:
+            wanted = truth[key] if not isinstance(key, list) or key else truth[:0]
+            assert np.array_equal(found[key].numpy(), wanted, equal_nan=True), key
+        boxes = found.crops([[3, 0], [9, 1], [0, 0]], (6, 2)).numpy()
+        assert np.array_equal(boxes, np.stack([truth[3:9, :2], truth[9:15, 1:], truth[:6, :2]]), equal_nan=True)
+        assert np.array_equal(found.crops([3, 11], (4,)).numpy(), np.stack([truth[3:7], truth[11:15]]), equal_nan=True)
+        samples = h5.Samples(x=found, window=3)
+        assert np.array_equal(samples[[1, 14]]["x"].numpy(), np.stack([truth[1:4], truth[14:17]]), equal_nan=True)
+    assert h5.Decoded(h5.join(paths, "t"))[...].tolist() == times
+    assert h5.Decoded(h5.join(paths, "same")).ends is None
+    with pytest.raises(ValueError, match="numbers have a sign, and in others not"):
+        h5.Decoded(h5.join(paths, "sign"))
+
+
 def test_netcdf_against_its_library(tmp_path):
     netcdf = pytest.importorskip("netCDF4")
     dice, made = np.random.default_rng(6), []

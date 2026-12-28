@@ -1,11 +1,15 @@
 """What the numbers of a file stand for, as netCDF and CF note it next to them."""
 
 import re
+from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from itertools import accumulate, groupby
 from math import ceil, floor
 
 from ._native import _type_of
-from ._tables import Times
+from ._samples import listed
+from ._tables import UNITS, Times
 
 # What the netCDF library writes where nobody has written anything.
 NOTHING = {
@@ -35,51 +39,72 @@ class Decoded:
 
     If `units` is something like "hours since 1970-01-01", the numbers come as `Times`. Texts of single characters come as
     whole texts.
+
+    With datasets of many files that `join` has put together, each part has the notes of its own file.
     """
 
     def __init__(self, dataset, dtype=None):
-        about = {name: listed(dataset.attrs[name]) for name in NOTES if name in dataset.attrs}
-        self.dataset, self.about, self.times = dataset, None, None
+        # Notes about the numbers, or None if they are what they are, and before which row each of them ends.
+        self.dataset, self.notes, self.ends, self.times = dataset, None, None, None
         kind_of = _type_of(dataset)
-        self.itemsize = int.from_bytes(kind_of[4:8], "little")
-        self.is_text = dataset.ndim > 0 and kind_of[0] & 15 == 3 and self.itemsize == 1
+        self.is_text = dataset.ndim > 0 and kind_of[0] & 15 == 3 and int.from_bytes(kind_of[4:8], "little") == 1
         kind = "" if isinstance(dataset.dtype, dict) else str(dataset.dtype).removeprefix("torch.")
+        self.dtype, self.other_sign = dataset.dtype, False
         if not kind.startswith(("int", "uint", "float")):
-            self.dtype = dataset.dtype
             return
-        self.times = times(about.get("units", [""])[0], about.get("calendar", ["standard"])[0])
-        self.other_sign = kind.startswith("int") and str(about.get("_Unsigned", [""])[0]).lower() == "true"
-        self.other_sign |= kind.startswith("uint") and str(about.get("_Unsigned", [""])[0]).lower() == "false"
-        if self.other_sign:
-            kind = kind.removeprefix("u") if kind.startswith("u") else f"u{kind}"
-        missing = [self._changed(number) for name in ("_FillValue", "missing_value") for number in about.get(name, [])]
+        lengths, all_of_them = zip(*parts(dataset))
+        signs = {(note.get("_Unsigned") or [""])[0].lower() for note in all_of_them}
+        others = {sign == "true" if kind.startswith("int") else sign == "false" for sign in signs}
+        if len(others) > 1:
+            raise ValueError("in some of these files, the numbers have a sign, and in others not")
+        if others.pop() and not kind.startswith("float"):
+            self.other_sign, kind = True, kind.removeprefix("u") if kind.startswith("u") else f"u{kind}"
+        self.times = times(all_of_them[0])
+        notes = [self._note(about, kind) for about in all_of_them]
+        if any(note != notes[0] for note in notes):
+            self.notes, self.ends = notes, list(accumulate(lengths))
+        elif notes[0] != (1, 0, [], None, None) or self.other_sign:
+            self.notes = notes[:1]
+        if self.notes:
+            small = kind in ("float32", "int8", "uint8", "int16", "uint16") and self.times is None
+            self.dtype = dtype or ("float32" if small else "float64")
+
+    def _note(self, about, kind):
+        """What a file says about its numbers."""
+
+        def one(name):
+            return (about.get(name) or [None])[0]
+
+        def number(value):
+            """A note about numbers whose sign counts as a part of them, or the other way round."""
+            if value is None or isinstance(value, (str, bytes)) or not self.other_sign:
+                return None if isinstance(value, (str, bytes)) else value
+            bits = int(kind.lstrip("uint"))
+            value = int(value) % (1 << bits)
+            return value - (1 << bits) if kind.startswith("int") and value >> (bits - 1) else value
+
+        missing = [number(value) for name in ("_FillValue", "missing_value") for value in about.get(name, [])]
         nothing = NOTHING.get(kind)
-        if "_FillValue" not in about and nothing is not None and dataset.fillvalue == nothing:
+        if "_FillValue" not in about and nothing is not None and about["nothing"] == nothing:
             missing.append(nothing)
-        least, most = about.get("valid_range", (None, None))
-        least = about.get("valid_min", [None])[0] if least is None else least
-        most = about.get("valid_max", [None])[0] if most is None else most
-        scale, offset = (float(about.get(name, [other])[0]) for name, other in (("scale_factor", 1), ("add_offset", 0)))
+        least, most = about.get("valid_range") or (one("valid_min"), one("valid_max"))
+        scale, offset = one("scale_factor"), one("add_offset")
+        scale, offset = 1.0 if scale is None else float(scale), 0.0 if offset is None else float(offset)
         if (scale, offset) != (1, 0) and "int" in kind and (isinstance(least, float) or isinstance(most, float)):
             # A range of floats is about what the numbers stand for, not about the whole numbers in the file.
-            least, most = (None if number is None else (number - offset) / scale for number in (least, most))
+            least, most = (None if value is None else (value - offset) / scale for value in (least, most))
             least, most = (most, least) if scale < 0 else (least, most)
-            least, most = least and ceil(least - 1e-6), most and floor(most + 1e-6)
-        least, most = (self._changed(number) for number in (least, most))
-        if missing or least is not None or most is not None or (scale, offset) != (1, 0) or self.other_sign:
-            self.about = scale, offset, missing, least, most
-        small = kind in ("float32", "int8", "uint8", "int16", "uint16")
-        self.dtype = (
-            dtype or ("float32" if small and self.times is None else "float64") if self.about else dataset.dtype
-        )
-
-    def _changed(self, number):
-        """A note about numbers whose sign counts as a part of them, or the other way round."""
-        if number is None or isinstance(number, str) or not self.other_sign:
-            return None if isinstance(number, str) else number
-        bits = 8 * self.itemsize
-        number %= 1 << bits
-        return number - (1 << bits) if "uint" in str(self.dataset.dtype) and number >> (bits - 1) else number
+            least = None if least is None else ceil(least - 1e-6)
+            most = None if most is None else floor(most + 1e-6)
+        own = times(about)
+        if own != self.times:
+            if own is None or self.times is None:
+                raise ValueError(f"the times of these files are of different kinds: {one('units')!r}")
+            # Other files begin to count at another time, so all of them get the beginning and the unit of the first one.
+            (count, seconds), (first_count, first_seconds) = UNITS[own[0]], UNITS[self.times[0]]
+            factor, later = seconds * first_count / count / first_seconds, (own[1] - self.times[1]).total_seconds()
+            scale, offset = scale * factor, offset * factor + later * first_count / first_seconds
+        return scale, offset, [value for value in missing if value is not None], number(least), number(most)
 
     @property
     def shape(self):
@@ -92,8 +117,9 @@ class Decoded:
     @property
     def nbytes(self):
         """How much memory all of it would need."""
-        size = 8 if "64" in str(self.dtype) else 4
-        return self.dataset.nbytes // self.itemsize * size if self.about else self.dataset.nbytes
+        if not self.notes:
+            return self.dataset.nbytes
+        return self.dataset.size * (8 if "64" in str(self.dtype) else 4)
 
     def __len__(self):
         return len(self.dataset)
@@ -109,8 +135,10 @@ class Decoded:
         return self._read(..., starts, tuple(shape), dtype)
 
     def _read(self, key, starts, shape, dtype):
-        if self.about:
-            found = self.dataset._unpack(self.about, self.other_sign, dtype or self.dtype, key, starts, shape)
+        if self.notes:
+            rows = self._parts(key, starts, shape) if self.ends else []
+            dtype = dtype or self.dtype
+            found = self.dataset._unpack(self.notes, rows, self.other_sign, dtype, key, starts, shape)
         elif starts is None:
             found = self.dataset.read(key, dtype=dtype)
         else:
@@ -118,6 +146,31 @@ class Decoded:
         if self.is_text:
             return joined(found)
         return found if self.times is None else Times(found, *self.times)
+
+    def _parts(self, key, starts, shape):
+        """How many rows of an answer are of the same file, and which one that is, one after the other."""
+        if starts is not None:
+            starts = [int(start if isinstance(start, int) else start[0]) for start in listed(starts)]
+            rows = (row for start in starts for row in range(start, start + shape[0]))
+        else:
+            first = key[0] if isinstance(key, tuple) and key else key
+            # Three dots or an empty index stand for all rows. So does an index that begins with a name.
+            first = slice(None) if first is ... or isinstance(first, (tuple, str)) else first
+            if hasattr(first, "__index__") and not getattr(first, "ndim", 0):
+                first = [first.__index__()]
+            rows = range(len(self))[first] if isinstance(first, slice) else listed(first)
+            if isinstance(rows, range) and rows.step == 1:
+                return self._spans_of(rows.start, rows.stop)
+        which = (bisect_right(self.ends, row % len(self)) for row in rows)
+        return [(sum(1 for _ in some), part) for part, some in groupby(which)]
+
+    def _spans_of(self, start, stop):
+        found, part = [], bisect_right(self.ends, start)
+        while start < stop:
+            end = min(stop, self.ends[part])
+            found.append((end - start, part))
+            start, part = end, part + 1
+        return found
 
     def _spans(self, rows):
         return self.dataset._spans(rows)
@@ -130,8 +183,20 @@ NOTES = ("scale_factor", "add_offset", "_FillValue", "missing_value", "_Unsigned
 NOTES += ("valid_range", "valid_min", "valid_max", "units", "calendar")
 
 
-def listed(value):
-    """An attribute as a list. In most files, they have one axis with one element."""
+def parts(dataset):
+    """What each file says about its rows, and how many these are."""
+    if dataset.parts is None:
+        # In most files, these attributes have one axis with one element.
+        about = {name: as_list(dataset.attrs[name]) for name in NOTES if name in dataset.attrs}
+        fill = dataset.fillvalue
+        about["nothing"] = fill.item() if hasattr(fill, "item") else fill
+        return [(dataset.shape[0] if dataset.ndim else 1, about)]
+    with ThreadPoolExecutor(16) as threads:
+        found = threads.map(lambda i: parts(dataset._piece(i)), range(len(dataset.parts)))
+        return [part for some in found for part in some]
+
+
+def as_list(value):
     value = value.tolist() if hasattr(value, "tolist") else value
     return value if isinstance(value, list) else [value]
 
@@ -159,11 +224,12 @@ COUNTED = {
 }
 
 
-def times(units, calendar):
-    """The unit and the beginning for a text such as "hours since 1970-01-01", or None if it says something else."""
+def times(about):
+    """The unit and the beginning for units such as "hours since 1970-01-01", or None if they say something else."""
+    units, calendar = about.get("units", [""])[0], about.get("calendar", ["standard"])[0]
     found = DATE.fullmatch(units) if isinstance(units, str) else None
     unit = found and next((unit for unit, names in COUNTED.items() if found[1].lower() in names), None)
-    if unit is None:
+    if unit is None or not isinstance(calendar, str):
         return None
     year, month, day, hour, minute, second = (int(part or 0) for part in found.groups()[1:7])
     calendar = calendar.lower()
@@ -172,8 +238,8 @@ def times(units, calendar):
     if is_old or calendar not in ("standard", "gregorian", "proleptic_gregorian"):
         return None
     try:
-        begin = datetime(year, month, day, hour, minute, second, round(float(found[8] or 0) * 10**6))
-    except ValueError:
+        begin = datetime(year, month, day, hour, minute, second, int(float(found[8] or 0) * 10**6))
+        zone = timedelta(hours=int(found[10] or 0), minutes=int(found[11] or 0))
+        return unit, begin + zone if found[9] == "-" else begin - zone
+    except (OverflowError, ValueError):
         return None
-    zone = timedelta(hours=int(found[10] or 0), minutes=int(found[11] or 0))
-    return unit, begin + zone if found[9] == "-" else begin - zone

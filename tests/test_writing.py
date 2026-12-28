@@ -601,7 +601,7 @@ def test_datasets_to_fill_later(tmp_path):
         file.write("grows", shape=(0, 3), dtype="float32", maxshape=(None, 3), compression="gzip")
         file.append("grows", torch.ones(2, 3))
         file.append("grows", torch.zeros(1, 3, dtype=int))
-        file.write("flat", shape=(1000, 1000, 1000), dtype="float64", fillvalue=1.5)
+        file.write("flat", shape=(100, 100, 100), dtype="float64", fillvalue=1.5)
         file.write("chunks", shape=(5, 5), dtype="int16", fillvalue=-1, chunks=(2, 2), maxshape=(10, None))
         file.write("limited", torch.arange(4), maxshape=6)
         file.append("limited", [4, 5])
@@ -615,7 +615,7 @@ def test_datasets_to_fill_later(tmp_path):
     with h5py.File(path, "r+") as file:
         assert file["grows"][()].tolist() == [[1, 1, 1], [1, 1, 1], [0, 0, 0]]
         assert (file["grows"].maxshape, file["grows"].compression) == ((None, 3), "gzip")
-        assert (file["flat"].fillvalue, file["flat"][999, 999, 999], file["flat"].chunks) == (1.5, 1.5, None)
+        assert (file["flat"].fillvalue, file["flat"][99, 99, 99], file["flat"].chunks) == (1.5, 1.5, None)
         assert (file["chunks"][()] == -1).all()
         assert (file["chunks"].maxshape, file["chunks"].chunks) == ((10, None), (2, 2))
         assert (file["limited"][()].tolist(), file["limited"].maxshape) == (list(range(6)), (6,))

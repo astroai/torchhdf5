@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from itertools import accumulate, product
 from math import prod
 
-from ._native import Dataset, Group, _load_files, _steadily, _Windows, join
+from ._native import Group, _load_files, _steadily, _Windows, join
 from ._ragged import Ragged
 
 

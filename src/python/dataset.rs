@@ -532,14 +532,26 @@ impl PyDataset {
         Ok(rows)
     }
 
-    /// What the numbers at `key` stand for, or those of the boxes that begin at `starts`. `about` has the scale and the
-    /// offset, which numbers mean that there is nothing, and the least and the largest that are right.
-    #[pyo3(signature = (about, other_sign, dtype, key, starts, shape))]
+    /// One of the datasets of which `join` has made this one.
+    fn _piece(&self, py: Python<'_>, i: usize) -> PyResult<PyDataset> {
+        let now = self.now();
+        let piece = py.detach(|| now.joined().and_then(|joined| joined.piece(i))).transpose()?;
+        let piece = piece.ok_or_else(|| PyKeyError::new_err(format!("there is no part {i}")))?;
+        Ok(PyDataset::new(self.home.clone(), piece, Way::Name(String::new())))
+    }
+
+    /// What the numbers at `key` stand for, or those of the boxes that begin at `starts`.
+    ///
+    /// Each of `notes` has the scale and the offset, which numbers mean that there is nothing, and the least and the
+    /// largest that are right. The first of `parts` says about how many rows of the answer that is, and which of `notes` they
+    /// have. For boxes, these are the rows of all boxes. If there are no `parts`, all rows have the first one.
+    #[pyo3(signature = (notes, parts, other_sign, dtype, key, starts, shape))]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn _unpack(
         &self,
         py: Python<'_>,
-        about: (f64, f64, Vec<Bound<'_, PyAny>>, Option<Bound<'_, PyAny>>, Option<Bound<'_, PyAny>>),
+        notes: Vec<(f64, f64, Vec<Bound<'_, PyAny>>, Option<Bound<'_, PyAny>>, Option<Bound<'_, PyAny>>)>,
+        parts: Vec<(usize, usize)>,
         other_sign: bool,
         dtype: &Bound<'_, PyAny>,
         key: &Bound<'_, PyAny>,
@@ -550,14 +562,16 @@ impl PyDataset {
             Ok(number) => PyResult::Ok(Note::Whole(number)),
             Err(_) => Ok(Note::Float(number.extract()?)),
         };
-        let (scale, offset, missing, least, most) = about;
-        let meaning = Meaning {
-            scale,
-            offset,
-            missing: missing.iter().map(note).collect::<PyResult<_>>()?,
-            least: least.as_ref().map(note).transpose()?,
-            most: most.as_ref().map(note).transpose()?,
-        };
+        let meanings = notes.iter().map(|(scale, offset, missing, least, most)| {
+            PyResult::Ok(Meaning {
+                scale: *scale,
+                offset: *offset,
+                missing: missing.iter().map(note).collect::<PyResult<_>>()?,
+                least: least.as_ref().map(note).transpose()?,
+                most: most.as_ref().map(note).transpose()?,
+            })
+        });
+        let meanings: Vec<Meaning> = meanings.collect::<PyResult<_>>()?;
         let (dataset, dtype) = (self.now(), give::dtype_of(dtype)?);
         let selection = match starts {
             Some(starts) => crops(starts, &shape, dataset.about.shape())?,
@@ -567,12 +581,22 @@ impl PyDataset {
         let threads = give::is_worker(py, bytes).then_some(1);
         let found = py.detach(|| {
             let ask = Ask { column: 0, dtype: None };
-            let parts = dataset.load(&selection.requests, &selection.shape, &[ask], threads)?;
-            let Some(Values::Numbers(raw)) = parts.into_iter().next().map(|part| part.values) else {
+            let found = dataset.load(&selection.requests, &selection.shape, &[ask], threads)?;
+            let Some(Values::Numbers(raw)) = found.into_iter().next().map(|part| part.values) else {
                 return unsupported("a scale for something that is no number");
             };
             let kind = if other_sign { packed::other_sign(raw.dtype()) } else { raw.dtype() };
-            packed::unpack(&raw.with_dtype(kind)?, &meaning, dtype, threads)
+            let (rows, count) =
+                (parts.iter().map(|part| part.0).sum::<usize>(), selection.shape.iter().product::<usize>());
+            let wrong = || Error::Argument("these parts do not fit the rows".into());
+            // How many elements a row has.
+            let width = count.checked_div(rows).unwrap_or(0);
+            let of_part = |&(rows, i): &(usize, usize)| Ok((rows * width, meanings.get(i).ok_or_else(wrong)?));
+            let parts = match (&parts[..], &meanings[..]) {
+                ([], [first, ..]) => vec![(count, first)],
+                _ => parts.iter().map(of_part).collect::<Result<_, _>>()?,
+            };
+            packed::unpack(&raw.with_dtype(kind)?, &parts, dtype, threads)
         })?;
         let to = self.home.goal.begin(py);
         let found = to.give(found)?.unbind();

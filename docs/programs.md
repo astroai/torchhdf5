@@ -148,3 +148,7 @@ number that the netCDF library writes where nobody has written anything. A value
 Whole numbers of one or two bytes become `float32`, and longer ones `float64`, unless you say
 `h5.Decoded(dataset, "float32")`. A calendar that Python does not have, such as one without leap years, leaves the numbers of the
 times as they are.
+
+Many programs choose a scale for each file, so that the same number means something else in the next one. `h5.join` puts the
+numbers together as they are, and its attributes are those of the first file. `h5.Decoded(h5.join(paths, "sst"))` looks at the
+notes of every file, and uses each for its own rows.
