@@ -52,13 +52,7 @@ def load_matlab(path, names=None, *, library="torch", squeeze=False, **options):
     """
     if library not in ("torch", "jax", "numpy"):
         raise ValueError('library is "torch", "jax" or "numpy"')
-    try:
-        file = File(path, library=library, **options)
-    except OSError as error:
-        if is_older(path):
-            raise OSError(f"{path} has been saved without -v7.3, and scipy.io.loadmat reads such files") from error
-        raise
-    with file:
+    with File(path, library=library, **options) as file:
         return _steadily([file], lambda: variables(file, names, library, squeeze))
 
 
@@ -72,15 +66,6 @@ def variables(file, names, library, squeeze):
     except (AttributeError, IndexError, KeyError, TypeError, struct.error) as error:
         raise OSError(f"this is not what MATLAB writes: {error!r}") from error
     return values[0] if isinstance(names, str) else dict(zip(names, values))
-
-
-def is_older(path):
-    """Whether MATLAB has made this file, which is no HDF5 file."""
-    try:
-        with open(path, "rb") as file:
-            return file.read(10) == b"MATLAB 5.0"
-    except (OSError, TypeError):
-        return False
 
 
 class Reader:

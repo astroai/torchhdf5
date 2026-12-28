@@ -1,10 +1,10 @@
 //! A file that nobody sees before it is complete.
 
-use std::fs::{self, OpenOptions};
+use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use bolide_base::publish::Draft;
 use bolide_base::{direct, pool};
 
 use super::out::{Out, Piece, keep};
@@ -12,36 +12,27 @@ use crate::error::{Error, Result};
 
 /// Bytes on their way to a file. It has another name until [`Sink::finish`], and goes away without it.
 pub struct Sink {
-    file: fs::File,
+    file: File,
+    draft: Draft,
     path: PathBuf,
-    /// Its name until then.
-    part: PathBuf,
     replace: bool,
     /// Where the next structure can begin.
     end: u64,
     piece: Option<Piece>,
     /// Something went wrong in the middle of a dataset, so the file must not get its name.
     pub is_broken: bool,
-    is_done: bool,
 }
 
 impl Sink {
+    /// A file that it replaces keeps its owner and who may read it, and a link stays and leads to the new file.
     pub fn create(path: &Path, replace: bool) -> Result<Self> {
-        static NUMBER: AtomicU64 = AtomicU64::new(0);
-        // A link stays, and leads to the new file.
-        let real = if replace { fs::canonicalize(path).ok() } else { None };
-        let path = real.as_deref().unwrap_or(path);
-        let Some(name) = path.file_name() else {
+        let path = path.canonicalize().ok().filter(|_| replace).unwrap_or_else(|| path.into());
+        if path.file_name().is_none() {
             return Err(Error::Argument(format!("{} is no name for a file", path.display())));
-        };
-        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
-        let part = path.with_file_name(format!(".{}.{}-{number}.part", name.to_string_lossy(), std::process::id()));
-        let file = OpenOptions::new().write(true).create_new(true).open(&part);
-        let file = file.map_err(|error| Error::io(path, &error))?;
-        let sink =
-            Self { file, path: path.into(), part, replace, end: 0, piece: None, is_broken: false, is_done: false };
-        sink.check()?;
-        Ok(sink)
+        }
+        check(&path, replace)?;
+        let (draft, file) = Draft::new(&path, replace, ".part").map_err(|error| Error::io(&path, &error))?;
+        Ok(Self { file, draft, path, replace, end: 0, piece: None, is_broken: false })
     }
 
     /// Whether it can get its name.
@@ -49,13 +40,7 @@ impl Sink {
         if self.is_broken {
             return Err(Error::File(format!("{} is not complete, because of an earlier error", self.path.display())));
         }
-        if self.path.is_dir() {
-            return Err(Error::Argument(format!("{} is a folder", self.path.display())));
-        }
-        if !self.replace && self.path.exists() {
-            return Err(Error::File(format!("{} exists already", self.path.display())));
-        }
-        Ok(())
+        check(&self.path, self.replace)
     }
 
     /// The length of the file.
@@ -64,30 +49,29 @@ impl Sink {
     }
 
     /// Gives the file its name.
-    pub fn finish(mut self) -> Result<()> {
+    pub fn finish(self) -> Result<()> {
         self.check()?;
-        self.rename().map_err(|error| Error::io(&self.path, &error))?;
-        self.is_done = true;
-        Ok(())
+        let Self { file, draft, path, replace, end, .. } = self;
+        // The old file must not go before the new one is safe on the disk.
+        let lasts = replace && path.exists();
+        let done = file.set_len(end).and_then(|()| draft.publish(file, lasts));
+        done.map_err(|error| match error.kind() {
+            io::ErrorKind::AlreadyExists => exists(&path),
+            _ => Error::io(&path, &error),
+        })
     }
+}
 
-    fn rename(&self) -> io::Result<()> {
-        self.file.set_len(self.end)?;
-        if self.replace {
-            if self.path.exists() {
-                // The old file must not go before the new one is safe on the disk.
-                self.file.sync_all()?;
-            }
-            return fs::rename(&self.part, &self.path);
-        }
-        // Unlike a new name, a second name never takes the place of a file that somebody has made meanwhile.
-        match fs::hard_link(&self.part, &self.path) {
-            Ok(()) => fs::remove_file(&self.part),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
-            // Some disks know no second names.
-            Err(_) => fs::rename(&self.part, &self.path),
-        }
+/// Whether a new file can have this name.
+fn check(path: &Path, replace: bool) -> Result<()> {
+    if path.is_dir() {
+        return Err(Error::Argument(format!("{} is a folder", path.display())));
     }
+    if !replace && path.exists() { Err(exists(path)) } else { Ok(()) }
+}
+
+fn exists(path: &Path) -> Error {
+    Error::File(format!("{} exists already", path.display()))
 }
 
 impl Out for Sink {
@@ -122,14 +106,5 @@ impl Out for Sink {
         let done = direct::write_new_bytes(&self.file, at, bytes, threads);
         self.is_broken |= done.is_err();
         done.map_err(|error| Error::io(&self.path, &error))
-    }
-}
-
-impl Drop for Sink {
-    fn drop(&mut self) {
-        if !self.is_done {
-            // If this fails, a file with a strange name stays, and there is nobody to tell.
-            let _ = fs::remove_file(&self.part);
-        }
     }
 }

@@ -677,7 +677,7 @@ def test_variables_of_matlab_without_axes_of_length_one(matlab_file):
 
 def test_older_files_of_matlab(tmp_path):
     (tmp_path / "old.mat").write_bytes(b"MATLAB 5.0 MAT-file".ljust(200))
-    with pytest.raises(OSError, match=r"saved without -v7.3, and scipy.io.loadmat"):
+    with pytest.raises(OSError, match=r"saved without -v7.3, which scipy.io.loadmat"):
         h5.load_matlab(tmp_path / "old.mat")
 
 

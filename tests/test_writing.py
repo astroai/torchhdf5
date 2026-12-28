@@ -403,6 +403,20 @@ def test_a_link_to_a_file_stays(tmp_path):
     assert os.listdir(tmp_path / "folder") == ["real.h5"]
 
 
+@not_on_windows("its files have no such permissions")
+def test_a_private_file_stays_private(tmp_path):
+    path = tmp_path / "file.h5"
+    for mode in (0o600, 0o664):
+        h5.save(path, {"x": 1}, replace=True)
+        path.chmod(mode)
+        with h5.Writer(path, replace=True) as file:
+            file["x"] = 2
+            # Nobody else can read the new one before it is complete either.
+            [part] = set(tmp_path.iterdir()) - {path}
+            assert part.stat().st_mode & 0o777 == mode
+        assert path.stat().st_mode & 0o777 == mode and h5.load(path) == {"x": 2}
+
+
 @not_on_windows("it has no limit for the length of a file")
 def test_a_full_disk(tmp_path):
     """After an error in the middle of a dataset, the file never gets its name."""

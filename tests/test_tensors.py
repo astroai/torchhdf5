@@ -617,12 +617,18 @@ def test_wrong_files(tmp_path, path):
         h5.File(tmp_path / "nothing.h5")
     with pytest.raises(OSError):
         h5.File(tmp_path)
-    (tmp_path / "text.h5").write_text("This is no HDF5 file. " * 100)
-    with pytest.raises(OSError, match="not an HDF5 file"):
-        h5.File(tmp_path / "text.h5")
-    (tmp_path / "empty.h5").write_bytes(b"")
-    with pytest.raises(OSError):
-        h5.File(tmp_path / "empty.h5")
+    others = {
+        b"This is no HDF5 file. " * 100: ": its signature is missing",
+        b"": "because it is empty",
+        # It is fine, and nobody should think that it is damaged.
+        b"CDF\x02" + bytes(1000): "but an older netCDF file",
+        b"PK\x03\x04" + bytes(1000): "but a ZIP archive",
+        b"version https://git-lfs.github.com/spec/v1\n": "git lfs pull",
+    }
+    for data, text in others.items():
+        (tmp_path / "other.h5").write_bytes(data)
+        with pytest.raises(OSError, match=f"other.h5: this is not an HDF5 file.*{text}"):
+            h5.File(tmp_path / "other.h5")
     data = path.read_bytes()
     (tmp_path / "half.h5").write_bytes(data[: len(data) // 2])
     with pytest.raises(OSError, match="missing"):

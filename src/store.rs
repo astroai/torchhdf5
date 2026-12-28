@@ -78,6 +78,35 @@ static STORES: AtomicU64 = AtomicU64::new(0);
 
 const SIGNATURE: &[u8; 8] = b"\x89HDF\r\n\x1a\n";
 
+/// How a file of another kind begins, and what to say about it.
+const OTHERS: [(&[u8], &str); 11] = [
+    (b"CDF\x01", NETCDF),
+    (b"CDF\x02", NETCDF),
+    (b"CDF\x05", NETCDF),
+    (b"\x0e\x03\x13\x01", ", but an HDF4 file, which is another format"),
+    (b"MATLAB 5.0", ", but one that MATLAB has saved without -v7.3, which scipy.io.loadmat reads"),
+    (b"GRIB", ", but a GRIB file, which is another format"),
+    (b"\x93NUMPY", ", but an array of NumPy, which `numpy.load` reads"),
+    (b"PK\x03\x04", ", but a ZIP archive, as `torch.save`, `numpy.savez` and Keras write them"),
+    (b"\x1f\x8b", ", but packed with gzip as a whole. Unpack it first"),
+    (
+        b"version https://git-lfs",
+        ", but only the note that Git LFS leaves in its place. `git lfs pull` brings the file",
+    ),
+    (b"<!DOCTYPE", ", but a web page, so something went wrong with the download"),
+];
+const NETCDF: &str = ", but an older netCDF file (netCDF-3), which is another format. \
+                      `nccopy -k nc4 old.nc new.nc` makes one out of it that is HDF5";
+
+/// What a file is that has no signature, as far as its first bytes tell.
+fn what_else(first: &[u8]) -> &'static str {
+    match OTHERS.iter().find(|(start, _)| first.starts_with(start)) {
+        Some((_, what)) => what,
+        None if first.is_empty() => ", because it is empty",
+        None => ": its signature is missing",
+    }
+}
+
 /// Whether an HDF5 file is at this path. Other bytes can be in front of it.
 #[cfg_attr(not(feature = "python"), expect(dead_code, reason = "Rust opens the file and gets an error"))]
 pub fn has_signature(path: &std::path::Path) -> bool {
@@ -367,7 +396,8 @@ impl Store {
         while start + 8 > len || *self.raw(start, 8)? != SIGNATURE[..] {
             start = if start == 0 { 512 } else { start * 2 };
             if start + 8 > len {
-                return damaged("this is not an HDF5 file: its signature is missing");
+                let first = self.raw(0, len.min(32))?;
+                return Err(Error::File(format!("this is not an HDF5 file{}", what_else(&first))));
             }
         }
         let bytes = self.raw(start, 128.min(len - start))?;
