@@ -44,6 +44,7 @@ Most code that is written for h5py works with `import torchhdf5 as h5py`, and ge
 - [Training](docs/training.md): epochs in random order, windows of long recordings, GPUs, and how to write files for
   that
 - [Models and checkpoints](docs/models.md)
+- [Examples](examples/README.md): ten whole programs, from pictures of tissue and single cells to the weather
 - [Writing](docs/writing.md): new files, compression, changes in a file, virtual datasets
 - [If you know h5py](docs/from-h5py.md): what is the same, what is different, and what is not there
 - [Safety](docs/safety.md): damaged files, files that change, threads and processes

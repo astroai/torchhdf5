@@ -57,6 +57,8 @@ next(iter(loader))["image"].shape  # (64, 3, 32, 32)
 
 If your `transform` is slow, use both: `DataLoader(samples.batches(64), batch_size=None, num_workers=4)`.
 
+[Whole programs](../examples/README.md) show this with files of several fields.
+
 ## Which kind of data
 
 | in the files | how to go through it |
