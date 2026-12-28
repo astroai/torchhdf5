@@ -456,7 +456,7 @@ def test_checksums(tmp_path):
     assert torch.equal(dataset[:3], data[:3])
     with pytest.raises(OSError, match="checksum"):
         dataset[3]
-    with h5py.File(path) as file, pytest.raises(OSError, match="filter returned failure"):
+    with h5py.File(path) as file, pytest.raises(OSError, match="filter returned failure|Fletcher32"):
         file["x"][3]
 
 

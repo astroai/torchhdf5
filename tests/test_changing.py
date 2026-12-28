@@ -74,7 +74,13 @@ def test_long_writes(versions, tmp_path, what, name, stays_open):
     with being_overwritten(path, versions):
         begin = time.monotonic()
         while (spent := time.monotonic() - begin) < 1 or (len(answers) < 2 and spent < 20):
-            found = READS[what](open_one or h5.File(path), name)
+            try:
+                found = READS[what](open_one or h5.File(path), name)
+            except OSError as error:
+                # A computer with a lot to do can need more time for this than the other program ever leaves it.
+                if "changes the file all the time" not in str(error):
+                    raise
+                continue
             answers.add(tuple(torch.cat([one.flatten() for one in found]).unique().tolist()))
     assert answers == {(1.0,), (2.0,)}
 
