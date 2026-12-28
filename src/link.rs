@@ -1,7 +1,7 @@
 //! The links of groups, in the three ways in which files have them.
 
 use crate::btree2::{All, Search, Tree};
-use crate::cursor::{Cursor, is_replaced, lookup3, text};
+use crate::cursor::{Cursor, Sizes, is_replaced, lookup3, text};
 use crate::error::{Result, damaged, unsupported};
 use crate::heap::{FractalHeap, LocalHeap};
 use crate::object::{Header, kind};
@@ -323,16 +323,20 @@ impl<'a> Table<'a> {
             if name.is_empty() {
                 return damaged("a link has no name");
             }
-            let object = cursor.address(sizes)?;
-            let kind = cursor.u32()?;
-            cursor.skip(4)?;
-            let target = match (kind, object) {
-                (2, _) => Target::Path(text(&self.names.text(cursor.u32()?.into())?)),
-                (0 | 1, Some(object)) => Target::Object(object),
-                _ => return damaged("a link leads nowhere"),
-            };
-            work(Link { name, target, order: 0 })?;
+            work(Link { name, target: target_of(&self.names, &mut cursor, sizes)?, order: 0 })?;
         }
         Ok(())
+    }
+}
+
+/// Where a link of a list leads. That is what the list has behind its name.
+pub fn target_of(names: &LocalHeap<'_>, cursor: &mut Cursor<'_>, sizes: Sizes) -> Result<Target> {
+    let object = cursor.address(sizes)?;
+    let kind = cursor.u32()?;
+    cursor.skip(4)?;
+    match (kind, object) {
+        (2, _) => Ok(Target::Path(text(&names.text(cursor.u32()?.into())?))),
+        (0 | 1, Some(object)) => Ok(Target::Object(object)),
+        _ => damaged("a link leads nowhere"),
     }
 }

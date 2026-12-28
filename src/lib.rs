@@ -14,6 +14,7 @@ mod error;
 mod file;
 mod filters;
 mod flow;
+mod hash;
 mod heap;
 mod index;
 mod join;

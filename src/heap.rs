@@ -1,7 +1,6 @@
 //! Heaps, where the format keeps things that have no fixed size: names, long messages, text and lists.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -9,6 +8,7 @@ use crate::btree2::{All, Tree, bytes_for};
 use crate::cursor::{Cursor, Sizes, is_right};
 use crate::error::{Result, damaged};
 use crate::filters::Pipeline;
+use crate::hash::Map;
 use crate::store::{Bytes, Store};
 
 /// A heap of old groups, which has the names of the links.
@@ -146,7 +146,7 @@ impl GlobalHeap {
 /// The pieces of the shared heap that were read lately. Neighbours in a dataset are neighbours in the heap.
 #[derive(Default)]
 pub struct GlobalHeaps {
-    known: HashMap<u64, Rc<GlobalHeap>>,
+    known: Map<u64, Rc<GlobalHeap>>,
     last: Option<(u64, Rc<GlobalHeap>)>,
     bytes: usize,
     row: InARow,
@@ -311,9 +311,9 @@ pub struct FractalHeap<'a> {
     /// 0 if the root is a direct block.
     root_rows: u32,
     root_packed: (u64, u32),
-    blocks: RefCell<HashMap<u64, Rc<Bytes>>>,
+    blocks: RefCell<Map<u64, Rc<Bytes>>>,
     /// The records about large objects, by their numbers.
-    large: OnceCell<HashMap<u64, Vec<u8>>>,
+    large: OnceCell<Map<u64, Vec<u8>>>,
 }
 
 impl<'a> FractalHeap<'a> {
@@ -430,7 +430,7 @@ impl<'a> FractalHeap<'a> {
         let key = cursor.uint((self.id.max(1) - 1).min(8))?;
         if self.large.get().is_none() {
             let Some(tree) = self.huge else { return damaged("a heap has no index of its large objects") };
-            let mut found = HashMap::new();
+            let mut found = Map::default();
             Tree::open(self.store, tree)?.search(&mut All(|record: &[u8]| {
                 let mut cursor = Cursor::new(record);
                 let about = cursor.take(direct)?;

@@ -1,6 +1,5 @@
 //! The structures of a file as checked bytes, and the superblock, which says how to read all others.
 
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::Hash;
 use std::ops::{Deref, Range};
@@ -15,13 +14,15 @@ use bolide_base::{Source, Version};
 use crate::change::{Changes, Hand};
 use crate::cursor::{Cursor, Sizes, is_right};
 use crate::error::{Error, Result, damaged, unsupported};
+use crate::hash::{Map, Set};
 use crate::look::{self, Again, Eye, Look, Within};
 use crate::near::{Fetched, Parts, part_of};
 use crate::read::Kept as Chunks;
 use crate::sure::read_again;
 
-/// Structures are small and lie close together, so they are read in blocks of this size, which stay in memory.
-const BLOCK: u64 = 16 << 10;
+/// Structures are small, so they are read in blocks of this size, which stay in memory. Many files have them scattered among
+/// the numbers. Then it takes longer to copy larger blocks than to read some more of them where they lie close together.
+const BLOCK: u64 = 4 << 10;
 /// From far away, where every read costs a wait.
 const REMOTE_BLOCK: u64 = 256 << 10;
 /// So many bytes come along with a block where reads are very slow, and so many of them are in front of it. The shared
@@ -114,25 +115,34 @@ impl Deref for Bytes {
 
 /// What was read lately. When there is too much of it, all of it goes.
 pub struct Kept<K, V> {
-    map: HashMap<K, V>,
+    map: Map<K, V>,
     bytes: u64,
 }
 
 impl<K, V> Default for Kept<K, V> {
     fn default() -> Self {
-        Self { map: HashMap::new(), bytes: 0 }
+        Self { map: Map::default(), bytes: 0 }
     }
 }
 
 impl<K: Eq + Hash, V> Kept<K, V> {
     /// The answer is what has to go, for the caller to drop after opening the lock.
     #[must_use]
-    fn keep(&mut self, key: K, value: V, bytes: u64) -> Option<HashMap<K, V>> {
+    fn keep(&mut self, key: K, value: V, bytes: u64) -> Option<Map<K, V>> {
         let gone = (self.bytes > KEPT).then(|| std::mem::take(self).map);
         self.bytes += bytes;
         self.map.insert(key, value);
         gone
     }
+}
+
+/// Bytes to fill, where all who need them later find them. A `Vec` would be copied to such a place.
+fn zeros(len: usize) -> Arc<[u8]> {
+    std::iter::repeat_n(0, len).collect()
+}
+
+fn own(bytes: &mut Arc<[u8]>) -> &mut [u8] {
+    Arc::get_mut(bytes).expect("nobody else has them yet")
 }
 
 /// Parts of a file of the same length by their number. Only the last one can be shorter.
@@ -230,10 +240,10 @@ struct Ours {
     process: u32,
     changes: Lock<Changes>,
     /// Objects that are no more, and in which version of the file they went away. Others can be at the same address.
-    gone: Lock<HashMap<u64, u64>>,
+    gone: Lock<Map<u64, u64>>,
     /// The shapes of datasets that got longer, by their address. The file gets them together with the new elements, so
     /// that nobody finds a dataset that is longer than what is in it.
-    shapes: Lock<HashMap<u64, Vec<u64>>>,
+    shapes: Lock<Map<u64, Vec<u64>>>,
 }
 
 /// Before the superblock is read.
@@ -281,7 +291,7 @@ pub struct Store {
     careful: AtomicUsize,
     structures: Lock<Structures>,
     /// The parts of `REMOTE_BLOCK` bytes that came along with others. A question takes time even if the bytes are there.
-    asked: Lock<HashSet<u64>>,
+    asked: Lock<Set<u64>>,
     /// If this program changes the file, only one thread at a time looks at it or changes it.
     changes_of_ours: Option<Ours>,
 }
@@ -872,18 +882,21 @@ impl Store {
             let from = (start % size) as usize;
             return Ok(Bytes { block: self.block(first, size, again)?, range: from..from + len as usize });
         }
-        let mut whole = vec![0; len as usize];
-        if last - first > 4 {
-            self.read_surely(&mut whole, start)?;
+        let mut whole = zeros(len as usize);
+        let out = own(&mut whole);
+        // Longer ones come at once. Those that somebody looks at again and again stay in memory without the blocks.
+        if len > if size == BLOCK { 2 * size } else { 4 * size } {
+            self.ask_around(start, len);
+            self.read_surely(out, start)?;
         } else {
             for number in first..=last {
                 let (block, at) = (self.block(number, size, again)?, number * size);
                 let (from, to) = (start.max(at), (start + len).min(at + size));
-                whole[(from - start) as usize..(to - start) as usize]
+                out[(from - start) as usize..(to - start) as usize]
                     .copy_from_slice(&block[(from - at) as usize..(to - at) as usize]);
             }
         }
-        Ok(Bytes { range: 0..whole.len(), block: whole.into() })
+        Ok(Bytes { range: 0..whole.len(), block: whole })
     }
 
     fn block(&self, number: u64, size: u64, again: Option<&Again>) -> Result<Arc<[u8]>> {
@@ -896,21 +909,24 @@ impl Store {
             return Ok(block);
         }
         let version = self.changes.load(SeqCst);
-        let mut block = vec![0; len];
-        if !self.is_near && is_slow() {
-            // What is needed next is often close, and takes no more time.
-            let (before, len) = if is_very_slow() { (BEFORE, AROUND) } else { (0, size) };
-            let start = start.saturating_sub(before);
-            self.ask(start..start + len);
-        }
-        self.read_surely(&mut block, start)?;
-        let block: Arc<[u8]> = block.into();
+        let mut block = zeros(len);
+        self.ask_around(start, size);
+        self.read_surely(own(&mut block), start)?;
         let mut blocks = blocks.lock();
         let is_right = again.is_some() || self.changes.load(SeqCst) == version;
         let gone = is_right.then(|| blocks.keep(number, block.clone(), size));
         drop(blocks);
         drop(gone);
         Ok(block)
+    }
+
+    /// Before a read that somebody may have to wait for. What is needed next is often close, and takes no more time.
+    fn ask_around(&self, start: u64, len: u64) {
+        if !self.is_near && is_slow() {
+            let (before, len) = if is_very_slow() { (BEFORE, AROUND) } else { (0, len) };
+            let start = start.saturating_sub(before);
+            self.ask(start..start + len);
+        }
     }
 
     /// Asks for the parts of `REMOTE_BLOCK` bytes in which this range is, if nobody has done so before.

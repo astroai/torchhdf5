@@ -1,9 +1,8 @@
 //! Object headers: the messages that say what a group or a dataset is.
 
-use std::collections::HashSet;
-
 use crate::cursor::{Cursor, Sizes};
 use crate::error::{Result, damaged, unsupported};
+use crate::hash::Set;
 use crate::heap::FractalHeap;
 use crate::store::{Bytes, Store, check};
 
@@ -187,14 +186,14 @@ impl Header {
 /// The blocks of a header. Its messages say where the next ones are.
 struct Blocks {
     first: Option<(u64, u64)>,
-    seen: HashSet<u64>,
+    seen: Set<u64>,
     looked_at: usize,
     bytes: u64,
 }
 
 impl Blocks {
     fn new(address: u64, len: u64) -> Self {
-        Self { first: Some((address, len)), seen: HashSet::new(), looked_at: 0, bytes: 0 }
+        Self { first: Some((address, len)), seen: Set::default(), looked_at: 0, bytes: 0 }
     }
 
     fn next(&mut self, header: &mut Header, store: &Store) -> Result<Option<(u64, u64)>> {

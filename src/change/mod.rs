@@ -297,10 +297,16 @@ impl Hand<'_> {
     /// The part of these bytes that the file does not have at this place.
     fn new_part(&self, bytes: &[u8], address: u64) -> Result<Range<usize>> {
         let old = self.store.bytes(address, bytes.len() as u64)?;
-        let pairs = || old.iter().zip(bytes);
-        let start = pairs().take_while(|(old, new)| old == new).count();
-        let same = pairs().skip(start).rev().take_while(|(old, new)| old == new).count();
-        Ok(start..bytes.len() - same)
+        const STEP: usize = 32;
+        // Most of it is the same, and whole steps are quicker to compare than single bytes.
+        let steps = old.chunks(STEP).zip(bytes.chunks(STEP)).take_while(|(old, new)| old == new).count();
+        let from = (steps * STEP).min(bytes.len());
+        let start = from + old[from..].iter().zip(&bytes[from..]).take_while(|(old, new)| old == new).count();
+        let (old, new) = (&old[start..], &bytes[start..]);
+        let steps = old.rchunks(STEP).zip(new.rchunks(STEP)).take_while(|(old, new)| old == new).count();
+        let to = new.len().saturating_sub(steps * STEP);
+        let same = old[..to].iter().zip(&new[..to]).rev().take_while(|(old, new)| old == new).count();
+        Ok(start..start + to - same)
     }
 
     /// Whether these bytes get there completely or not at all, also if the program is killed meanwhile. That is so for all

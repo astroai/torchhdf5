@@ -3,7 +3,9 @@
 use super::header::{Draft, Line};
 use super::{Halves, Hand, Order};
 use crate::btree2::{All, Tree};
+use crate::cursor::Cursor;
 use crate::error::{Result, argument, damaged, unsupported};
+use crate::file::Group;
 use crate::heap::{FractalHeap, LocalHeap};
 use crate::link::{self, Target};
 use crate::names::Names;
@@ -51,7 +53,8 @@ impl Node {
     }
 
     fn bytes(&self, half: usize) -> Vec<u8> {
-        let pen = Pen(b"TREE\0".to_vec()).put(&[self.level]).u16(self.children.len() as u16);
+        let pen =
+            Pen(Vec::with_capacity(32 + 32 * half)).put(b"TREE\0").put(&[self.level]).u16(self.children.len() as u16);
         let mut pen = pen.u64(self.left).u64(self.right);
         for (&key, &child) in self.keys.iter().zip(&self.children) {
             pen = pen.u64(key).u64(child);
@@ -83,8 +86,10 @@ fn read_list(store: &Store, address: u64, half: usize) -> Result<Vec<[u8; ENTRY]
 }
 
 fn list(entries: &[[u8; ENTRY]], half: usize) -> Vec<u8> {
-    let mut bytes = Pen(b"SNOD\x01\0".to_vec()).u16(entries.len() as u16).put(entries.as_flattened()).0;
-    bytes.resize(8 + 2 * half * ENTRY, 0);
+    let len = 8 + 2 * half * ENTRY;
+    let pen = Pen(Vec::with_capacity(len)).put(b"SNOD\x01\0").u16(entries.len() as u16);
+    let mut bytes = pen.put(entries.as_flattened()).0;
+    bytes.resize(len, 0);
     bytes
 }
 
@@ -190,17 +195,20 @@ impl Hand<'_> {
         self.put_list(draft)
     }
 
-    /// Takes a link out of a group.
-    pub fn remove_link(&mut self, group: u64, name: &str) -> Result<()> {
-        let mut draft = Draft::read(self.store, group)?;
+    /// Takes a link out of a group. `target` is where it leads, if you know it. The answer is where it has led, or None if
+    /// there is no such link.
+    pub fn remove_link(&mut self, group: &Group, name: &str, target: Option<Target>) -> Result<Option<Target>> {
+        let mut draft = Draft::read(self.store, group.address)?;
         if let Some(line) = draft.find(kind::SYMBOL_TABLE) {
-            return self.remove_from_table(Table::of(group, line)?, name);
+            return self.remove_from_table(Table::of(group.address, line)?, name);
+        }
+        let target = if target.is_some() { target } else { group.target(name)? };
+        if target.is_none() {
+            return Ok(None);
         }
         if let Some(mut names) = self.names_of(&draft)?.filter(|names| names.count() > LISTED as u64 / 2) {
-            return match names.remove(self, name.as_bytes())? {
-                true => Ok(()),
-                false => argument(format!("there is no {name}")),
-            };
+            let is_there = names.remove(self, name.as_bytes())?;
+            return Ok(target.filter(|_| is_there));
         }
         self.list_heap(&mut draft)?;
         let mut kept = vec![];
@@ -210,7 +218,8 @@ impl Hand<'_> {
             }
         }
         draft.lines = kept;
-        self.put_list(draft)
+        self.put_list(draft)?;
+        Ok(target)
     }
 
     /// The heap and the tree of a group, if it has them and we can change them.
@@ -541,14 +550,14 @@ impl Hand<'_> {
         neighbours.into_iter().try_for_each(|(at, address)| self.write_here(&address.to_le_bytes(), at))
     }
 
-    fn remove_from_table(&mut self, table: Table, name: &str) -> Result<()> {
+    fn remove_from_table(&mut self, table: Table, name: &str) -> Result<Option<Target>> {
         let Halves { list: list_half, group: half, .. } = self.state.halves;
         let names = LocalHeap::open(self.store, table.heap)?;
         let (mut address, mut level, mut link) = (table.tree, None, None);
         loop {
             let mut node = Node::read(self.store, address, level, half)?;
             if node.children.is_empty() {
-                return argument(format!("there is no {name}"));
+                return Ok(None);
             }
             let i = node.child(&names, name.as_bytes())?;
             let child = node.children[i];
@@ -557,21 +566,26 @@ impl Hand<'_> {
                 (address, level, link) = (child, Some(node.level - 1), Some(own));
                 continue;
             }
-            let mut entries = read_list(self.store, child, list_half)?;
-            let mut kept = vec![];
-            for entry in entries.drain(..) {
-                if *name_of(&names, &entry)? != *name.as_bytes() {
-                    kept.push(entry);
+            let mut kept = read_list(self.store, child, list_half)?;
+            let mut at = None;
+            for (i, entry) in kept.iter().enumerate() {
+                if *name_of(&names, entry)? == *name.as_bytes() {
+                    at = Some(i);
+                    break;
                 }
             }
+            let Some(at) = at else { return Ok(None) };
+            let target = link::target_of(&names, &mut Cursor::new(&kept.remove(at)[8..]), self.store.sizes)?;
             if kept.is_empty() && node.children.len() > 1 {
                 // The next child has the names of this one now, or nobody has them.
                 node.children.remove(i);
                 node.keys.remove(i + 1);
                 self.leave(child, (8 + 2 * list_half * ENTRY) as u64);
-                return self.put_node(table, &node, link);
+                self.put_node(table, &node, link)?;
+            } else {
+                self.put_part(table, &list(&kept, list_half), child, Some(own))?;
             }
-            return self.put_part(table, &list(&kept, list_half), child, Some(own)).map(|_| ());
+            return Ok(Some(target));
         }
     }
 }

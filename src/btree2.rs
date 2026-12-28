@@ -1,9 +1,8 @@
 //! B-trees of version 2. They hold records of a fixed size, which only their users understand.
 
-use std::collections::HashSet;
-
 use crate::cursor::{Cursor, Sizes};
 use crate::error::{Result, damaged, unsupported};
+use crate::hash::Set;
 use crate::store::Store;
 
 /// Real trees have fewer than 10 levels.
@@ -101,8 +100,8 @@ impl<'a> Tree<'a> {
     }
 
     /// The same, and the addresses of all nodes in which it was.
-    fn search_all(&self, search: &mut impl Search) -> Result<HashSet<u64>> {
-        let mut seen = HashSet::new();
+    fn search_all(&self, search: &mut impl Search) -> Result<Set<u64>> {
+        let mut seen = Set::default();
         if let Some(root) = self.root {
             self.node(root, self.levels.len() - 1, None, None, search, &mut seen)?;
         }
@@ -127,7 +126,7 @@ impl<'a> Tree<'a> {
         low: Option<&[u8]>,
         high: Option<&[u8]>,
         search: &mut impl Search,
-        seen: &mut HashSet<u64>,
+        seen: &mut Set<u64>,
     ) -> Result<()> {
         if !seen.insert(address) {
             return damaged("a B-tree has the same node twice");

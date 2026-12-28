@@ -1,9 +1,9 @@
 //! Files, and the objects in them.
 
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
@@ -15,6 +15,7 @@ use crate::attribute::{self, Attribute, Pieces};
 use crate::change::claim;
 use crate::dataset::{About, Dataset};
 use crate::error::{Result, damaged, unsupported};
+use crate::hash::{Map, Set};
 use crate::link::{self, Link, Target};
 use crate::look::share;
 use crate::object::{Header, kind};
@@ -90,7 +91,7 @@ pub struct File {
     others: Lock<Vec<(PathBuf, Arc<File>)>>,
     known: Lock<Known>,
     /// What somebody has said for single datasets.
-    folders: Lock<HashMap<u64, Folders>>,
+    folders: Lock<Map<u64, Folders>>,
 }
 
 /// What is known about one version of the file.
@@ -99,10 +100,10 @@ struct Known {
     version: u64,
     /// Where paths from the root lead, and what is there.
     paths: HashMap<String, u64>,
-    datasets: HashMap<u64, Arc<About>>,
-    links: HashMap<u64, Links>,
+    datasets: Map<u64, Arc<About>>,
+    links: Map<u64, Links>,
     /// Which path leads to each object, if somebody has asked that.
-    names: Option<Arc<HashMap<u64, String>>>,
+    names: Option<Arc<Map<u64, String>>>,
 }
 
 /// Objects by their paths, and more paths of the same objects with their addresses.
@@ -295,7 +296,7 @@ impl File {
             }
             let version = self.store.lasting();
             let root = self.root();
-            let mut names = HashMap::from([(root.address_now()?, "/".to_string())]);
+            let mut names = Map::from_iter([(root.address_now()?, "/".to_string())]);
             let (found, others) = root.walk_all()?;
             let found = found.into_iter().map(|(path, object)| (object.address(), path));
             for (address, path) in found.chain(others.into_iter().map(|again| (again.address, again.path))) {
@@ -514,7 +515,7 @@ fn is_written<T>() -> Result<T> {
 }
 
 /// Adds to a map that has only so much room. When it is full, all of it goes.
-fn insert<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, value: V) {
+fn insert<K: Eq + Hash, V, S: BuildHasher>(map: &mut HashMap<K, V, S>, key: K, value: V) {
     if map.len() >= MOST_KNOWN {
         map.clear();
     }
@@ -627,7 +628,7 @@ impl Group {
     }
 
     fn walk_once(&self, start: u64) -> Result<Found> {
-        let (mut found, mut others, mut seen) = (vec![], vec![], HashSet::from([start]));
+        let (mut found, mut others, mut seen) = (vec![], vec![], Set::from_iter([start]));
         let mut level = vec![(String::new(), self.file.group(start))];
         while !level.is_empty() {
             let links = self.file.each(level.len(), |i| level[i].1.links())?;

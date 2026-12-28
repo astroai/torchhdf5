@@ -135,14 +135,29 @@ impl Blocks {
     }
 
     /// The blocks in which something else was.
-    fn changed(&self, draft: &Draft) -> Vec<usize> {
+    fn changed(&self, draft: &Draft, old: &[Line]) -> Vec<usize> {
         let is_other = |&part: &usize| {
             let here = |line: &&Line| line.part == Some(part);
-            !draft.lines.iter().filter(here).eq(draft.old.iter().filter(here))
+            !draft.lines.iter().filter(here).eq(old.iter().filter(here))
                 || part == 0 && !self.form.is_new && draft.names != draft.old_names
         };
         (0..self.room.len()).filter(is_other).collect()
     }
+}
+
+/// The messages of a header that are about the object.
+fn lines_of(header: &Header) -> Vec<Line> {
+    let messages = header.messages.iter();
+    let messages = messages.filter(|message| message.kind != NOTHING && message.kind != kind::CONTINUATION);
+    let line = |message: &Message| Line {
+        kind: message.kind,
+        flags: message.flags,
+        order: message.order,
+        data: message.data().to_vec(),
+        part: Some(message.part),
+        place: None,
+    };
+    messages.map(line).collect()
 }
 
 /// A header whose messages somebody changes.
@@ -151,7 +166,6 @@ pub struct Draft {
     /// How many names the object has.
     pub names: u32,
     pub lines: Vec<Line>,
-    old: Vec<Line>,
     old_names: u32,
     /// Parts of the file that nobody needs after the change.
     pub left: Vec<(u64, u64)>,
@@ -161,7 +175,6 @@ pub struct Draft {
 impl Draft {
     pub fn read(store: &Store, address: u64) -> Result<Self> {
         let header = Header::read(store, address)?;
-        let mut lines = vec![];
         for message in &header.messages {
             // Such a message says that only a program that knows it may write to the file.
             if message.flags & 8 != 0 && (message.kind > 0x17 || message.kind == 9) {
@@ -170,17 +183,8 @@ impl Draft {
                     message.kind
                 ));
             }
-            if message.kind != NOTHING && message.kind != kind::CONTINUATION {
-                lines.push(Line {
-                    kind: message.kind,
-                    flags: message.flags,
-                    order: message.order,
-                    data: message.data().to_vec(),
-                    part: Some(message.part),
-                    place: None,
-                });
-            }
         }
+        let lines = lines_of(&header);
         let count = |bytes: &[u8]| bytes.first_chunk().map_or(1, |names| u32::from_le_bytes(*names));
         let names = if header.prefix[0] == 1 {
             count(&header.prefix[4..])
@@ -188,7 +192,7 @@ impl Draft {
             let line = lines.iter().find(|line| line.kind == kind::REFERENCE_COUNT);
             line.map_or(1, |line| count(line.data.get(1..).unwrap_or(&[])))
         };
-        Ok(Self { address, names, old_names: names, old: lines.clone(), lines, left: vec![], header })
+        Ok(Self { address, names, old_names: names, lines, left: vec![], header })
     }
 
     pub fn find(&self, kind: u16) -> Option<&Line> {
@@ -316,11 +320,12 @@ impl Hand<'_> {
             }
         }
         check(&draft.lines)?;
-        if draft.lines == draft.old && draft.names == draft.old_names {
+        let old = lines_of(&draft.header);
+        if draft.lines == old && draft.names == draft.old_names {
             return Ok(());
         }
         let blocks = Blocks::of(form, &draft);
-        let parts = match &blocks.changed(&draft)[..] {
+        let parts = match &blocks.changed(&draft, &old)[..] {
             [] => (0..blocks.room.len()).collect(),
             &[part] => vec![part],
             _ => vec![],

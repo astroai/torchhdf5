@@ -340,9 +340,9 @@ impl Group {
     /// Takes the name of an object away, and leaves the object where it is. It can get another name later.
     pub fn forget_name(&self, path: &str) -> Result<Object> {
         let address = self.file.store.change(|hand| {
-            let (group, name, target) = self.end(path)?;
+            let (group, name, target) = self.link_at(path)?;
             let Target::Object(address) = target else { return argument(format!("{path} is a link to another path")) };
-            hand.remove_link(group.address, name)?;
+            hand.remove_link(&group, name, Some(target))?;
             hand.count_names(address, -1)?;
             Ok(address)
         })?;
@@ -360,38 +360,46 @@ impl Group {
         })
     }
 
+    /// The group in which a path ends, the last name, and where that leads.
+    fn link_at<'a>(&self, path: &'a str) -> Result<(Group, &'a str, Target)> {
+        let (group, name) = self.end(path)?;
+        let target = group.target(name)?.ok_or_else(|| missing(path))?;
+        Ok((group, name, target))
+    }
+
     /// The group in which a path ends, and the last name.
-    fn end<'a>(&self, path: &'a str) -> Result<(Group, &'a str, Target)> {
-        let missing = || Error::Argument(format!("there is no {path}"));
+    fn end<'a>(&self, path: &'a str) -> Result<(Group, &'a str)> {
         let end = path.trim_end_matches('/');
         let name = name_at(end);
         let group = match &end[..end.len() - name.len()] {
             "" => Some(Object::Group(self.clone())),
             group => self.get(group)?,
         };
-        let Some(Object::Group(mut group)) = group else { return Err(missing()) };
+        let Some(Object::Group(mut group)) = group else { return Err(missing(path)) };
         group.address = group.address_now()?;
-        let target = group.target(name)?.ok_or_else(missing)?;
         if !Arc::ptr_eq(&group.file, &self.file) {
             return argument(format!("{path} is in another file, which has to be opened"));
         }
-        Ok((group, name, target))
+        Ok((group, name))
     }
 
     /// Removes a name, and the object if it has no other one. The next datasets can have its room.
     pub fn remove(&self, path: &str) -> Result<()> {
         self.file.store.change(|hand| {
-            let (group, name, target) = self.end(path)?;
-            hand.remove_link(group.address, name)?;
-            if let Target::Object(address) = target { hand.lose_name(address) } else { Ok(()) }
+            let (group, name) = self.end(path)?;
+            match hand.remove_link(&group, name, None)? {
+                None => Err(missing(path)),
+                Some(Target::Object(address)) => hand.lose_name(address),
+                Some(_) => Ok(()),
+            }
         })
     }
 
     /// Gives something another name, which can be in another group.
     pub fn rename(&self, old: &str, new: &str) -> Result<()> {
         self.file.store.change(|hand| {
-            let (group, name, target) = self.end(old)?;
-            if self.end(new).is_ok_and(|(other, new, _)| other.address == group.address && new == name) {
+            let (group, name, target) = self.link_at(old)?;
+            if self.link_at(new).is_ok_and(|(other, new, _)| other.address == group.address && new == name) {
                 return Ok(());
             }
             let way = self.way(new)?;
@@ -400,10 +408,14 @@ impl Group {
                 hand.count_names(address, 1)?;
             }
             hand.insert(&way, target.clone())?;
-            hand.remove_link(group.address, name)?;
+            hand.remove_link(&group, name, Some(target.clone()))?;
             if let Target::Object(address) = target { hand.count_names(address, -1) } else { Ok(()) }
         })
     }
+}
+
+fn missing(path: &str) -> Error {
+    Error::Argument(format!("there is no {path}"))
 }
 
 /// Where a type is in this file, if it has a name there.
