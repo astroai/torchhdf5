@@ -232,11 +232,14 @@ pub fn codec(name: Option<&Bound<'_, PyAny>>, more: Option<&Bound<'_, PyAny>>) -
             Some(_) => Err(PyValueError::new_err("a level needs a compression")),
         };
     };
-    let level = |more: Option<&Bound<'_, PyAny>>| match more.map(|more| (more, more.extract::<i32>())) {
+    // The options of a filter are not negative in a file, so a negative level of zstd can come as a large number.
+    let whole =
+        |level: &Bound<'_, PyAny>| level.extract::<i32>().or_else(|_| level.extract::<u32>().map(|it| it as i32));
+    let level = |more: Option<&Bound<'_, PyAny>>| match more.map(|more| (more, whole(more))) {
         None => Ok(None),
         Some((_, Ok(level))) => Ok(Some(level)),
         // It is the first of a list of options, which can be empty.
-        Some((more, Err(_))) => more.try_iter()?.next().map(|first| first?.extract::<i32>()).transpose(),
+        Some((more, Err(_))) => more.try_iter()?.next().map(|first| whole(&first?)).transpose(),
     };
     if let Ok(name) = name.extract::<String>() {
         return codec_with_name(&name, level(more)?).map(Some);

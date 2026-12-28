@@ -25,6 +25,7 @@ mod near;
 mod nodes;
 mod object;
 mod outside;
+mod packed;
 mod patch;
 mod places;
 #[cfg(feature = "python")]
@@ -33,6 +34,7 @@ mod raw;
 mod read;
 mod request;
 mod space;
+mod sparse;
 mod store;
 mod stored;
 mod sure;
@@ -51,9 +53,11 @@ pub use filters::own::{Own as OwnFilter, register as register_filter, search_wit
 pub use flow::Flow;
 pub use join::Piece;
 pub use link::{Link, Target};
+pub use packed::{Meaning, Note, other_sign, unpack};
 pub use raw::{Described, InHeap, Raw, RawAttribute};
 pub use request::{Axis, List, Request};
 pub use space::Space;
+pub use sparse::spread;
 pub use store::{Place, Remote};
 pub use stored::Stored;
 pub use values::{Part, Pointer, Texts, Values, load_many, load_many_into};

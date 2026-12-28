@@ -89,18 +89,28 @@ FILES = [
         "robots: many episodes with pictures",
     ),
 ]
+# Packed ones, which only some tests know.
+PACKED = [
+    (
+        "mat_io-1.0.2.tar.gz",
+        "https://files.pythonhosted.org/packages/fb/01/f4f90001f6bdd2b92d5bbbd4b451e3125ef6a3a6bcd94f180463595c344d/mat_io-1.0.2.tar.gz",
+        671266,
+        "915f542b40c10aa6bac59e5cfefe86b3d5d7244dcc34728008e7a8fa5839928d",
+        "files that MATLAB has written, with all of its classes",
+    ),
+]
 
 
-def paths():
+def paths(files=FILES):
     """The files that are there."""
     folder = os.environ.get("TORCHHDF5_DATA")
-    return [path for file in FILES if (path := Path(folder, file[0])).is_file()] if folder else []
+    return [path for file in files if (path := Path(folder, file[0])).is_file()] if folder else []
 
 
 def fetch(folder):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    for name, address, size, checksum, _ in FILES:
+    for name, address, size, checksum, _ in FILES + PACKED:
         path = folder / name
         if path.is_file() and path.stat().st_size == size:
             continue

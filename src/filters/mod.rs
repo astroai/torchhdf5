@@ -4,7 +4,7 @@ mod apply;
 mod bits;
 mod blocks;
 mod lossy;
-mod options;
+pub mod options;
 pub mod own;
 pub mod scaleoffset;
 mod szip;

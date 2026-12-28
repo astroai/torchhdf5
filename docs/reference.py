@@ -14,7 +14,8 @@ KINDS = [
     ("Files", ["File", "Group", "Dataset", "Attributes", "Writer", "is_hdf5"]),
     ("Whole files, models and checkpoints", ["load", "save", "load_model", "save_model", "load_keras", "keras_layers"]),
     ("Many files, and training", ["join", "Samples", "Batches", "Each"]),
-    ("Kinds of values", ["Ragged", "Reference", "Array"]),
+    ("Files of other programs", ["load_matlab", "load_frame", "load_anndata", "SparseRows", "Decoded"]),
+    ("Kinds of values", ["Ragged", "Table", "Categories", "Times", "MatlabObject", "Reference", "Array"]),
     (
         "Links, axes and virtual datasets",
         ["SoftLink", "ExternalLink", "HardLink", "Axes", "Axis", "VirtualLayout", "VirtualSource"],

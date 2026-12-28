@@ -168,7 +168,8 @@ def _fitting(name, value, shape):
 def _codec(options):
     """How the chunks become smaller."""
     codec, more = options.pop("compression", None), options.pop("compression_opts", None)
-    if isinstance(codec, _filters.FilterRefBase):
+    # Those of a package that uses h5py itself have another base.
+    if hasattr(codec, "filter_id") and hasattr(codec, "filter_options"):
         codec, more = codec.filter_id, codec.filter_options
     if codec is None or codec is False:
         if more is not None:

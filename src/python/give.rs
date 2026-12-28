@@ -2,7 +2,7 @@
 
 use bolide_base::python::Library;
 use bolide_base::{Array, DType, Element};
-use pyo3::exceptions::PyTypeError;
+use pyo3::exceptions::{PyMemoryError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyList, PySlice, PyString};
@@ -218,6 +218,11 @@ fn shaped<'py>(
         };
         let things = (0..length).map(|_| build(py, things, inner)).collect::<PyResult<Vec<_>>>()?;
         Ok(PyList::new(py, things)?.into_any())
+    }
+    // Python has no error for a list or text that finds no memory, but stops the program. A damaged file can ask for that.
+    let count = shape.iter().fold(1, |all: usize, axis| all.saturating_mul(*axis));
+    if count > 1 << 20 && Vec::<[usize; 8]>::new().try_reserve_exact(count).is_err() {
+        return Err(PyMemoryError::new_err(format!("there is no room for a list of {count} things")));
     }
     build(py, &mut things, shape)
 }

@@ -112,7 +112,7 @@ class Samples:
         starts, are_whole = self.windows.starts(numbers)
         sample, rows = {}, None
         for name, dataset in self.datasets.items():
-            if not are_whole or not isinstance(dataset, Dataset):
+            if not are_whole or not hasattr(dataset, "crops"):
                 if rows is None:
                     rows = self.windows.rows(numbers)
                 found = dataset.read(rows, dtype=types[name])

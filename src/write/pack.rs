@@ -11,6 +11,7 @@ use super::tree::{self, Place};
 use crate::datatype::Datatype;
 use crate::error::{Result, argument};
 use crate::file::Folders;
+use crate::filters::options::{LZ4, ZSTD};
 use crate::filters::{Desk, Filter, Packed, Pipeline, id, scaleoffset};
 use crate::outside;
 use crate::places::Grid;
@@ -151,8 +152,8 @@ impl Packing {
         let codec = self.codec.as_ref().map(|codec| match codec {
             // Other libraries only know levels up to 9.
             Codec::Gzip(level) => Ok(Filter::new(id::DEFLATE, vec![(*level).min(9).into()])),
-            Codec::Zstd(level) => Ok(Filter::new(id::ZSTD, vec![*level as u32])),
-            Codec::Lz4 => Ok(Filter::new(id::LZ4, vec![0])),
+            Codec::Zstd(level) => Ok(Filter { name: ZSTD.into(), ..Filter::new(id::ZSTD, vec![*level as u32]) }),
+            Codec::Lz4 => Ok(Filter { name: LZ4.into(), ..Filter::new(id::LZ4, vec![0]) }),
             Codec::Lzf => {
                 // The versions of the filter and of the codec, and how many bytes a chunk has.
                 let bytes = chunk.iter().product::<u64>() as u32 * size;

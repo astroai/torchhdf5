@@ -504,6 +504,130 @@ read at once. Files are opened when a sample of them is wanted, and then closed 
 - **`read(key, *, dtype=None, threads=None)`**  
   One sample for a number, or a list of them for a slice or some numbers.
 
+## Files of other programs
+
+### `h5.load_matlab`
+
+```python
+load_matlab(path, names=None, *, library='torch', squeeze=False, **options)
+```
+
+Variables of a file that MATLAB has saved with `-v7.3`, as a dict. `names` says which ones you want, if not all, and
+one name gives that variable without a dict. A name can be a path to a field, such as `"recording/signal"`.
+
+- Numbers are tensors with the axes as in MATLAB. There, each number is a matrix, so 5 is `tensor([[5.]])`. With
+  `squeeze=True`, axes of length 1 go away, and what has only one element is a number.
+- Text is a `str`, or a list of them if it has several rows. An array of the class `string` is a list too.
+- A cell array is a list, and a struct a dict. A matrix of them is a list of rows.
+- A sparse matrix is one of the library, a `table` or a `timetable` is a `Table`, `categorical` is `Categories`,
+  `datetime` and `duration` are `Times`, and a `containers.Map` or a `dictionary` is a dict.
+- Any other object is a `MatlabObject` with its properties, and a function is its text.
+
+`library` is "torch", "jax" or "numpy", and the other `options` are those of `File`.
+
+### `h5.load_frame`
+
+```python
+load_frame(
+    path,
+    name=None,
+    *,
+    columns=None,
+    rows=slice(None, None, None),
+    library='torch',
+    **options,
+)
+```
+
+A table that pandas has written with `DataFrame.to_hdf` or `HDFStore`, as a `Table`. `name` is its name in the file,
+which only a file with several tables needs. `columns` is a list of the columns that you want, and `rows` a slice.
+
+Columns of numbers are tensors, those with text are lists, and the others are `Categories` or `Times`. A `Series` is a
+table with one column. Both formats of pandas are there, "fixed" and "table". Pandas keeps text in the format "fixed",
+and some names, as pickles, which can run any program when Python opens them. Here, they only give texts and numbers, and
+anything else in them is an error.
+
+`library` is "torch", "jax" or "numpy", and the other `options` are those of `File`.
+
+### `h5.load_anndata`
+
+```python
+load_anndata(path, names=None, *, library='torch', **options)
+```
+
+What AnnData has written into a file, as a dict: `X`, `obs`, `var`, `layers`, `obsm` and so on.
+
+`names` says which parts you want, for example `["obs", "layers/counts"]`, and one name gives that part without a dict.
+To train with a matrix that does not fit into memory, take `SparseRows` or `Samples`.
+
+The tables `obs` and `var` are of the class `Table`, whose `index` has the names of the cells and genes. A sparse matrix
+is one of PyTorch (CSR or CSC), a `BCOO` of JAX, or one of SciPy with `library="numpy"`. Categories are `Categories`, and
+numbers of which some are missing become floats with NaN. All versions of AnnData since 0.5 are known.
+
+`library` is "torch", "jax" or "numpy", and the other `options` are those of `File`.
+
+### `h5.SparseRows`
+
+```python
+SparseRows(matrix, *, columns=None)
+```
+
+The rows of a sparse matrix in a file, for example the cells of AnnData or of 10x Genomics. Nothing is read before
+you ask for some of them, and they come as whole rows, with a 0 wherever the file has nothing.
+
+```python
+>>> cells = h5.SparseRows(file["X"])
+>>> cells[0:32]                             # a tensor with a column for each gene
+>>> cells.read([7, 3, 9], dtype="float32")
+>>> samples = h5.Samples(counts=cells, label=file["obs/cell_type/codes"], dtypes={"counts": "float32"})
+```
+
+`matrix` is a group with the datasets `data`, `indices` and `indptr`, in which the numbers of a row lie next to each
+other. `columns` is a list of columns if you do not want all of them.
+
+- **`shape`**  
+  The number of rows and columns.
+- **`dtype`**  
+  The type of the numbers in the file.
+- **`nbytes`**  
+  How much memory all rows would need.
+- **`read(rows=slice(None, None, None), dtype=None)`**  
+  Some rows: a number, a slice, or a list of numbers in any order. `dtype` is the type of the tensor.
+- **`sparse(rows=slice(None, None, None), dtype=None)`**  
+  The same as a sparse matrix of the library, which has all columns: CSR for PyTorch.
+
+### `h5.Decoded`
+
+```python
+Decoded(dataset, dtype=None)
+```
+
+A dataset with what its numbers stand for. Many files have whole numbers in place of temperatures or pressures, and
+note next to them how to change them back. Nothing is read before you ask for a part of it.
+
+```python
+>>> sst = h5.Decoded(file["sst"])
+>>> sst[0, :10]                       # degrees, with NaN over land
+>>> samples = h5.Samples(sst=sst, window=8)
+```
+
+These notes are attributes, as netCDF and the CF conventions have them: `scale_factor`, `add_offset`, `_FillValue`,
+`missing_value`, `valid_range`, `valid_min`, `valid_max` and `_Unsigned`. The answer is `float32` for whole numbers of
+one or two bytes and for `float32`, and `float64` for all others. `dtype` says that you want another one of these two.
+A dataset without any of these notes gives what it gives without this class.
+
+If `units` is something like "hours since 1970-01-01", the numbers come as `Times`. Texts of single characters come as
+whole texts.
+
+- **`shape`**
+- **`ndim`**
+- **`nbytes`**  
+  How much memory all of it would need.
+- **`read(key=Ellipsis, dtype=None)`**  
+  A part of it, as `Dataset.read` takes it.
+- **`crops(starts, shape, *, dtype=None)`**  
+  Boxes of the same shape, as `Dataset.crops` takes them.
+
 ## Kinds of values
 
 ### `h5.Ragged`
@@ -519,6 +643,59 @@ one axis with their number.
 
 - **`to_nested()`**  
   The lists as a nested tensor of PyTorch, without a copy.
+
+### `h5.Table`
+
+```python
+Table(columns=(), index=None, *, index_name=None, rows=None)
+```
+
+Columns of the same length by their names: tensors, lists of texts, `Categories` or `Times`.
+
+`index` says what the rows are called, like a column, or is None. If rows have several names, it is a dict of columns.
+`index_name` is its name, if it has one.
+
+- **`tensor(*names, dtype='float32')`**  
+  Some columns of numbers side by side, or all of them: a tensor with a row for each row of the table.
+
+### `h5.Categories`
+
+```python
+Categories(codes, names, is_ordered=False)
+```
+
+Texts or numbers of which many are the same. `names[codes[i]]` is entry `i`, which is missing if the code is -1.
+
+`codes` is a tensor, and can be the labels for a classifier. `is_ordered` says whether the names have an order, such
+as small, medium and large.
+
+- **`tolist()`**  
+  The name of each entry.
+
+### `h5.Times`
+
+```python
+Times(values, unit, begin=datetime.datetime(1970, 1, 1, 0, 0), zone=None)
+```
+
+Points in time, or lengths of time.
+
+`values` is a tensor of numbers as the file has them, and `unit` says what they count: "ns", "us", "ms", "s", "min", "h" or "D".
+They begin at `begin`, a `datetime`, which is None for lengths of time. `zone` is the name of a time zone, or
+None if the file does not say it.
+
+- **`tolist()`**  
+  Each of them as a `datetime` or `timedelta`, to the microsecond, or as None if it is missing.
+
+### `h5.MatlabObject`
+
+```python
+MatlabObject(kind, properties=())
+```
+
+An object of a class of MATLAB for which there is nothing in Python: its properties by their names.
+
+`kind` is the name of the class.
 
 ### `h5.Reference`
 

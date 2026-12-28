@@ -6,6 +6,12 @@ use super::{Filter, id, own};
 use crate::datatype::{Class, Datatype};
 use crate::error::{Result, argument, unsupported};
 
+// Programs with the HDF5 library show these names if they do not have the filter.
+pub const LZ4: &str =
+    "HDF5 lz4 filter; see https://github.com/HDFGroup/hdf5_plugins/blob/master/docs/RegisteredFilterPlugins.md";
+pub const ZSTD: &str =
+    "HDF5 zstd filter; see https://github.com/HDFGroup/hdf5_plugins/blob/master/docs/RegisteredFilterPlugins.md";
+
 impl Filter {
     /// The filter with this number for a new dataset. `options` are those that a program asks for, and some filters also say
     /// something about the elements, whose type is in the message `kind`, and about the shape of the chunks.
@@ -14,7 +20,9 @@ impl Filter {
         let size = datatype.size as u32;
         let mut name = String::new();
         match id {
-            id::DEFLATE | id::LZ4 | id::ZSTD => {}
+            id::DEFLATE => {}
+            id::LZ4 => name = LZ4.into(),
+            id::ZSTD => name = ZSTD.into(),
             id::SHUFFLE => options = vec![size],
             id::FLETCHER32 => options.clear(),
             id::BZIP2 => {

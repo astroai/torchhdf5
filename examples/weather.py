@@ -47,14 +47,14 @@ class Around(nn.Module):
 def main(path, epochs=3):
     torch.manual_seed(0)
     with h5.File(path) as file:
-        pressure = file["pres"]
+        pressure = h5.Decoded(file["pres"])
         # Three maps in a row: two that are known, and the one after them.
         samples = h5.Samples(maps=pressure, window=3)
         train, valid = samples.only(slice(0, len(samples) * 3 // 4)), samples.only(slice(len(samples) * 3 // 4, None))
         some = pressure[:200]
         mean, spread = some.mean(0), (some[1:] - some[:-1]).std()
         # A map has as many points at the poles as at the equator, but the places are smaller.
-        area = torch.deg2rad(pressure.dims[1][0][...]).cos().clamp(min=0)[:, None]
+        area = torch.deg2rad(file["pres"].dims[1][0][...]).cos().clamp(min=0)[:, None]
         area = area / area.mean()
 
         model = nn.Sequential(Around(2, 32), nn.GELU(), Around(32, 32), nn.GELU(), Around(32, 1))

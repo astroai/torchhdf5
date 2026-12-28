@@ -15,6 +15,7 @@ dependencies = []
 [project.optional-dependencies]
 remote = ["fsspec[http]"]
 test = ["h5py>=3.12", "hdf5plugin", "numpy", "pytest"]
+programs = ["anndata", "mat-io", "netCDF4", "pandas", "scipy", "tables"]
 
 [tool.maturin]
 manifest-path = "module/Cargo.toml"

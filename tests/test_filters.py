@@ -63,7 +63,7 @@ def some_array(dice, axes):
 
 
 def some_filter(dice):
-    match dice.integers(5):
+    match dice.integers(6):
         case 0:
             return hdf5plugin.Bitshuffle(nelems=int(dice.choice([0, 8, 64, 1024, 8192])), cname="lz4")
         case 1:
@@ -75,12 +75,14 @@ def some_filter(dice):
         case 3:
             codec = str(dice.choice(["blosclz", "lz4", "lz4hc", "snappy", "zlib", "zstd"]))
             return hdf5plugin.Blosc(cname=codec, clevel=int(dice.integers(0, 10)), shuffle=int(dice.integers(0, 3)))
+        case 4:
+            return hdf5plugin.Zstd(int(dice.integers(-30, 23)))
         case _:
             return hdf5plugin.BZip2(int(dice.integers(1, 10)))
 
 
 @pytest.mark.parametrize("seed", range(60))
-def test_blosc_bitshuffle_and_bzip2(tmp_path, seed):
+def test_blosc_bitshuffle_bzip2_and_zstd(tmp_path, seed):
     dice = np.random.default_rng(seed)
     array, chunks = some_array(dice, int(dice.integers(1, 4)))
     more = {name: True for name in ("shuffle", "fletcher32") if dice.random() < 0.25}

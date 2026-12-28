@@ -35,14 +35,24 @@ Most code that is written for h5py works with `import torchhdf5 as h5py`, and ge
 - **Careful.** Numbers never change silently. A damaged file gives an error, and no crash or invented numbers. A program
   that is killed does not damage the file that it was changing. What one call returns is of one version of the file,
   also while another program writes to it. See [Safety](docs/safety.md).
+- **At home in many fields.** Tables of MATLAB and pandas, single cells of AnnData, and the units of netCDF come as what they
+  are, without these programs. See [Files of other programs](docs/programs.md).
 - **Complete.** Compounds, texts, lists of different lengths, references, links, virtual datasets, dimension scales,
   checkpoints of PyTorch, weights of Keras, files on S3, tensors on a GPU, and 16 filters without a plugin.
+
+## Install
+
+It is not on PyPI yet. There are wheels for Python 3.11 and later on Linux, for x86 and ARM, with glibc 2.17 or later or with
+musl as in Alpine, and on macOS. Each has about 3 MB, and needs no other package, apart from PyTorch or JAX. With Rust 1.89 and
+a compiler for C, `pip install .` builds one for your computer, and `sh module/wheels.sh FOLDER` builds all of them. It does not
+work on Windows so far.
 
 ## Documentation
 
 - [Reading](docs/reading.md): files, parts of datasets, tables and texts, many files as one, files from afar
 - [Training](docs/training.md): epochs in random order, windows of long recordings, GPUs, and how to write files for
   that
+- [Files of other programs](docs/programs.md): MATLAB, pandas, AnnData and 10x Genomics, netCDF
 - [Models and checkpoints](docs/models.md)
 - [Examples](examples/README.md): ten whole programs, from pictures of tissue and single cells to the weather
 - [Writing](docs/writing.md): new files, compression, changes in a file, virtual datasets
@@ -69,4 +79,5 @@ selections of single points in virtual datasets, and files with an image of the 
 physics, weather, biology, neuroscience and machine learning, and with `TORCHHDF5_DATA=FOLDER`, `pytest` compares all of
 them with h5py, value by value. `python tests/compare.py FILE` does that for any other file. `python tests/edits.py
 compare 0 100 25` makes the same random changes to 100 files with both libraries, and `kill` in place of `compare` ends
-programs in the middle of their changes.
+programs in the middle of their changes. `python tests/packages.py` runs the tests of eleven packages that use h5py, such as
+AnnData, Keras and xarray, on h5py and on `torchhdf5.h5py`.

@@ -36,6 +36,11 @@ impl Goal {
         Ok((self.library.name(), device.transpose()?))
     }
 
+    /// Where the tensors are, if that is not the memory of this computer.
+    pub fn device(&self) -> Option<&Py<PyAny>> {
+        self.device.as_ref()
+    }
+
     pub fn has_device(&self) -> bool {
         self.device.is_some()
     }

@@ -1,6 +1,10 @@
 //! Datasets, which are used like arrays.
 
 use super::*;
+use crate::error::{damaged, unsupported};
+use crate::packed::{self, Meaning, Note};
+use crate::sparse;
+use crate::values::Values;
 
 /// Numbers, texts or lists in a file. Nothing is read before somebody asks for it: `dataset[0:10]` reads a tensor.
 ///
@@ -119,6 +123,8 @@ impl PyDataset {
         let Some(filter) = self.codec() else { return Ok(None) };
         Ok(match (&filter.title()[..], &filter.params[..]) {
             ("lzf", _) | (_, []) => None,
+            // Its fast levels are negative.
+            ("zstd", [level]) => Some((*level as i32).into_pyobject(py)?.into_any()),
             (_, [one]) => Some(one.into_pyobject(py)?.into_any()),
             (_, all) => Some(PyTuple::new(py, all)?.into_any()),
         })
@@ -486,15 +492,110 @@ impl PyDataset {
         Ok(give::ragged(&self.home.goal.begin(py), values.into_bound(py), &offsets, shape)?.unbind())
     }
 
+    /// Whole rows of a sparse matrix that has its numbers here, and in `places` their columns. See [`sparse::spread`].
+    #[pyo3(signature = (places, starts, stops, columns, kept, dtype))]
+    #[allow(clippy::too_many_arguments)]
+    fn _spread(
+        &self,
+        py: Python<'_>,
+        places: &Bound<'_, Self>,
+        starts: &Bound<'_, PyAny>,
+        stops: &Bound<'_, PyAny>,
+        columns: usize,
+        kept: Option<(Vec<i64>, usize)>,
+        dtype: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (dataset, places) = (self.now(), places.get().now());
+        if places.about.shape() != dataset.about.shape() {
+            damaged("the numbers of a sparse matrix, and their places, are not equally many")?;
+        }
+        let (selection, offsets) = ranges(starts, stops, dataset.about.shape())?;
+        let dtype = dtype.map(give::dtype_of).transpose()?.or(self.dtype);
+        let width = kept.as_ref().map_or(columns, |(_, width)| *width);
+        let bytes = (offsets.len() - 1).saturating_mul(width).saturating_mul(dtype.map_or(8, DType::size));
+        let threads = give::is_worker(py, bytes).then_some(1);
+        let numbers = |dataset: &Dataset, dtype| {
+            let parts = dataset.load(&selection.requests, &selection.shape, &[Ask { column: 0, dtype }], threads)?;
+            match parts.into_iter().next().map(|part| part.values) {
+                Some(Values::Numbers(array)) => Ok(array),
+                _ => damaged("a sparse matrix has something that is no number"),
+            }
+        };
+        let rows = py.detach(|| {
+            let (values, places) = (numbers(&dataset, dtype)?, numbers(&places, Some(DType::Int64))?);
+            let kept = kept.as_ref().map(|(new, width)| (&new[..], *width));
+            sparse::spread(&values, &places, &offsets, columns, kept, threads)
+        })?;
+        let to = self.home.goal.begin(py);
+        let rows = to.give(rows)?.unbind();
+        to.finish()?;
+        Ok(rows)
+    }
+
+    /// What the numbers at `key` stand for, or those of the boxes that begin at `starts`. `about` has the scale and the
+    /// offset, which numbers mean that there is nothing, and the least and the largest that are right.
+    #[pyo3(signature = (about, other_sign, dtype, key, starts, shape))]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn _unpack(
+        &self,
+        py: Python<'_>,
+        about: (f64, f64, Vec<Bound<'_, PyAny>>, Option<Bound<'_, PyAny>>, Option<Bound<'_, PyAny>>),
+        other_sign: bool,
+        dtype: &Bound<'_, PyAny>,
+        key: &Bound<'_, PyAny>,
+        starts: Option<&Bound<'_, PyAny>>,
+        shape: Vec<usize>,
+    ) -> PyResult<Py<PyAny>> {
+        let note = |number: &Bound<'_, PyAny>| match number.extract() {
+            Ok(number) => PyResult::Ok(Note::Whole(number)),
+            Err(_) => Ok(Note::Float(number.extract()?)),
+        };
+        let (scale, offset, missing, least, most) = about;
+        let meaning = Meaning {
+            scale,
+            offset,
+            missing: missing.iter().map(note).collect::<PyResult<_>>()?,
+            least: least.as_ref().map(note).transpose()?,
+            most: most.as_ref().map(note).transpose()?,
+        };
+        let (dataset, dtype) = (self.now(), give::dtype_of(dtype)?);
+        let selection = match starts {
+            Some(starts) => crops(starts, &shape, dataset.about.shape())?,
+            None => select(key, dataset.about.shape())?,
+        };
+        let bytes = selection.shape.iter().fold(dtype.size(), |all, &length| all.saturating_mul(length));
+        let threads = give::is_worker(py, bytes).then_some(1);
+        let found = py.detach(|| {
+            let ask = Ask { column: 0, dtype: None };
+            let parts = dataset.load(&selection.requests, &selection.shape, &[ask], threads)?;
+            let Some(Values::Numbers(raw)) = parts.into_iter().next().map(|part| part.values) else {
+                return unsupported("a scale for something that is no number");
+            };
+            let kind = if other_sign { packed::other_sign(raw.dtype()) } else { raw.dtype() };
+            packed::unpack(&raw.with_dtype(kind)?, &meaning, dtype, threads)
+        })?;
+        let to = self.home.goal.begin(py);
+        let found = to.give(found)?.unbind();
+        to.finish()?;
+        Ok(found)
+    }
+
     /// For `numpy.asarray`.
     #[pyo3(signature = (dtype=None, copy=None))]
     fn __array__(&self, py: Python<'_>, dtype: Option<&Bound<'_, PyAny>>, copy: Option<bool>) -> PyResult<Py<PyAny>> {
         let _ = copy;
-        let Home { options, file, .. } = &*self.home;
-        let home =
-            Home { source: py.None(), goal: Library::NumPy.into(), options: options.clone(), file: file.clone() };
-        let this = PyDataset { dtype: self.dtype, ..PyDataset::new(Arc::new(home), self.now(), self.way.clone()) };
-        Self::read(&Bound::new(py, this)?, None, dtype, None, None)
+        Self::read(&Bound::new(py, self.for_library(py, Library::NumPy))?, None, dtype, None, None)
+    }
+
+    /// The device of its tensors, or None if that is the memory of this computer.
+    #[getter]
+    fn _device(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        self.home.goal.device().map(|device| device.clone_ref(py))
+    }
+
+    /// The same dataset with arrays that belong to no library, as if the file was open with `library=None`.
+    fn _plain(&self, py: Python<'_>) -> Self {
+        self.for_library(py, Library::Nobody)
     }
 
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Reopen<'py>> {
@@ -526,6 +627,12 @@ pub fn names_of(columns: &[Column]) -> Vec<String> {
 impl PyDataset {
     pub fn new(home: Arc<Home>, dataset: Dataset, way: Way) -> Self {
         Self { home, dataset, newer: Lock::default(), way, dtype: None }
+    }
+
+    fn for_library(&self, py: Python<'_>, library: Library) -> Self {
+        let Home { options, file, .. } = &*self.home;
+        let home = Home { source: py.None(), goal: library.into(), options: options.clone(), file: file.clone() };
+        Self { dtype: self.dtype, ..Self::new(Arc::new(home), self.now(), self.way.clone()) }
     }
 
     fn codec(&self) -> Option<Filter> {

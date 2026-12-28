@@ -56,25 +56,18 @@ class Autoencoder(nn.Module):
 def main(path, epochs=5, least=200, size=128):
     torch.manual_seed(0)
     matrix = h5.File(path)["matrix"]
-    genes = int(matrix["shape"][0])
-    begin = matrix["indptr"][...]
+    counts = h5.SparseRows(matrix)
+    genes, begin = counts.shape[1], matrix["indptr"][...]
     # Most of the drops that were measured have no cell in them.
     cells = torch.nonzero(begin.diff() >= least).squeeze(1)
     print(f"{len(cells)} cells with at least {least} of {genes} genes")
-
-    def counts_of(cells):
-        """These cells as a matrix with a column for each gene. All of them are read at once."""
-        indices, data = (matrix[name].ranges(begin[cells], begin[cells + 1]) for name in ("indices", "data"))
-        counts = torch.zeros(len(cells), genes)
-        counts[torch.arange(len(cells)).repeat_interleave(data.offsets.diff()), indices.values] = data.values.float()
-        return counts
 
     model = Autoencoder(genes)
     optimizer = torch.optim.AdamW(model.parameters(), lr=2e-3)
     for epoch in range(epochs):
         losses = []
         for some in cells[torch.randperm(len(cells))].split(size):
-            loss, _ = model(counts_of(some))
+            loss, _ = model(counts.read(some, dtype="float32"))
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
@@ -82,7 +75,7 @@ def main(path, epochs=5, least=200, size=128):
         loss = sum(losses) / len(losses)
         print(f"epoch {epoch}: the loss is {loss:.4f}")
     with torch.inference_mode():
-        places = torch.cat([model(counts_of(some))[1] for some in cells.split(size)])
+        places = torch.cat([model(counts.read(some, dtype="float32"))[1] for some in cells.split(size)])
     return loss, places
 
 

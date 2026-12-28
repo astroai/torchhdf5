@@ -67,6 +67,7 @@ pub fn find(id: u16) -> Option<Arc<dyn Own>> {
 }
 
 /// The number of a registered filter with this name.
+#[cfg_attr(not(feature = "python"), expect(dead_code, reason = "only Python calls filters by their names"))]
 pub fn id_of(name: &str) -> Option<u16> {
     let known = KNOWN.read().unwrap_or_else(|broken| broken.into_inner());
     known.iter().find(|(_, filter)| filter.name() == name).map(|(&id, _)| id)
