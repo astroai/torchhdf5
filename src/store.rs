@@ -20,7 +20,7 @@ use crate::error::{Error, Result, damaged, unsupported};
 use crate::hash::{Map, Set};
 use crate::look::{self, Again, Eye, Look, Within};
 use crate::near::{Coming, Part, Parts, part_of};
-use crate::read::Kept as Chunks;
+use crate::read::{Kept as Chunks, Whole};
 use crate::sure::{read_again, same_twice};
 
 /// Structures are small, so they are read in blocks of this size, which stay in memory. Many files have them scattered among
@@ -315,6 +315,7 @@ pub struct Store {
     /// Whether it is on a device of this machine. That can be late as well when it has much to do, but there each byte that
     /// nobody needs makes it later, while a network takes as long for a megabyte as for a few bytes.
     is_near: bool,
+    whole: Whole,
     /// How long the file is.
     size: AtomicU64,
     base: u64,
@@ -356,6 +357,7 @@ impl Store {
             number: STORES.fetch_add(1, Relaxed),
             place,
             is_near: disk.as_ref().and_then(|disk| disk.file()).is_some_and(|disk| has_device(disk)),
+            whole: Whole::default(),
             disk,
             is_closed: AtomicBool::new(false),
             size: AtomicU64::new(len),
@@ -508,6 +510,11 @@ impl Store {
     /// Whether it is on a disk of this machine.
     pub fn is_near(&self) -> bool {
         self.is_near
+    }
+
+    /// What the system shows of it then.
+    pub fn whole(&self) -> Option<&Whole> {
+        self.is_near.then_some(&self.whole)
     }
 
     /// The file for the ways to read it that go past the source. Nobody takes them while the file changes.

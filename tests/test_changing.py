@@ -58,6 +58,7 @@ def versions(tmp_path_factory):
 READS = {
     "the ends": lambda file, name: [file[name][[0, 5, 2000, 5998]]],
     "a part": lambda file, name: [file[name][100:5900]],
+    "with gaps": lambda file, name: [file[name][:, 5:300]],
     "one row": lambda file, name: [file[name][3000]],
     "weights": lambda file, name: list(file["weights"].load().values()),
 }
@@ -342,6 +343,39 @@ while True:
         print("go", flush=True)
     count += 10
 """
+
+
+CUT = """
+import os, sys
+import numpy as np, torchhdf5 as h5
+
+file = h5.File(sys.argv[1], library="numpy")
+data = file["data"]
+key = np.s_[:, 3:40]
+# The system shows all of the file from the third time on.
+for _ in range(5):
+    assert np.array_equal(data[key], np.arange(4_000_000).reshape(4000, 1000)[key])
+changed = os.open(sys.argv[1], os.O_WRONLY)
+os.pwrite(changed, np.full(4_000_000, 7, "<i4").tobytes(), int(sys.argv[2]))
+assert (data[key] == 7).all()
+os.ftruncate(changed, 8_000_000)
+try:
+    print("read", data[key].sum())
+except (OSError, ValueError):
+    print("done")
+"""
+
+
+@told
+def test_a_file_that_is_shown_and_cut_off(tmp_path):
+    path = tmp_path / "file.h5"
+    with h5py.File(path, "w") as file:
+        file["data"] = np.arange(4_000_000, dtype="i4").reshape(4000, 1000)
+        start = file["data"].id.get_offset()
+    done = subprocess.run(
+        [sys.executable, "-c", CUT, str(path), str(start)], capture_output=True, text=True, check=False
+    )
+    assert done.stdout == "done\n", done.stderr[-2000:]
 
 
 @pytest.mark.parametrize("stays_open", [False, True])

@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bolide_base::direct::seems_cached;
 use bolide_base::recent::{self, Recent};
@@ -31,6 +31,7 @@ use crate::request::{Request, apart};
 use crate::store::{Origin, Seen, Store};
 use gzip::Plan;
 pub use gzip::Race;
+pub use shown::Whole;
 
 /// Data without filters is split into pieces of about so many bytes, which threads read at the same time.
 const PIECE: u64 = 2 << 20;
@@ -87,8 +88,8 @@ pub enum Storage<'a> {
 #[derive(Clone, Copy)]
 pub enum Where<'a> {
     Anywhere,
-    /// It is this file, and whether that is on a disk of this machine.
-    Disk(&'a Arc<fs::File>, bool),
+    /// It is this file. If that is on a disk of this machine, this is what the system shows of it.
+    Disk(&'a Arc<fs::File>, Option<&'a Whole>),
     /// This is the same source, which is far away.
     Far(&'a Seen),
 }
@@ -203,12 +204,12 @@ pub fn read(
     }
     let threads = threads.unwrap_or_else(pool::available).max(1);
     let shown = match &elements.storage {
-        Storage::Flat(_, _, Where::Disk(disk, true)) => Some(*disk),
-        Storage::Chunked { store, pipeline, .. } if pipeline.is_empty() && store.is_near() => store.disk(),
+        Storage::Flat(_, _, Where::Disk(disk, whole)) => Some(*disk).zip(*whole),
+        Storage::Chunked { store, pipeline, .. } if pipeline.is_empty() => store.disk().zip(store.whole()),
         _ => None,
     };
-    let job =
-        Job { elements, wants, canvases, threads, shown: shown.filter(|_| shown::pays(threads, wants, &requests)) };
+    let shows_rows = shown::pays(threads, wants, &requests);
+    let job = Job { elements, wants, canvases, threads, shown, shows_whole: OnceLock::new(), shows_rows };
     match &elements.storage {
         Storage::Nowhere => {
             for request in requests {
@@ -258,7 +259,11 @@ struct Job<'a> {
     /// At most so many.
     threads: usize,
     /// The file, if it can be quicker to look at its pages than to have them copied.
-    shown: Option<&'a Arc<fs::File>>,
+    shown: Option<(&'a Arc<fs::File>, &'a Whole)>,
+    /// Whether the system shows all of it already. Only who asks for a box with gaps wants to know.
+    shows_whole: OnceLock<bool>,
+    /// Whether long rows are copied from there.
+    shows_rows: bool,
 }
 
 impl Job<'_> {
@@ -390,13 +395,14 @@ impl Job<'_> {
             let requests: Vec<Request> = requests.iter().map(|&request| request.clone()).collect();
             return self.flat(source, base, place, &apart(&requests).iter().collect::<Vec<_>>());
         }
-        if let (Where::Disk(disk, is_near), [request]) = (place, requests)
-            && (direct::flat(self, disk, base, request)? || is_near && shown::flat(self, source, disk, base, request)?)
+        if let (Where::Disk(disk, whole), [request]) = (place, requests)
+            && (direct::flat(self, disk, base, request)?
+                || whole.is_some() && shown::flat(self, source, disk, base, request)?)
         {
             return Ok(());
         }
         let size = match place {
-            Where::Disk(disk, true) => self.piece(disk, base, requests),
+            Where::Disk(disk, Some(_)) => self.piece(disk, base, requests),
             _ => PIECE,
         };
         let shape = self.elements.shape;
@@ -489,17 +495,24 @@ impl Job<'_> {
 
     /// Reads the rows of a box from bytes without filters, which begin at `base`.
     fn plain(&self, source: &dyn Source, base: u64, patch: &Patch<'_>, desk: &mut Desk) -> Result<()> {
-        if let Some(disk) = self.shown
-            && shown::rows(self, source, disk, base, patch)
-        {
-            return Ok(());
-        }
         if let Some(row) = patch.only_row()
             && self.is_direct(&row)
         {
             return self.direct(source, base, &row);
         }
+        if let Some((disk, _)) = self.shown
+            && self.shows_rows
+            && shown::rows(self, source, disk, base, patch)
+        {
+            return Ok(());
+        }
         let Desk { packed, gather, converted, .. } = desk;
+        if let Some(shown) = shown::gaps(self, source, base, patch) {
+            self.unpack(shown.bytes(), patch.from, patch, &mut Unpack { gather, converted })?;
+            if shown.is_right() {
+                return Ok(());
+            }
+        }
         if let Some(range) = self.dense(base, patch) {
             let bytes = match source.view(range.clone()) {
                 Some(bytes) => bytes,
