@@ -11,16 +11,17 @@ checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 [[package]]
 name = "bolide-base"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=fbe65a100768b9d00e97c531c59694ffe00dec88#fbe65a100768b9d00e97c531c59694ffe00dec88"
+source = "git+https://github.com/astroai/bolide?rev=b17c0319860ff19c2ee9dc479a7600bade592573#b17c0319860ff19c2ee9dc479a7600bade592573"
 dependencies = [
  "bolide-map",
  "libc",
+ "windows-sys",
 ]
 
 [[package]]
 name = "bolide-map"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=fbe65a100768b9d00e97c531c59694ffe00dec88#fbe65a100768b9d00e97c531c59694ffe00dec88"
+source = "git+https://github.com/astroai/bolide?rev=b17c0319860ff19c2ee9dc479a7600bade592573#b17c0319860ff19c2ee9dc479a7600bade592573"
 dependencies = [
  "libc",
 ]
@@ -28,7 +29,7 @@ dependencies = [
 [[package]]
 name = "bolide-pack"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=fbe65a100768b9d00e97c531c59694ffe00dec88#fbe65a100768b9d00e97c531c59694ffe00dec88"
+source = "git+https://github.com/astroai/bolide?rev=b17c0319860ff19c2ee9dc479a7600bade592573#b17c0319860ff19c2ee9dc479a7600bade592573"
 dependencies = [
  "bzip2",
  "crc32fast",
@@ -198,6 +199,21 @@ dependencies = [
  "libfuzzer-sys",
  "torchhdf5",
  "torchhdf5-codecs",
+]
+
+[[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link",
 ]
 
 [[package]]
