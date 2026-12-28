@@ -10,6 +10,7 @@ import pytest
 import torch
 
 import torchhdf5 as h5
+from systems import not_on_windows
 
 
 class StandIn:
@@ -220,6 +221,7 @@ def test_which_devices_there_are(path):
     assert h5.File(path, device="meta")["small"][...].device.type == "meta"
 
 
+@not_on_windows("Windows only tells that a file has changed when the other program closes it")
 def test_a_file_that_changes_meanwhile(gpu, tmp_path):
     path, versions = tmp_path / "now.h5", []
     for number in (1, 2):

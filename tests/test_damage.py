@@ -5,7 +5,6 @@ The fuzzer in fuzz/ goes further: `cargo +nightly fuzz run file`.
 
 import os
 import random
-import resource
 from pathlib import Path
 
 import h5py
@@ -14,6 +13,7 @@ import pytest
 
 import torchhdf5 as h5
 from files import filters
+from systems import most_memory
 
 
 def read_all(source):
@@ -47,9 +47,9 @@ def read_all(source):
 @pytest.fixture(scope="module")
 def memory():
     """No test may take more than this in addition to what is there now."""
-    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    before = most_memory()
     yield
-    assert resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before < 1 << 20
+    assert most_memory() - before < 1 << 30
 
 
 def small(path, version):

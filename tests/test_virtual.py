@@ -135,6 +135,8 @@ def test_joined_datasets(folder):
     names = [part.file_name for part in h5.File(folder / "all.h5")["v"].virtual_sources()]
     assert names == [f"part_{i}.h5" for i in range(4)]
     shutil.copytree(folder, folder.parent / "moved")
+    # An open file does not go away everywhere.
+    del joined, pieces
     for path in paths:
         path.unlink()
     assert read(folder.parent / "moved" / "all.h5").shape == (16, 6)

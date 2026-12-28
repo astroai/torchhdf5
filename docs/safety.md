@@ -61,6 +61,19 @@ Long plain arrays that are in memory already are copied from where the system sh
 read them. If the file is cut off at this moment, the system sends the signal SIGBUS. So the first such read puts a
 handler for it in front of the one that is there, and hands on everything that has nothing to do with these files.
 
+## Windows
+
+- Nobody can delete a file that is open, or give another one its name. So close it, best with
+  `with h5.File(...) as file:`.
+- If a program writes over a file and keeps it open, Windows only tells others when it closes the file. Until then,
+  torchhdf5 cannot notice it, and what it returns can be old, or a mix of both versions. With `while_written=True`, each
+  call reads everything until the same comes twice in a row. That is right, but slower.
+- While a program with the HDF5 library changes a file, nobody else can read it, unless it lets others read (SWMR). That
+  is an error, and never wrong numbers.
+- A file from somebody else can lead to another computer, and whoever only looks for that file tells the other computer
+  who the user is. So torchhdf5 does not even look, unless it was opened with `other_files="anywhere"`.
+- Long arrays are read, and not copied from where the system shows the file. Nobody has measured the speed yet.
+
 ## Programs that stop
 
 `h5.Writer` and `h5.save` give a file its name when all of it is written. `h5.File(path, "r+")` makes each change in one

@@ -11,6 +11,7 @@ import pytest
 import torch
 
 import torchhdf5 as h5
+from systems import has_links
 from test_changing import being_overwritten
 
 
@@ -130,8 +131,11 @@ def test_files_that_are_missing_or_too_short(here):
         with open("b.raw", "ab") as raw:
             raw.write(data[7:].tobytes())
         assert (file["a"][...] == data).all()
-        # And now it makes another one.
+        # And now it makes another one. On Windows, it cannot take the name of one that is open.
         (here / "new").write_bytes((data[5:] * 2).tobytes())
+        if os.name == "nt":
+            file.close()
+            file = h5.File("some.h5", library="numpy")
         os.replace("new", "b.raw")
         assert (file["a"][5:] == data[5:] * 2).all()
     os.truncate("a.raw", 30)
@@ -209,10 +213,17 @@ def test_only_files_that_may_be_used(tmp_path):
     with h5.File(path, "r+", "numpy", efile_prefix=tmp_path / "out") as file:
         assert bytes(file["a"][...]) == b"secret!!"
     # A link that leads out of the folder to nothing yet.
-    (tmp_path / "in/link.raw").symlink_to("../out/new.raw")
-    with h5.File(path, "r+", "numpy") as file, pytest.raises(PermissionError):
-        file.create_dataset("c", (8,), "u1", external="link.raw")
-    os.remove(tmp_path / "in/link.raw")
+    if has_links(tmp_path):
+        (tmp_path / "in/link.raw").symlink_to("../out/new.raw")
+        with h5.File(path, "r+", "numpy") as file, pytest.raises(PermissionError):
+            file.create_dataset("c", (8,), "u1", external="link.raw")
+        os.remove(tmp_path / "in/link.raw")
+    if os.name == "nt":
+        # Only to look for it would tell the other computer who the user is.
+        with h5py.File(tmp_path / "in/far.h5", "w") as file:
+            file["x"] = h5py.ExternalLink("//nobody/data/x.h5", "/")
+        with pytest.raises(PermissionError, match="outside of its folder"):
+            h5.File(tmp_path / "in/far.h5")["x"]
     assert secret.read_bytes() == b"secret!!" and not (tmp_path / "out/new.raw").exists()
     with h5.File(path, "r+", "numpy", other_files="never") as file:
         for name in "a", "b":

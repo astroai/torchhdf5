@@ -19,7 +19,7 @@ use crate::hash::{Map, Set};
 use crate::look::{self, Again, Eye, Look, Within};
 use crate::near::{Fetched, Parts, part_of};
 use crate::read::Kept as Chunks;
-use crate::sure::read_again;
+use crate::sure::{read_again, same_twice};
 
 /// Structures are small, so they are read in blocks of this size, which stay in memory. Many files have them scattered among
 /// the numbers. Then it takes longer to copy larger blocks than to read some more of them where they lie close together.
@@ -281,6 +281,8 @@ pub struct Store {
     head: Lock<(u64, Head)>,
     /// Another program has the file open to write, or ended without closing it.
     pub is_open_elsewhere: bool,
+    /// The system tells at once if others change the file.
+    is_told: bool,
     /// All of the above is known.
     is_opened: bool,
     here: Arc<Here>,
@@ -318,6 +320,7 @@ impl Store {
             sizes: Head::default().sizes,
             head: Lock::default(),
             is_open_elsewhere: false,
+            is_told: true,
             is_opened: false,
             here,
             chunks: Lock::default(),
@@ -515,7 +518,7 @@ impl Store {
             return true;
         }
         // Whoever reads next should not see half of what somebody writes now.
-        *seen = version_at_rest(&disk);
+        *seen = version_at_rest(&disk).filter(|_| self.is_told);
         self.measure(&disk, &seen);
         // Whoever read something before the first of these does not keep it, and whoever got something out of memory
         // before the second one reads it again.
@@ -535,6 +538,12 @@ impl Store {
         if let Ok(about) = disk.metadata() {
             self.size.store(about.len(), SeqCst);
         }
+    }
+
+    /// From now on, the times of the file say nothing about it, and each look reads everything itself.
+    pub fn doubt(&mut self) {
+        self.is_told = false;
+        *self.seen.lock() = None;
     }
 
     /// Whether every change from now on will be seen.
@@ -809,17 +818,19 @@ impl Store {
         let _careful: Vec<_> = stores.iter().map(|store| Careful::new(&store.careful)).collect();
         let files: Vec<Held<'_>> = stores.iter().filter_map(|store| store.disk.as_ref()?.hold()).collect();
         let files: Vec<&fs::File> = files.iter().map(|file| &***file).collect();
+        let is_told = stores.iter().all(|store| store.is_told);
         let work = || {
             // The file may be longer now, and nothing of its old version should stay in memory.
             stores.iter().for_each(|store| _ = store.is_unchanged());
             let all = stores.iter().map(|store| (store.name(), Eye::Again(Arc::default())));
             let _within = Within::new(Some(Look::new(all.collect())));
-            steady::watch(&files, || {
+            let mut work = || {
                 stores.iter().try_for_each(|store| store.look_at_head())?;
                 work()
-            })
+            };
+            if is_told { steady::watch(&files, work) } else { work() }
         };
-        steady::steady_by(work, print)
+        if is_told { steady::steady_by(work, print) } else { same_twice(work, print) }
     }
 
     /// What this look has read, if it is not the first one.

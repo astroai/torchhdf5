@@ -43,9 +43,9 @@ Most code that is written for h5py works with `import torchhdf5 as h5py`, and ge
 ## Install
 
 It is not on PyPI yet. There are wheels for Python 3.11 and later on Linux, for x86 and ARM, with glibc 2.17 or later or with
-musl as in Alpine, and on macOS. Each has about 3 MB, and needs no other package, apart from PyTorch or JAX. With Rust 1.89 and
-a compiler for C, `pip install .` builds one for your computer, and `sh module/wheels.sh FOLDER` builds all of them. It does not
-work on Windows so far.
+musl as in Alpine, on macOS, and on Windows. Each has about 3 MB, and needs no other package, apart from PyTorch or JAX. With
+Rust 1.89 and a compiler for C, `pip install .` builds one for your computer, and `sh module/wheels.sh FOLDER` builds all of
+them. On Windows it has only run in an emulator so far, and [some things are different](docs/safety.md#windows).
 
 ## Documentation
 

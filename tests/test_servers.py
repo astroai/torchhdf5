@@ -120,7 +120,9 @@ def test_after_a_fork(address, case, tmp_path):
             f"{head}\nif __name__ == '__main__':\n" + "".join(f"    {line}\n" for line in body.splitlines())
         )
     command = [sys.executable, str(tmp_path / "case.py"), address, case]
-    done = subprocess.run(command, capture_output=True, text=True, timeout=40, check=False)
+    # Windows takes longer to begin a process.
+    limit = 200 if os.name == "nt" else 40
+    done = subprocess.run(command, capture_output=True, text=True, timeout=limit, check=False)
     assert done.stdout == "done\n", done.stderr[-2000:]
 
 

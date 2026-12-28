@@ -5,7 +5,7 @@ use std::collections::hash_map::Entry;
 use std::ffi::OsStr;
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{Arc, LazyLock};
 
 use bolide_base::lock::Lock;
@@ -181,6 +181,28 @@ impl NamedType {
     }
 }
 
+fn outside<T>(name: &str) -> Result<T> {
+    Err(Error::Forbidden(format!(
+        "this file refers to the file {name}, which is outside of its folder. Open it with access to files anywhere if you \
+         trust it"
+    )))
+}
+
+/// Whether a path of Windows leads to a disk, or to the computer of one of these folders. Whoever only looks whether a file
+/// is there tells any other computer who the user is.
+fn is_local(path: &Path, folders: &[PathBuf]) -> bool {
+    let computer = |path: &Path| match path.components().next() {
+        Some(Component::Prefix(prefix)) if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) => {
+            Some(prefix.as_os_str().to_string_lossy().to_lowercase().replace('/', "\\"))
+        }
+        _ => None,
+    };
+    // No name has it, and `\??\` leads anywhere.
+    let is_odd = |part| matches!(part, Component::Normal(name) if name.to_string_lossy().contains('?'));
+    let there = computer(path);
+    !path.components().any(is_odd) && (there.is_none() || folders.iter().any(|folder| computer(folder) == there))
+}
+
 impl File {
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Arc<File>> {
         let path = path.as_ref();
@@ -235,6 +257,10 @@ impl File {
                 "the structures of this file are in an image of a cache, which cannot be read yet. The image goes away \
                  when the HDF5 library opens the file to write and closes it",
             );
+        }
+        // Windows only tells of changes when the other program closes the file.
+        if cfg!(windows) && options.while_written {
+            store.doubt();
         }
         change(&mut store)?;
         let whole_path = path.as_ref().and_then(|path| std::path::absolute(path).ok());
@@ -416,10 +442,13 @@ impl File {
     /// Looks for a file as the HDF5 library does: in the folder that somebody has named for that, next to this one, and then
     /// where the name itself leads.
     pub(crate) fn locate(&self, name: &str, first: Option<&Path>) -> Result<Option<PathBuf>> {
-        let (tries, _) = self.places_for(name, first)?;
+        let (tries, named) = self.places_for(name, first)?;
         let Some(found) = tries.into_iter().find(|path| path.is_file()) else {
             if self.options.fill_missing {
                 return Ok(None);
+            }
+            if named == 0 {
+                return outside(name);
             }
             return Err(Error::Missing(format!("this file refers to the file {name}, which is not there")));
         };
@@ -434,6 +463,9 @@ impl File {
         let mut found = tries.iter().position(|path| path.is_file());
         if is_new {
             found = found.filter(|&i| i < named);
+        }
+        if named == 0 && found.is_none() {
+            return outside(name);
         }
         if let Some(other) = found.filter(|&i| i >= named) {
             return Err(Error::Missing(format!(
@@ -467,6 +499,9 @@ impl File {
         }
         let mut tries: Vec<PathBuf> = folders.iter().map(|folder| folder.join(name)).collect();
         tries.push(PathBuf::from(name));
+        if cfg!(windows) && self.options.others == Others::Folder {
+            tries.retain(|path| is_local(path, &folders));
+        }
         let named = tries.len();
         // One from Windows has other lines between the folders.
         let is_from_windows = name.starts_with(r"\\") || name.get(1..3) == Some(r":\");
@@ -496,10 +531,7 @@ impl File {
         if [own, first.and_then(|first| self.folder_of(first))].into_iter().flatten().any(is_inside) {
             return Ok(());
         }
-        Err(Error::Forbidden(format!(
-            "this file refers to the file {name}, which is outside of its folder. Open it with access to files anywhere if \
-             you trust it"
-        )))
+        outside(name)
     }
 
     /// Where to look first for the other files of the dataset at this address.
@@ -830,5 +862,32 @@ impl Attributes {
             let found = attribute::find(store, header, name.as_bytes())?;
             found.map(|attribute| attribute.load(store)).transpose()
         })
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nobody_asks_other_computers() {
+        let is_local = |path: &str, folder: &str| super::is_local(Path::new(path), &[folder.into()]);
+        for path in [r"C:\data\x.h5", r"d:x.h5", r"..\x.h5", r"\x.h5", r"\\?\C:\x.h5", "x.h5"] {
+            assert!(is_local(path, r"C:\some"), "{path}");
+        }
+        let others = [
+            r"\\other\data\x.h5",
+            "//other/data/x.h5",
+            r"\\other@80\data\x.h5",
+            r"\\?\UNC\other\data\x.h5",
+            r"\\.\UNC\other\data\x.h5",
+            r"\\?\GLOBALROOT\Device\Mup\other\data\x.h5",
+            r"\??\UNC\other\data\x.h5",
+            r"\\.\PhysicalDrive0",
+        ];
+        for path in others {
+            assert!(!is_local(path, r"C:\some") && !is_local(path, r"\\ours\data"), "{path}");
+        }
+        assert!(is_local(r"\\OURS/data\x.h5", r"\\ours\data\folder"));
     }
 }

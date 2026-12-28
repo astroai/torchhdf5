@@ -16,6 +16,7 @@ import torch
 
 import torchhdf5 as h5
 from compare import compare
+from systems import has_links, not_on_windows
 
 WAYS = [
     {},
@@ -341,6 +342,8 @@ def test_a_file_that_nobody_wants(tmp_path):
 
 
 def test_a_link_to_a_file_stays(tmp_path):
+    if not has_links(tmp_path):
+        pytest.skip("nobody may make a link here")
     (tmp_path / "folder").mkdir()
     h5.save(tmp_path / "folder/real.h5", {"x": 1})
     (tmp_path / "link.h5").symlink_to("folder/real.h5")
@@ -349,6 +352,7 @@ def test_a_link_to_a_file_stays(tmp_path):
     assert os.listdir(tmp_path / "folder") == ["real.h5"]
 
 
+@not_on_windows("it has no limit for the length of a file")
 def test_a_full_disk(tmp_path):
     """After an error in the middle of a dataset, the file never gets its name."""
     program = """

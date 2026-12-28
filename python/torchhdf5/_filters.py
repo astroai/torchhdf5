@@ -1,5 +1,6 @@
 """Filters that torchhdf5 does not have itself: functions of Python, and plugins that somebody wrote for the HDF5 library."""
 
+import contextlib
 import ctypes
 import os
 import sys
@@ -142,6 +143,7 @@ class Plugin:
         """The filter in a file, or None if there is none."""
         path = os.path.realpath(path)
         if path not in cls._loaded:
+            meet_hdf5()
             library = ctypes.CDLL(path)
             try:
                 kind, info = library.H5PLget_plugin_type, library.H5PLget_plugin_info
@@ -235,7 +237,7 @@ class HDF5:
         if plugin.library is not None and hasattr(plugin.library, "H5Pcreate"):
             return cls(plugin.library)
         if cls._known is None:
-            path = h5py_file("h5z")
+            path = hdf5_file()
             if path is None:
                 raise ImportError("this filter needs the HDF5 library for new datasets, and h5py has one: install h5py")
             cls._known = cls(path)
@@ -291,6 +293,23 @@ def h5py_file(module):
     return None
 
 
+def hdf5_file():
+    """Where the HDF5 library of h5py is. A part of h5py leads there, except on Windows."""
+    path = h5py_file("h5z")
+    if path is None or os.name != "nt":
+        return path
+    beside = os.path.join(os.path.dirname(path), "hdf5.dll")
+    return beside if os.path.exists(beside) else "hdf5"
+
+
+def meet_hdf5():
+    """On Windows, a plugin that is linked with the HDF5 library only loads if that is there already."""
+    path = hdf5_file() if os.name == "nt" else None
+    if path is not None:
+        with contextlib.suppress(OSError):
+            ctypes.CDLL(path)
+
+
 _lock = threading.RLock()
 
 
@@ -313,7 +332,7 @@ class _Libc:
     """`malloc` and `free` of the filters, found when the first one runs."""
 
     def __getattr__(self, name):
-        library = ctypes.CDLL(None) if os.name != "nt" else ctypes.cdll.msvcrt
+        library = ctypes.CDLL(None) if os.name != "nt" else ctypes.cdll.ucrtbase
         self.malloc, self.free = library.malloc, library.free
         self.malloc.restype, self.malloc.argtypes = ctypes.c_void_p, [ctypes.c_size_t]
         self.free.restype, self.free.argtypes = None, [ctypes.c_void_p]

@@ -19,6 +19,7 @@ import torch
 
 import torchhdf5 as h5
 from files import write
+from systems import STARTS
 
 
 @pytest.fixture(scope="module")
@@ -417,7 +418,7 @@ def test_loaders(path):
     file, truth = h5.File(path), h5py.File(path)
     samples = h5.Samples(image=file["images"], label=file["labels"], name=file["names"], dtypes={"image": "float32"})
     assert len(samples) == 100
-    for workers, start in ((0, None), (2, "fork"), (2, "spawn")):
+    for workers, start in ((0, None), *((2, start) for start in STARTS)):
         loader = torch.utils.data.DataLoader(
             samples, batch_size=16, shuffle=True, num_workers=workers, multiprocessing_context=start
         )
@@ -443,7 +444,7 @@ def test_pickles_processes_and_threads(path):
     objects = [file, file["cube"], file["names"], file["group/images"]]
     again = pickle.loads(pickle.dumps(objects))
     assert read_all(again) == read_all(objects)
-    for start in ("fork", "spawn"):
+    for start in STARTS:
         with multiprocessing.get_context(start).Pool(2) as pool:
             assert pool.map(read_all, [objects] * 3) == [read_all(objects)] * 3
     truth, wrong = h5py.File(path)["cube"][...], []

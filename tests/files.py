@@ -189,8 +189,10 @@ def filters():
     yield "shuffle", {"shuffle": True}
     yield "fletcher32", {"fletcher32": True}
     yield "all", {"compression": "gzip", "shuffle": True, "fletcher32": True}
-    yield "szip_nn", {"compression": "szip", "compression_opts": ("nn", 8)}
-    yield "szip_ec", {"compression": "szip", "compression_opts": ("ec", 32)}
+    # Not every h5py can write it.
+    if "szip" in h5py.filters.encode:
+        yield "szip_nn", {"compression": "szip", "compression_opts": ("nn", 8)}
+        yield "szip_ec", {"compression": "szip", "compression_opts": ("ec", 32)}
     for name in ("none", "lz4", "zstd"):
         yield f"bitshuffle_{name}", hdf5plugin.Bitshuffle(cname=name)
     yield "bitshuffle_64", hdf5plugin.Bitshuffle(nelems=64, cname="lz4")

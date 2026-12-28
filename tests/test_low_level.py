@@ -206,14 +206,15 @@ def test_long_attributes_at_once(tmp_path):
 @pytest.mark.parametrize("mode", ["a", "r+", "w"])
 def test_empty_files(tmp_path, mode):
     """A file without a single byte can become an HDF5 file. It stays the same one for all who have it open."""
-    for h5 in (*BOTH, torchhdf5):
-        with tempfile.NamedTemporaryFile(dir=tmp_path) as open_already:
+    for i, h5 in enumerate((*BOTH, torchhdf5)):
+        path = tmp_path / str(i)
+        with open(path, "w+b") as open_already:
             with pytest.raises(OSError):
-                h5.File(open_already.name, "r")
-            with h5.File(open_already.name, mode) as file:
+                h5.File(path, "r")
+            with h5.File(path, mode) as file:
                 file["x"] = [1, 2, 3]
             assert open_already.read(4) == b"\x89HDF"
-            with h5py.File(open_already.name) as file:
+            with h5py.File(path) as file:
                 assert file["x"][()].tolist() == [1, 2, 3]
 
 

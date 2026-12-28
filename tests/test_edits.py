@@ -17,6 +17,7 @@ import torch
 
 import edits
 import torchhdf5 as h5
+from systems import STARTS
 
 
 @pytest.fixture
@@ -291,7 +292,7 @@ def read_in_a_child(dataset, queue):
 
 
 @pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
-@pytest.mark.parametrize("way", ["fork", "spawn"])
+@pytest.mark.parametrize("way", STARTS)
 def test_other_processes_only_read(way, path):
     context = multiprocessing.get_context(way)
     queue = context.Queue()

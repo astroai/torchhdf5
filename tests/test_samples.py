@@ -1,7 +1,6 @@
 """Many files as one dataset, windows, samples of their own shape, and whole epochs, against h5py and plain loops."""
 
 import pickle
-import resource
 import subprocess
 import sys
 
@@ -137,8 +136,10 @@ def test_a_file_that_changes_later(tmp_path):
 
 
 MANY = """
-import sys, resource, torch, torchhdf5 as h5
-resource.setrlimit(resource.RLIMIT_NOFILE, (200, 200))
+import sys, torch, torchhdf5 as h5
+if sys.platform != "win32":
+    import resource
+    resource.setrlimit(resource.RLIMIT_NOFILE, (200, 200))
 paths = [f"{sys.argv[1]}/{i}.h5" for i in range(400)]
 x, y = h5.join(paths, "x"), h5.join(paths, "y")
 assert x[...].tolist() == [i for i in range(400) for _ in range(2)]
@@ -152,7 +153,6 @@ def test_more_files_than_may_be_open(tmp_path):
     for i in range(400):
         h5.save(tmp_path / f"{i}.h5", {"x": torch.full((2,), i), "y": [str(i)] * 2})
     subprocess.run([sys.executable, "-c", MANY, tmp_path], check=True)
-    assert resource.getrlimit(resource.RLIMIT_NOFILE)[0] != 200
 
 
 @pytest.fixture

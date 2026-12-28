@@ -1,7 +1,7 @@
 """The low-level functions about filters."""
 
 from .. import _native
-from .._filters import Plugin, h5py_file
+from .._filters import Plugin, h5py_file, meet_hdf5
 
 CLASS_T_VERS = 1
 FILTER_ERROR = -1
@@ -26,6 +26,7 @@ NAMES = {
 
 # The package hdf5plugin tells its filters to find the HDF5 library through this file of h5py. They need it for new datasets.
 __file__ = h5py_file("h5z") or __file__
+meet_hdf5()
 
 
 def filter_avail(filter_code):

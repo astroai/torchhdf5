@@ -12,6 +12,7 @@ import pytest
 import torch
 
 import torchhdf5 as h5
+from systems import not_on_windows
 
 # Writes one file after the other over the first one, each with a single call, and sometimes takes a break.
 WRITER = """
@@ -25,6 +26,7 @@ while True:
         time.sleep(random.choice([0, 0, 0.001, 0.003, 0.03]))
 """
 SHAPE = (6000, 1000)
+told = not_on_windows("Windows only tells that a file has changed when the other program closes it")
 
 
 @contextlib.contextmanager
@@ -32,7 +34,7 @@ def being_overwritten(path, versions):
     command = [sys.executable, "-I", "-c", WRITER, str(path), *map(str, versions)]
     with subprocess.Popen(command, stdout=subprocess.PIPE) as writer:
         try:
-            assert writer.stdout.readline() == b"go\n"
+            assert writer.stdout.readline().strip() == b"go"
             yield
         finally:
             writer.kill()
@@ -59,6 +61,7 @@ READS = {
 }
 
 
+@told
 @pytest.mark.parametrize("stays_open", [False, True])
 @pytest.mark.parametrize(("what", "name"), [(what, name) for what in READS for name in ("flat", "chunks")][:-1])
 def test_long_writes(versions, tmp_path, what, name, stays_open):
@@ -128,6 +131,7 @@ LOOKS = {
 }
 
 
+@told
 @pytest.mark.parametrize("stays_open", [False, True])
 @pytest.mark.parametrize("libver", ["earliest", "latest"])
 def test_other_structures(tmp_path, libver, stays_open):
@@ -208,14 +212,16 @@ while True:
 
 
 @pytest.mark.parametrize("stays_open", [False, True])
-@pytest.mark.parametrize("is_swmr", [False, True])
+@pytest.mark.parametrize(
+    "is_swmr", [pytest.param(False, marks=not_on_windows("h5py lets nobody read the file there")), True]
+)
 def test_a_file_that_grows_all_the_time(tmp_path, is_swmr, stays_open):
     path = tmp_path / "file.h5"
     options = {"while_written": True}
     command = [sys.executable, "-I", "-c", GROWS, str(path), str(is_swmr)]
     with subprocess.Popen(command, stdout=subprocess.PIPE) as writer:
         try:
-            assert writer.stdout.readline() == b"go\n"
+            assert writer.stdout.readline().strip() == b"go"
             open_one = h5.File(path, **options) if stays_open else None
             lengths, begin, late = [], time.monotonic(), 0
 
@@ -250,6 +256,7 @@ def test_a_file_that_grows_all_the_time(tmp_path, is_swmr, stays_open):
     assert late <= 1 + len(lengths) // 20
 
 
+@told
 def test_a_file_that_never_rests(tmp_path, monkeypatch):
     versions = [tmp_path / "1.h5", tmp_path / "2.h5"]
     change(*versions, "earliest")
@@ -265,6 +272,7 @@ def test_a_file_that_never_rests(tmp_path, monkeypatch):
                 assert "all the time" in str(error) or "damaged" in str(error)
 
 
+@told
 def test_models_and_checkpoints(tmp_path):
     versions, models = [tmp_path / "1.h5", tmp_path / "2.h5"], []
     for number, version in enumerate(versions, 1):
