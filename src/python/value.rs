@@ -5,7 +5,9 @@ use std::sync::Arc;
 use bolide_base::DType;
 use bolide_base::python::View;
 use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::intern;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple, PyType};
 
 use super::attributes::Reference;
@@ -131,15 +133,61 @@ fn table<'py>(parts: impl Iterator<Item = PyResult<(String, Vec<usize>, Bound<'p
     }
 }
 
+/// Whether this is a tensor or a parameter of PyTorch, and not of a class that somebody derived from them. PyTorch is not
+/// loaded for this question.
+///
+/// Models have thousands of them, and everything else that data can be takes longer to rule out than it takes to write
+/// a small tensor.
+fn is_tensor(object: &Bound<'_, PyAny>) -> bool {
+    static MODULES: PyOnceLock<Py<PyDict>> = PyOnceLock::new();
+    static TYPES: PyOnceLock<[Py<PyAny>; 2]> = PyOnceLock::new();
+    let py = object.py();
+    let find = || {
+        let modules = || PyResult::Ok(py.import("sys")?.getattr("modules")?.cast_into::<PyDict>()?.unbind());
+        let modules = MODULES.get_or_try_init(py, modules)?.bind(py);
+        let Some(torch) = modules.get_item(intern!(py, "torch"))? else { return Ok(None) };
+        PyResult::Ok(Some([torch.getattr("Tensor")?.unbind(), torch.getattr("nn")?.getattr("Parameter")?.unbind()]))
+    };
+    // While PyTorch is not there, or not all of it, this is asked again.
+    let types = match TYPES.get(py) {
+        Some(types) => types,
+        None => match find() {
+            Ok(Some(types)) => TYPES.get_or_init(py, || types),
+            _ => return false,
+        },
+    };
+    types.iter().any(|kind| object.get_type().is(kind))
+}
+
+/// Whether this is a number, a text, a reference or a list of Python.
+fn is_plain(object: &Bound<'_, PyAny>) -> bool {
+    object.is_exact_instance_of::<PyInt>()
+        || object.is_exact_instance_of::<PyFloat>()
+        || object.is_exact_instance_of::<PyBool>()
+        || object.is_exact_instance_of::<PyComplex>()
+        || object.is_instance_of::<PyString>()
+        || object.is_instance_of::<PyBytes>()
+        || object.is_instance_of::<PyList>()
+        || object.is_instance_of::<PyTuple>()
+        || object.is_instance_of::<Reference>()
+}
+
+/// What `dtype` of an object has with this name, if both are there.
+fn of_dtype<'py>(object: &Bound<'py, PyAny>, name: &Bound<'py, PyString>) -> Option<Bound<'py, PyAny>> {
+    object.getattr_opt(intern!(object.py(), "dtype")).ok()??.getattr_opt(name).ok()?
+}
+
 /// The type of an array of NumPy whose numbers have names, or that has lists or references in it, as h5py makes them.
 pub fn known_kind(object: &Bound<'_, PyAny>) -> PyResult<Option<Type>> {
-    if object.get_type().name()? == "Empty" {
-        return kind_of(&object.getattr("dtype")?).map(Some);
+    let py = object.py();
+    if is_tensor(object) || is_plain(object) {
+        return Ok(None);
     }
-    match object.getattr("dtype").and_then(|dtype| Ok((dtype.getattr("metadata")?, dtype))) {
-        Ok((metadata, dtype)) if metadata.is_instance_of::<PyMapping>() => kind_of(&dtype).map(Some),
-        _ => Ok(None),
+    let has_more = |notes: Bound<'_, PyAny>| !notes.is_none() && notes.is_instance_of::<PyMapping>();
+    if of_dtype(object, intern!(py, "metadata")).is_some_and(has_more) || object.get_type().name()? == "Empty" {
+        return kind_of(&object.getattr(intern!(py, "dtype"))?).map(Some);
     }
+    Ok(None)
 }
 
 /// Something from Python, in a form that a file can have.
@@ -182,28 +230,29 @@ pub enum Value {
 
 impl Value {
     pub fn of(object: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if is_tensor(object) {
+            let py = object.py();
+            // Then it can hand over its memory, and these two methods would make new tensors of the same memory.
+            let is_true = |name| object.getattr_opt(name)?.map_or(Ok(false), |answer| answer.is_truthy());
+            if is_true(intern!(py, "is_cpu"))? && !is_true(intern!(py, "requires_grad"))? {
+                return Ok(Self::of_view(View::of(object)?));
+            }
+            return Ok(Self::of_view(View::of(&object.call_method0("detach")?.call_method0("cpu")?)?));
+        }
+        if is_plain(object) {
+            return Self::of_plain(object);
+        }
         if let Ok(raw) = object.cast::<PyRaw>() {
             let PyRaw { data, size, shape } = raw.get();
             return Ok(Value::Raw { shape: shape.clone(), size: *size, bytes: View::of(data.bind(object.py()))? });
         }
-        if object.is_none() || object.get_type().name()? == "Empty" {
+        let class = object.get_type().name()?;
+        if object.is_none() || class == "Empty" {
             return Ok(Value::Nothing);
         }
         if let Ok(dataset) = object.cast::<PyDataset>() {
             let everything = PyTuple::empty(object.py());
             return Self::of(PyDataset::read(dataset, Some(everything.as_any()), None, None, None)?.bind(object.py()));
-        }
-        let is_plain = object.is_instance_of::<PyString>()
-            || object.is_instance_of::<PyBytes>()
-            || object.is_exact_instance_of::<PyBool>()
-            || object.is_exact_instance_of::<PyInt>()
-            || object.is_exact_instance_of::<PyFloat>()
-            || object.is_exact_instance_of::<PyComplex>()
-            || object.is_instance_of::<Reference>()
-            || object.is_instance_of::<PyList>()
-            || object.is_instance_of::<PyTuple>();
-        if is_plain {
-            return Self::of_plain(object);
         }
         if let Ok(parts) = object.cast::<PyDict>() {
             let parts = parts.iter().map(|(name, part)| Ok((name.extract()?, Self::of(&part)?)));
@@ -215,9 +264,8 @@ impl Value {
             };
             return Self::table(shape, parts);
         }
-        if let Ok(names) = object.getattr("dtype").and_then(|dtype| dtype.getattr("names"))
-            && !names.is_none()
-        {
+        let names = of_dtype(object, intern!(object.py(), "names"));
+        if let Some(names) = names.as_ref().filter(|names| !names.is_none()) {
             let part = |name: PyResult<Bound<'_, PyAny>>| {
                 let name = name?;
                 Ok((name.extract()?, Self::of(&object.get_item(name)?)?))
@@ -225,14 +273,15 @@ impl Value {
             let parts = names.try_iter()?.map(part).collect::<PyResult<_>>()?;
             return Self::table(object.getattr("shape")?.extract()?, parts);
         }
-        if object.get_type().name()? == "Ragged" {
+        if class == "Ragged" {
             let offsets = Self::of(&object.getattr("offsets")?)?;
             let shape = object.getattr("shape")?.extract()?;
             let values = Self::of(&object.getattr("values")?)?.into();
             return Ok(Value::Lists { shape, offsets: offsets.whole()?, values });
         }
-        // Tensors of PyTorch that take part in gradients, or are on a GPU, cannot hand over their memory.
-        let object = &if object.hasattr("detach")? {
+        // Tensors of PyTorch that take part in gradients, or are on a GPU, cannot hand over their memory. An array of NumPy
+        // or JAX is known by its dtype, where numbers can have names.
+        let object = &if names.is_none() && object.hasattr("detach")? {
             object.call_method0("detach")?.call_method0("cpu")?
         } else {
             object.clone()
@@ -247,8 +296,13 @@ impl Value {
                 _ => return Err(error),
             },
         };
+        Ok(Self::of_view(view))
+    }
+
+    /// The numbers one after the other, and with the lowest byte first. They are copied only if they are not so yet.
+    fn of_view(view: View) -> Self {
         if view.is_contiguous() && !view.is_swapped() {
-            return Ok(Value::View(view));
+            return Value::View(view);
         }
         let dtype = view.dtype();
         let mut bytes = vec![0; view.shape().iter().product::<usize>() * dtype.size()];
@@ -256,7 +310,7 @@ impl Value {
         if view.is_swapped() {
             swap(dtype.unit(), &mut bytes);
         }
-        Ok(Value::Numbers { dtype, shape: view.shape().to_vec(), bytes })
+        Value::Numbers { dtype, shape: view.shape().to_vec(), bytes }
     }
 
     /// The same for a dataset that has a type already, which says what a list of lists is.
@@ -354,8 +408,14 @@ impl Value {
         let (mut shape, mut leaves) = (vec![], vec![]);
         flatten(object, 0, &mut shape, &mut leaves)?;
         let py = object.py();
-        let numbers =
-            |dtype: DType, bytes: Vec<Vec<u8>>| Value::Numbers { dtype, shape: shape.clone(), bytes: bytes.concat() };
+        /// The bytes of all numbers, one after the other.
+        fn bytes<'py, T, const N: usize>(
+            leaves: &[Bound<'py, PyAny>],
+            of: impl Fn(&Bound<'py, PyAny>) -> PyResult<[T; N]>,
+        ) -> PyResult<Vec<T>> {
+            Ok(leaves.iter().map(of).collect::<PyResult<Vec<_>>>()?.into_flattened())
+        }
+        let numbers = |dtype: DType, bytes: Vec<u8>| Value::Numbers { dtype, shape: shape.clone(), bytes };
         let all = |is: fn(&Bound<'_, PyAny>) -> bool| leaves.iter().all(is);
         if !leaves.is_empty() && all(|leaf| leaf.is_instance_of::<PyString>() || leaf.is_instance_of::<PyBytes>()) {
             let text = |leaf: &Bound<'_, PyAny>| match leaf.cast::<PyBytes>() {
@@ -371,17 +431,14 @@ impl Value {
             return Ok(Value::Texts { texts: leaves.iter().map(text).collect::<PyResult<_>>()?, shape });
         }
         if !leaves.is_empty() && all(|leaf| leaf.is_instance_of::<PyBool>()) {
-            let bytes = leaves.iter().map(|leaf| Ok(vec![leaf.is_truthy()?.into()]));
-            return Ok(numbers(DType::Bool, bytes.collect::<PyResult<_>>()?));
+            return Ok(numbers(DType::Bool, bytes(&leaves, |leaf| Ok([leaf.is_truthy()?.into()]))?));
         }
         if !leaves.is_empty() && all(|leaf| leaf.is_instance_of::<PyInt>() && !leaf.is_instance_of::<PyBool>()) {
-            let small = leaves.iter().map(|leaf| Ok(leaf.extract::<i64>()?.to_le_bytes().to_vec()));
-            return match small.collect::<PyResult<_>>() {
+            return match bytes(&leaves, |leaf| Ok(leaf.extract::<i64>()?.to_le_bytes())) {
                 Ok(bytes) => Ok(numbers(DType::Int64, bytes)),
                 // From 2^63 on, there is still a type for them if none is negative.
                 Err(error) if error.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) => {
-                    let large = leaves.iter().map(|leaf| Ok(leaf.extract::<u64>()?.to_le_bytes().to_vec()));
-                    Ok(numbers(DType::UInt64, large.collect::<PyResult<_>>()?))
+                    Ok(numbers(DType::UInt64, bytes(&leaves, |leaf| Ok(leaf.extract::<u64>()?.to_le_bytes()))?))
                 }
                 Err(error) => Err(error),
             };
@@ -389,15 +446,14 @@ impl Value {
         if all(|leaf| {
             (leaf.is_instance_of::<PyInt>() || leaf.is_instance_of::<PyFloat>()) && !leaf.is_instance_of::<PyBool>()
         }) {
-            let bytes = leaves.iter().map(|leaf| Ok(leaf.extract::<f64>()?.to_le_bytes().to_vec()));
-            return Ok(numbers(DType::Float64, bytes.collect::<PyResult<_>>()?));
+            return Ok(numbers(DType::Float64, bytes(&leaves, |leaf| Ok(leaf.extract::<f64>()?.to_le_bytes()))?));
         }
         if all(|leaf| leaf.is_instance_of::<PyComplex>()) {
-            let bytes = leaves.iter().map(|leaf| {
+            let parts = bytes(&leaves, |leaf| {
                 let number = leaf.cast::<PyComplex>()?;
-                Ok([number.real().to_le_bytes(), number.imag().to_le_bytes()].concat())
+                Ok([number.real().to_le_bytes(), number.imag().to_le_bytes()])
             });
-            return Ok(numbers(DType::Complex128, bytes.collect::<PyResult<_>>()?));
+            return Ok(numbers(DType::Complex128, parts?.into_flattened()));
         }
         if let Some(references) = Self::references(shape.clone(), &leaves)? {
             return Ok(references);
@@ -523,7 +579,7 @@ fn flatten<'py>(
             return Err(uneven());
         }
         // Numbers of NumPy, and tensors with one number.
-        let is_number = object.hasattr("item")? && object.getattr("shape")?.len()? == 0;
+        let is_number = !is_plain(object) && object.hasattr("item")? && object.getattr("shape")?.len()? == 0;
         leaves.push(if is_number { object.call_method0("item")? } else { object.clone() });
         return Ok(());
     }

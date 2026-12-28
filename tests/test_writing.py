@@ -91,6 +91,9 @@ def test_memory_of_every_kind(tmp_path):
         "another order": whole.astype(">f4"),
         "turned": torch.from_numpy(whole).permute(2, 0, 1),
         "gradients": torch.from_numpy(whole).requires_grad_(),
+        "parameter": torch.nn.Parameter(torch.from_numpy(whole)),
+        "parameter that stays": torch.nn.Parameter(torch.from_numpy(whole)[1], requires_grad=False),
+        "derived class": torch.from_numpy(whole)[2].as_subclass(type("Derived", (torch.Tensor,), {})),
         # PyTorch only remembers that the signs are different.
         "conjugate": torch.complex(torch.ones(3), torch.ones(3)).conj(),
         "imaginary part": torch.complex(torch.ones(3), torch.ones(3)).conj().imag,
@@ -129,12 +132,15 @@ def test_plain_values(tmp_path):
         "mixed": [1, 2.5],
         "from numpy": np.array(["one", "zwei"]),
         "scalars": [np.int64(3), np.int64(4)],
+        "floats of numpy": [np.float64(0.5), np.float32(1.5)],
+        "texts of numpy": [np.str_("a"), np.str_("bc")],
         "tensors": [torch.tensor(3.5), torch.tensor(4.5)],
         "nothing": None,
     }
     h5.save(path, {"data": values}, attrs=values)
     file = h5.File(path)
     expected = values | {"from numpy": ["one", "zwei"], "scalars": [3, 4], "tensors": [3.5, 4.5]}
+    expected |= {"floats of numpy": [0.5, 1.5], "texts of numpy": ["a", "bc"]}
     assert file.attrs.items()[1:] == list(expected.items())
     for name, value in expected.items():
         read = file["data"][name][...]
@@ -145,6 +151,51 @@ def test_plain_values(tmp_path):
         assert theirs["data/uneven"].asstr()[()].tolist() == values["uneven"]
         assert theirs["data/texts"].asstr()[()].tolist() == values["texts"]
     same(path)
+
+
+def test_lists_of_numpy(tmp_path):
+    path = tmp_path / "file.h5"
+    lists = {
+        "floats": [[np.float64(0.5)], [np.float32(1.5)]],
+        "with one of python": [[2, np.float64(0.5)], [np.int8(3), 4]],
+        "texts": [[np.str_("a")], ["bc"]],
+        "one": [np.bool_(True), False],
+    }
+    with h5.Writer(path) as file:
+        for name, value in lists.items():
+            file.write(name, value)
+    file = h5.File(path)
+    for name, value in lists.items():
+        found = file[name][...]
+        assert (found.tolist() if isinstance(found, torch.Tensor) else found) == np.array(value).tolist(), name
+
+
+def test_the_same_memory(tmp_path):
+    """Two names for one tensor are one dataset, and another view of its memory is another dataset."""
+    path, whole = tmp_path / "file.h5", torch.arange(24.0).reshape(4, 6)
+    pairs = torch.view_as_complex(torch.arange(24.0).reshape(12, 2))
+    same = [
+        {"whole": whole, "again": whole[:], "without gradients": torch.nn.Parameter(whole)},
+        {"turned": whole.T, "turned again": whole.T},
+        {"other shape": whole.reshape(6, 4), "other shape again": whole.reshape(6, 4)},
+        {"first rows": whole[:2]},
+        {"other type": whole.view(torch.int32)},
+        {"pairs": pairs, "pairs again": pairs},
+        {"conjugate": pairs.conj(), "conjugate again": pairs.conj()},
+        {"nothing": whole[:0]},
+        {"nothing again": whole[:0]},
+    ]
+    data = {name: value for group in same for name, value in group.items()}
+    # Those that belong together are not next to each other.
+    data = dict(sorted(data.items(), key=lambda item: (item[0].endswith("again"), item[0])))
+    h5.save(path, data)
+    with h5py.File(path) as file:
+        places = {}
+        for name in data:
+            places.setdefault(h5py.h5o.get_info(file[name].id).addr, set()).add(name)
+    assert sorted(map(sorted, places.values())) == sorted(map(sorted, same))
+    for name, found in h5.load(path).items():
+        assert torch.equal(found, data[name].detach().resolve_conj()), name
 
 
 def test_load(tmp_path):

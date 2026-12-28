@@ -350,16 +350,18 @@ def test_a_file_that_grows_all_the_time(tmp_path, is_swmr, stays_open):
         try:
             assert writer.stdout.readline().strip() == b"go"
             open_one = h5.File(path, **options) if stays_open else None
-            lengths, begin, late = [], time.monotonic(), 0
+            lengths, begin = [], time.monotonic()
+            # When the file was written last before each look that came too early. The other program can stand still at the
+            # wrong moment for as long as the computer likes, and all looks meanwhile count as one.
+            late = set()
 
             def is_right(found, start=0):
                 """Without SWMR, a program that has to wait at the wrong moment can leave a length without the last rows."""
-                nonlocal late
                 found = found.reshape(len(found), -1)
                 wrong = found.ne(torch.arange(start, start + len(found))[:, None]).any(1)
                 if is_swmr or not wrong.any():
                     return not wrong.any()
-                late += 1
+                late.add(path.stat().st_mtime_ns)
                 return not found[int(wrong.nonzero()[0]) :].any()
 
             def look():
@@ -378,18 +380,19 @@ def test_a_file_that_grows_all_the_time(tmp_path, is_swmr, stays_open):
                     # Or an index that leads to a part of it which is not there yet.
                     if is_swmr or "damaged" not in str(error):
                         raise
-                    late += 1
+                    late.add(path.stat().st_mtime_ns)
                     continue
                 there = [name for name in log["names"] if name or is_swmr]
                 assert log["names"] == [*map(str, range(len(there))), *[""] * (len(log["names"]) - len(there))]
-                late += len(there) < len(log.pop("names"))
+                if len(there) < len(log.pop("names")):
+                    late.add(path.stat().st_mtime_ns)
                 for name, found in log.items():
                     assert is_right(found), name
                 lengths.append(len(log["steps"]))
         finally:
             writer.kill()
     assert lengths[0] < lengths[-1] and lengths == sorted(lengths)
-    assert late <= 1 + len(lengths) // 20
+    assert len(late) <= 1 + len(lengths) // 20
 
 
 @told

@@ -91,29 +91,28 @@ impl Writer {
 
     /// Makes a dataset with these elements. The groups in front of its name are made as well.
     pub fn write(&mut self, path: &str, data: Data<'_>, shape: &[usize], packing: &Packing) -> Result<()> {
-        self.free(path)?;
+        let (group, name) = self.free(path)?;
         let shape = shape_of(&data, shape)?;
         let kind = packing.kind.clone().map_or_else(|| data.kind(packing.most.is_some()), Ok)?;
         let new = New::store(&mut self.sink, &kind, shape, Some(&data), packing, self.threads)?;
-        self.put_dataset(path, new)
+        self.put_dataset(group, name, new);
+        Ok(())
     }
 
     /// Makes a dataset without elements, or one in which nobody has written them. `packing` has to say what they are.
     /// [`Writer::append`] adds some at its end if it can grow.
     pub fn declare(&mut self, path: &str, shape: &[usize], packing: &Packing) -> Result<()> {
-        self.free(path)?;
+        let (group, name) = self.free(path)?;
         let Some(kind) = packing.kind.clone() else { return argument("a dataset without elements needs a type") };
         check_axes(shape.len())?;
         let shape = shape.iter().map(|&length| length as u64).collect();
         let new = New::store(&mut self.sink, &kind, Some(shape), None, packing, self.threads)?;
-        self.put_dataset(path, new)
+        self.put_dataset(group, name, new);
+        Ok(())
     }
 
-    fn put_dataset(&mut self, path: &str, new: New) -> Result<()> {
-        let (group, name) = self.free(path)?;
-        let object = Object { names: 1, attributes: vec![], body: Body::Dataset(new.into()) };
-        self.put(group, name, object);
-        Ok(())
+    fn put_dataset(&mut self, group: usize, name: &str, new: New) {
+        self.put(group, name, Object { names: 1, attributes: vec![], body: Body::Dataset(new.into()) });
     }
 
     /// Adds elements at the end of the first axis. The first call makes the dataset, and says how it is packed.

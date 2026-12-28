@@ -66,8 +66,7 @@ impl How<'_> {
         let most = self.most.as_ref().map(|most| most.iter().map(|most| most.map(|most| most as u64)).collect());
         let How { shuffle, checksum, forgets_order, .. } = *self;
         let (codec, More { fill_time, time, scale, raw, folders }) = (self.codec.clone(), self.more.clone());
-        let is_float = matches!(Datatype::parse(&kind.message())?.class, Class::Float(_));
-        if is_float && scale == Some(None) {
+        if scale == Some(None) && matches!(Datatype::parse(&kind.message())?.class, Class::Float(_)) {
             return Err(PyValueError::new_err("scaleoffset for floats is the number of decimal places that stay"));
         }
         let scale = scale.map(|scale| scale.unwrap_or(0));

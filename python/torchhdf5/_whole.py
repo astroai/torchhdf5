@@ -64,25 +64,25 @@ class Tree:
     def __init__(self, file, how):
         self.file, self.how = file, how
         self.notes = {}
-        self.known = {}  # where tensors are already
+        self.known = {}  # by a place in memory, the first tensor that began there, and its path
+        self.views = {}  # the paths of all tensors that begin where another one does
         self.torch = sys.modules.get("torch")
-        # Numbers of NumPy are numbers.
-        self.number_types = (
-            getattr(sys.modules.get("numpy"), "number", ()),
-            getattr(sys.modules.get("numpy"), "bool_", ()),
-        )
+        # Numbers of NumPy are numbers, and its texts are texts.
+        numpy = sys.modules.get("numpy")
+        self.numpy_types = tuple(getattr(numpy, name, ()) for name in ("number", "bool_", "str_"))
 
     def put(self, path, value):
         torch = self.torch
-        if isinstance(value, self.number_types):
+        if torch and isinstance(value, torch.Tensor):
+            # They come first, because a model has little else.
+            return self.tensor(path, value)
+        if isinstance(value, self.numpy_types):
             value = value.item()
         if value is None or isinstance(value, str):
             self.file[path] = value
         elif isinstance(value, Mapping):
             self.file.group(path)
             self.members(path, value)
-        elif torch and isinstance(value, torch.Tensor):
-            self.tensor(path, value)
         elif torch and isinstance(value, (torch.dtype, torch.device)):
             self.file[path] = str(value).removeprefix("torch.")
             self.notes[path] = "dtype" if isinstance(value, torch.dtype) else "device"
@@ -100,6 +100,7 @@ class Tree:
                 raise TypeError(
                     f"{path} is a {kind(value)}. A file can have tensors, numbers, texts, None, and lists and dicts of them"
                 ) from error
+        return None
 
     def members(self, path, data):
         names = self.names(path, data)
@@ -143,7 +144,7 @@ class Tree:
             note = type(value).__name__
         else:
             raise TypeError(f"{path} is a {kind(value)}, and only plain lists and tuples come back as they were")
-        value = [one.item() if isinstance(one, self.number_types) else one for one in value]
+        value = [one.item() if isinstance(one, self.numpy_types) else one for one in value]
         value = value if note == "list" else tuple(value)
         if torch and self.is_row(value):
             # Not one dataset for each number.
@@ -183,16 +184,22 @@ class Tree:
 
     def tensor(self, path, value):
         torch = self.torch
-        value = value.detach()
+        if value.requires_grad or type(value) is not torch.Tensor:
+            value = value.detach()
         if value.layout != torch.strided:
             return self.sparse(path, value)
-        if value.is_quantized or value.is_nested or value.device.type == "meta":
-            what = "without numbers" if value.device.type == "meta" else "of numbers that only PyTorch knows"
+        if value.is_quantized or value.is_nested or value.is_meta:
+            what = "without numbers" if value.is_meta else "of numbers that only PyTorch knows"
             raise TypeError(f"{path} is a tensor {what}, which has no place in the file")
-        same = (value.dtype, value.device, value.shape, value.stride(), value.is_conj(), value.is_neg())
-        same = (value.data_ptr(), *same) if value.numel() and value.data_ptr() else None
-        if same in self.known:
-            return self.file.link(path, self.known[same][0])
+        # Without numbers it is nowhere.
+        place = value.data_ptr() if value.numel() else 0
+        view = None
+        if place in self.known:
+            first, there = self.known[place]
+            self.views.setdefault(view_of(place, first), there)
+            view = view_of(place, value)
+            if view in self.views:
+                return self.file.link(path, self.views[view])
         try:
             self.file.write(path, value, **self.how)
         except TypeError:
@@ -201,9 +208,11 @@ class Tree:
             # Floats of 8 bits have no type in HDF5 that all programs know.
             self.file.write(path, value.contiguous().reshape(-1).view(torch.uint8).reshape(value.shape), **self.how)
             self.notes[path] = {"view": str(value.dtype).removeprefix("torch.")}
-        if same:
+        if view:
+            self.views[view] = path
+        elif place:
             # The tensor stays here too, so that no other one gets its memory meanwhile.
-            self.known[same] = (path, value)
+            self.known[place] = (value, path)
         return None
 
     def sparse(self, path, value):
@@ -225,12 +234,18 @@ class Tree:
         self.notes[path] = note
 
 
+def view_of(place, it):
+    """What two tensors have in common if they are the same numbers in the same memory."""
+    return place, it.dtype, it.device, it.shape, it.stride(), it.is_conj(), it.is_neg()
+
+
 def is_path(key):
     try:
-        size = len(key.encode())
+        size = len(key) if key.isascii() else len(key.encode())
     except UnicodeEncodeError:
         return False
-    return size < 1 << 15 and "\0" not in key and not {"", "."} & set(key.split("/"))
+    parts = key.split("/") if "/" in key else (key,)
+    return size < 1 << 15 and "\0" not in key and "" not in parts and "." not in parts
 
 
 def is_inside(key, data):
