@@ -12,6 +12,7 @@ use torchhdf5_codecs::Buffer;
 use crate::columns::{Item, Want};
 use crate::dataset::{Ask, Dataset};
 use crate::error::{Result, argument};
+use crate::look;
 use crate::patch::Grid;
 use crate::request::{Axis, Request};
 
@@ -58,6 +59,8 @@ impl Flow {
         threads: Option<usize>,
     ) -> Result<Option<Flow>> {
         let store = &dataset.file.store;
+        // The pieces are not a part of any look.
+        look::hear_nothing();
         dataset.settle()?;
         let version = store.version();
         let dataset = &store.look(|| Ok(dataset.now()?.into_owned()))?;

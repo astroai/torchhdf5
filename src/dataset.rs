@@ -26,6 +26,7 @@ use crate::object::{Header, kind};
 use crate::outside::{self, Segments};
 use crate::read::{Elements, Race, Storage, Where, first, print, read};
 use crate::request::{Axis, Request, apart};
+use crate::seal::Seals;
 use crate::space::Space;
 use crate::store::{Needs, Place, Store};
 use crate::values::{self, Part};
@@ -81,6 +82,8 @@ pub struct Dataset {
     pub about: Arc<About>,
     /// The path from the root, if one has led to it.
     pub(crate) way: Option<Arc<str>>,
+    /// It is an error to read it if its notes are not the same any more.
+    pub(crate) seal: Option<Arc<Seals>>,
 }
 
 /// A column that somebody wants. Without a type, it is the one of the file.
@@ -157,7 +160,7 @@ impl About {
     }
 
     /// Whether this can be the same dataset with another shape.
-    fn is_like(&self, old: &About) -> bool {
+    pub(crate) fn is_like(&self, old: &About) -> bool {
         self.datatype == old.datatype
             && self.space.is_null == old.space.is_null
             && self.shape().len() == old.shape().len()
@@ -360,7 +363,7 @@ impl Dataset {
             outside: Outside::Joined(joined),
             raw: vec![],
         };
-        Ok(Dataset { file: first.file, about: Arc::new(about), way: first.way })
+        Ok(Dataset { file: first.file, about: Arc::new(about), way: first.way, seal: None })
     }
 
     /// Whether the file is still the version that says all this about the dataset.
@@ -374,7 +377,15 @@ impl Dataset {
         self.now_if(About::has_all_of)
     }
 
-    fn now_if(&self, is_fine: impl FnOnce(&About, &About) -> bool) -> Result<Cow<'_, Dataset>> {
+    pub(crate) fn now_if(&self, is_fine: impl FnOnce(&About, &About) -> bool) -> Result<Cow<'_, Dataset>> {
+        let now = self.newest(is_fine)?;
+        if let Some(Seals::One(seal)) = self.seal.as_deref() {
+            seal.check(&now)?;
+        }
+        Ok(now)
+    }
+
+    fn newest(&self, is_fine: impl FnOnce(&About, &About) -> bool) -> Result<Cow<'_, Dataset>> {
         if self.joined().is_some() || self.is_current() {
             return Ok(Cow::Borrowed(self));
         }
@@ -382,7 +393,7 @@ impl Dataset {
         let address = self.file.address_now(address, self.way.as_ref(), version)?;
         match self.file.at(address)? {
             Object::Dataset(now) if is_fine(&now.about, &self.about) => {
-                Ok(Cow::Owned(Dataset { way: self.way.clone(), ..now }))
+                Ok(Cow::Owned(Dataset { way: self.way.clone(), seal: self.seal.clone(), ..now }))
             }
             _ => {
                 let name = self.way.as_deref().unwrap_or("this dataset");
@@ -599,7 +610,7 @@ impl Dataset {
             outside: Outside::Nothing,
             raw: vec![],
         };
-        Some(Dataset { file: self.file.clone(), about: Arc::new(about), way: None })
+        Some(Dataset { file: self.file.clone(), about: Arc::new(about), way: None, seal: None })
     }
 
     fn read_wants(

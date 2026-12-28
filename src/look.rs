@@ -5,16 +5,28 @@
 //! program writes to the file meanwhile, all of it happens again. A look within another one at the same file is a part of
 //! it. Threads that help to answer have to [`share`] the look.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use bolide_base::lock::Lock;
+use bolide_base::steady;
 
+use crate::error::Result;
 use crate::store::{Blocks, Head, Structures};
 
 thread_local! {
     /// At what this thread looks.
     static LOOK: RefCell<Option<Arc<Look>>> = const { RefCell::new(None) };
+    /// See [`listen`].
+    static HEARD: Cell<Heard> = const { Cell::new(Heard::Nobody) };
+}
+
+#[derive(Clone, Copy)]
+enum Heard {
+    /// Nobody wants to know it.
+    Nobody,
+    All(u64),
+    Unknown,
 }
 
 /// How a look goes on.
@@ -84,5 +96,38 @@ pub fn share<A, T>(work: impl Fn(A) -> T + Sync) -> impl Fn(A) -> T + Sync {
     move |part| {
         let _within = Within::new(look.clone());
         work(part)
+    }
+}
+
+/// Calls `work`, which can look at files several times, and says with a number what all these looks have found. Two different
+/// answers hardly ever share it. None if nobody can say.
+#[cfg_attr(not(feature = "python"), expect(dead_code, reason = "only Python looks in several steps"))]
+pub fn listen<T>(work: impl FnOnce() -> T) -> (T, Option<u64>) {
+    let before = HEARD.replace(Heard::All(0));
+    let made = work();
+    match HEARD.replace(before) {
+        Heard::All(print) => (made, Some(print)),
+        _ => (made, None),
+    }
+}
+
+/// Looks at something within another look, and says what it is if somebody [listens](listen).
+pub fn hear<T>(work: impl FnOnce() -> Result<T>, print: impl Fn(&T) -> u64) -> Result<T> {
+    let before = HEARD.replace(Heard::Nobody);
+    let made = work();
+    HEARD.set(match before {
+        Heard::All(all) => {
+            let one = made.as_ref().map(print).map_err(|error| steady::print(error.text()));
+            Heard::All(steady::print(&(all, one)))
+        }
+        other => other,
+    });
+    made
+}
+
+/// Somebody has found something that is not in memory.
+pub fn hear_nothing() {
+    if let Heard::All(_) = HEARD.get() {
+        HEARD.set(Heard::Unknown);
     }
 }

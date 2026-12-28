@@ -2,12 +2,12 @@
 
 import re
 from bisect import bisect_right
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from itertools import accumulate, groupby
 from math import ceil, floor
+from time import monotonic
 
-from ._native import _type_of
+from ._native import OTHER_NOTES, _type_of
 from ._samples import listed
 from ._tables import UNITS, Times
 
@@ -22,6 +22,8 @@ NOTHING = {
     "float32": 9.969209968386869e36,
     "float64": 9.969209968386869e36,
 }
+# For so many seconds, somebody waits for a moment in which nobody changes the notes.
+PATIENCE = 2
 
 
 class Decoded:
@@ -40,19 +42,94 @@ class Decoded:
     If `units` is something like "hours since 1970-01-01", the numbers come as `Times`. Texts of single characters come as
     whole texts.
 
-    With datasets of many files that `join` has put together, each part has the notes of its own file.
+    With datasets of many files that `join` has put together, each part has the notes of its own file. If another program
+    changes the notes while the file is open, they count from the next call on.
     """
 
     def __init__(self, dataset, dtype=None):
+        self.dataset, self._wanted = dataset, dtype
+        self._about = About(dataset, dtype)
+
+    @property
+    def _source(self):
+        return self.dataset
+
+    @property
+    def dtype(self):
+        """The type of the numbers that come."""
+        return self._about.dtype
+
+    @property
+    def shape(self):
+        return self.dataset.shape[:-1] if self._about.is_text else self.dataset.shape
+
+    @property
+    def ndim(self):
+        return len(self.shape)
+
+    @property
+    def nbytes(self):
+        """How much memory all of it would need."""
+        if not self._about.notes:
+            return self.dataset.nbytes
+        return self.dataset.size * (8 if "64" in str(self.dtype) else 4)
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def read(self, key=..., dtype=None):
+        """A part of it, as `Dataset.read` takes it."""
+        return self._read(key, None, (), dtype)
+
+    __getitem__ = read
+
+    def crops(self, starts, shape, *, dtype=None):
+        """Boxes of the same shape, as `Dataset.crops` takes them."""
+        return self._read(..., starts, tuple(shape), dtype)
+
+    def _read(self, *wanted):
+        end = None
+        while True:
+            try:
+                return self._about.read(*wanted)
+            except OSError as error:
+                # Another program has changed the notes, or the name leads to another dataset now.
+                if OTHER_NOTES not in str(error) or end is not None and monotonic() > end:
+                    raise
+            end = end or monotonic() + PATIENCE
+            self._about = About(self.dataset, self._wanted)
+
+    def _spans(self, rows):
+        return self.dataset._spans(rows)
+
+    def __reduce__(self):
+        return type(self), (self.dataset, self._wanted)
+
+    def __repr__(self):
+        return f"<Decoded {self.dataset.name}: shape {self.shape}, {self.dtype}>"
+
+
+class About:
+    """What the numbers of a dataset mean, as the file says it at one moment. To read them is an error with the text
+    `OTHER_NOTES` if it says something else by then."""
+
+    def __init__(self, dataset, dtype):
         # Notes about the numbers, or None if they are what they are, and before which row each of them ends.
-        self.dataset, self.notes, self.ends, self.times = dataset, None, None, None
+        self.notes, self.ends, self.times = None, None, None
         kind_of = _type_of(dataset)
         self.is_text = dataset.ndim > 0 and kind_of[0] & 15 == 3 and int.from_bytes(kind_of[4:8], "little") == 1
         kind = "" if isinstance(dataset.dtype, dict) else str(dataset.dtype).removeprefix("torch.")
-        self.dtype, self.other_sign = dataset.dtype, False
+        self.dataset, self.dtype, self.other_sign = dataset, dataset.dtype, False
         if not kind.startswith(("int", "uint", "float")):
             return
-        lengths, all_of_them = zip(*parts(dataset))
+        self.dataset, parts = dataset._sealed(NOTES)
+        lengths, all_of_them = [], []
+        for rows, about, nothing in parts:
+            # In most files, these attributes have one axis with one element.
+            about = {name: as_list(value) for name, value in about.items()}
+            about["nothing"] = nothing.item() if hasattr(nothing, "item") else nothing
+            lengths.append(rows)
+            all_of_them.append(about)
         signs = {(note.get("_Unsigned") or [""])[0].lower() for note in all_of_them}
         others = {sign == "true" if kind.startswith("int") else sign == "false" for sign in signs}
         if len(others) > 1:
@@ -106,35 +183,7 @@ class Decoded:
             scale, offset = scale * factor, offset * factor + later * first_count / first_seconds
         return scale, offset, [value for value in missing if value is not None], number(least), number(most)
 
-    @property
-    def shape(self):
-        return self.dataset.shape[:-1] if self.is_text else self.dataset.shape
-
-    @property
-    def ndim(self):
-        return len(self.shape)
-
-    @property
-    def nbytes(self):
-        """How much memory all of it would need."""
-        if not self.notes:
-            return self.dataset.nbytes
-        return self.dataset.size * (8 if "64" in str(self.dtype) else 4)
-
-    def __len__(self):
-        return len(self.dataset)
-
-    def read(self, key=..., dtype=None):
-        """A part of it, as `Dataset.read` takes it."""
-        return self._read(key, None, (), dtype)
-
-    __getitem__ = read
-
-    def crops(self, starts, shape, *, dtype=None):
-        """Boxes of the same shape, as `Dataset.crops` takes them."""
-        return self._read(..., starts, tuple(shape), dtype)
-
-    def _read(self, key, starts, shape, dtype):
+    def read(self, key, starts, shape, dtype):
         if self.notes:
             rows = self._parts(key, starts, shape) if self.ends else []
             dtype = dtype or self.dtype
@@ -158,10 +207,10 @@ class Decoded:
             first = slice(None) if first is ... or isinstance(first, (tuple, str)) else first
             if hasattr(first, "__index__") and not getattr(first, "ndim", 0):
                 first = [first.__index__()]
-            rows = range(len(self))[first] if isinstance(first, slice) else listed(first)
+            rows = range(len(self.dataset))[first] if isinstance(first, slice) else listed(first)
             if isinstance(rows, range) and rows.step == 1:
                 return self._spans_of(rows.start, rows.stop)
-        which = (bisect_right(self.ends, row % len(self)) for row in rows)
+        which = (bisect_right(self.ends, row % len(self.dataset)) for row in rows)
         return [(sum(1 for _ in some), part) for part, some in groupby(which)]
 
     def _spans_of(self, start, stop):
@@ -172,28 +221,9 @@ class Decoded:
             start, part = end, part + 1
         return found
 
-    def _spans(self, rows):
-        return self.dataset._spans(rows)
-
-    def __repr__(self):
-        return f"<Decoded {self.dataset.name}: shape {self.shape}, {self.dtype}>"
-
 
 NOTES = ("scale_factor", "add_offset", "_FillValue", "missing_value", "_Unsigned")
 NOTES += ("valid_range", "valid_min", "valid_max", "units", "calendar")
-
-
-def parts(dataset):
-    """What each file says about its rows, and how many these are."""
-    if dataset.parts is None:
-        # In most files, these attributes have one axis with one element.
-        about = {name: as_list(dataset.attrs[name]) for name in NOTES if name in dataset.attrs}
-        fill = dataset.fillvalue
-        about["nothing"] = fill.item() if hasattr(fill, "item") else fill
-        return [(dataset.shape[0] if dataset.ndim else 1, about)]
-    with ThreadPoolExecutor(16) as threads:
-        found = threads.map(lambda i: parts(dataset._piece(i)), range(len(dataset.parts)))
-        return [part for some in found for part in some]
 
 
 def as_list(value):

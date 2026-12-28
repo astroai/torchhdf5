@@ -30,10 +30,11 @@ made other libraries crash.
 ## Files that change
 
 Another program may write to a file while you read it. Everything that one call returns belongs to one version of the
-file: the names in a group, the attributes, the numbers and texts of a dataset, and all that `load` brings. For that,
-torchhdf5 looks at the times of the file after each call. If somebody has written to it meanwhile, it reads everything
-again, until nobody writes, or until the same comes out for a while. If a program writes over the file without any
-pause, there is an error after two seconds.
+file: the names in a group, the attributes, the numbers and texts of a dataset, a batch of `Samples`, and all that
+`load`, `load_anndata`, `load_frame`, `load_matlab` and `load_keras` bring. For that, torchhdf5 looks at the times of
+the file after each call. If somebody has written to it meanwhile, it reads everything again, until nobody writes, or
+until the same comes out for a while. If a program writes over the file without any pause, there is an error after two
+seconds.
 
 A file that only grows can be read all the time, and each call can end at a different row then.
 
@@ -51,7 +52,8 @@ HDF5 library can read it meanwhile after `file.share()`, see [Writing](writing.m
 
 What is open sees the new numbers. A dataset keeps the shape that it had when it was opened, and `dataset.refresh()`
 gives it the new one. Its name counts: if a program puts another dataset in its place, that one is read, and it is an
-error if this has other numbers or fewer rows.
+error if this has other numbers or fewer rows. What `Decoded` and `SparseRows` know about it, such as a scale or where
+the rows end, is read again then, so numbers never get the scale of another version.
 
 Some changes cannot be seen from here. h5py and others write a file in many steps, and between two of them it can be
 incomplete for a moment. And the times say nothing if a program writes over old bytes through mapped memory or with

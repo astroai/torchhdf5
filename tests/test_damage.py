@@ -171,6 +171,12 @@ def test_groups_that_are_none(tmp_path):
         change(path, old, new)
         with pytest.raises(OSError, match=why):
             list(h5.File(path))
+    # A name that is outside of the list of names, or in front of it if nobody looks at the size of a number.
+    entry = data.index(b"SNOD") + 8
+    for place in 2**64 - 8, 2**64 - 1, 2**63, 1 << 20:
+        path.write_bytes(data[:entry] + place.to_bytes(8, "little") + data[entry + 8 :])
+        with pytest.raises(OSError, match="a name is not where it should be"):
+            list(h5.File(path))
     # The root has the message about its links at the end of its header.
     path.write_bytes(data)
     start = int.from_bytes(data[64:72], "little")

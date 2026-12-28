@@ -102,7 +102,8 @@ def test_a_gpu_gets_the_same_rows(sparse):
     path, whole = sparse
     for columns in (None, [4, 0, 30]):
         rows = h5.SparseRows(h5.File(path)["new"], columns=columns)
-        found = rows._spread_there(rows.ends[3:50], rows.ends[4:51], "float64", torch.device("cpu"))
+        ends = rows._known.ends
+        found = rows._spread_there(rows._known, ends[3:50], ends[4:51], "float64", torch.device("cpu"))
         assert np.array_equal(found.numpy(), whole[3:50] if columns is None else whole[3:50][:, columns])
 
 
@@ -519,7 +520,7 @@ def test_many_files_with_notes_of_their_own(tmp_path):
         samples = h5.Samples(x=found, window=3)
         assert np.array_equal(samples[[1, 14]]["x"].numpy(), np.stack([truth[1:4], truth[14:17]]), equal_nan=True)
     assert h5.Decoded(h5.join(paths, "t"))[...].tolist() == times
-    assert h5.Decoded(h5.join(paths, "same")).ends is None
+    assert h5.Decoded(h5.join(paths, "same"))._about.ends is None
     with pytest.raises(ValueError, match="numbers have a sign, and in others not"):
         h5.Decoded(h5.join(paths, "sign"))
 

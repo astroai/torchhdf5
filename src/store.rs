@@ -4,7 +4,8 @@ use std::fs;
 use std::hash::Hash;
 use std::ops::{Deref, Range};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
 use bolide_base::lock::{self, Lock, Locked};
 use bolide_base::slow::{Timed, Together, is_slow, is_very_slow};
@@ -72,6 +73,9 @@ fn has_device(_: &fs::File) -> bool {
     false
 }
 
+/// How many stores there have been in this process.
+static STORES: AtomicU64 = AtomicU64::new(0);
+
 const SIGNATURE: &[u8; 8] = b"\x89HDF\r\n\x1a\n";
 
 /// Whether an HDF5 file is at this path. Other bytes can be in front of it.
@@ -96,12 +100,12 @@ pub struct Bytes {
 impl Bytes {
     /// Leaves out the first bytes.
     pub fn skip(&mut self, n: usize) {
-        self.range.start = (self.range.start + n).min(self.range.end);
+        self.range.start = self.range.start.saturating_add(n).min(self.range.end);
     }
 
     /// The first bytes from here on, without a copy.
     pub fn first(mut self, n: usize) -> Self {
-        self.range.end = (self.range.start + n).min(self.range.end);
+        self.range.end = self.range.start.saturating_add(n).min(self.range.end);
         self
     }
 }
@@ -265,6 +269,8 @@ pub enum Needs {
 }
 
 pub struct Store {
+    /// No other store of this process has or had this number.
+    pub number: u64,
     pub place: Place,
     /// The same file, if the system has it.
     disk: Option<Arc<Door>>,
@@ -311,6 +317,7 @@ impl Store {
         };
         let len = place.source().size();
         let mut store = Store {
+            number: STORES.fetch_add(1, Relaxed),
             place,
             is_near: disk.as_ref().and_then(|disk| disk.file()).is_some_and(|disk| has_device(disk)),
             disk,
@@ -567,15 +574,10 @@ impl Store {
 
     /// The same if `work` has filled memory of somebody else. `print` makes a number of its answer that two different ones
     /// hardly ever share.
-    pub fn look_by<T>(
-        &self,
-        needs: Needs,
-        mut work: impl FnMut() -> Result<T>,
-        print: impl Fn(&T) -> u64,
-    ) -> Result<T> {
+    pub fn look_by<T>(&self, needs: Needs, work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> u64) -> Result<T> {
         self.check_open()?;
         if self.disk.is_none() || look::at(self.name()).is_some() {
-            return work();
+            return look::hear(work, print);
         }
         Self::look_at(&[self], needs, work, print)
     }
@@ -592,6 +594,7 @@ impl Store {
         if let Err(error) = stores.iter().try_for_each(|store| store.check_open()) {
             return Some(Err(error));
         }
+        look::hear_nothing();
         let stores = Self::new_ones(stores);
         Self::alone(&stores, Needs::Everything, |others| Self::at_first(others, work).transpose()).transpose()
     }
@@ -780,7 +783,7 @@ impl Store {
     ) -> Result<T> {
         Self::alone(stores, needs, |stores| {
             if stores.is_empty() {
-                return work();
+                return look::hear(&mut work, &print);
             }
             Self::at_first(stores, &mut work).unwrap_or_else(|| Self::look_again(stores, work, print))
         })
@@ -927,9 +930,12 @@ impl Store {
         let again = again.as_deref();
         let size = if let Place::Far(_) = self.place { REMOTE_BLOCK } else { BLOCK };
         let (first, last) = (start / size, (start + len.max(1) - 1) / size);
+        // Another program can have cut off the file since somebody asked how long it is.
+        let gone = || Error::File(format!("{len} bytes at {} lie behind the end of the file now", start - self.base));
         if first == last {
-            let from = (start % size) as usize;
-            return Ok(Bytes { block: self.block(first, size, again)?, range: from..from + len as usize });
+            let (block, from) = (self.block(first, size, again)?, (start % size) as usize);
+            let range = from..from + len as usize;
+            return if range.end <= block.len() { Ok(Bytes { block, range }) } else { Err(gone()) };
         }
         let mut whole = zeros(len as usize);
         let out = own(&mut whole);
@@ -941,8 +947,8 @@ impl Store {
             for number in first..=last {
                 let (block, at) = (self.block(number, size, again)?, number * size);
                 let (from, to) = (start.max(at), (start + len).min(at + size));
-                out[(from - start) as usize..(to - start) as usize]
-                    .copy_from_slice(&block[(from - at) as usize..(to - at) as usize]);
+                let part = block.get((from - at) as usize..(to - at) as usize).ok_or_else(gone)?;
+                out[(from - start) as usize..(to - start) as usize].copy_from_slice(part);
             }
         }
         Ok(Bytes { range: 0..whole.len(), block: whole })
@@ -1150,5 +1156,33 @@ fn sizes_of(offset: u8, length: u8) -> Result<Sizes> {
 impl From<Vec<u8>> for Bytes {
     fn from(bytes: Vec<u8>) -> Self {
         Self { range: 0..bytes.len(), block: bytes.into() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DType, Data, File, Options, Packing, Writer};
+
+    /// Between the question how long the file is and the read itself, another program can cut it off.
+    #[test]
+    fn a_file_that_gets_shorter_during_a_read() {
+        let path = std::env::temp_dir().join(format!("torchhdf5-store-{}.h5", std::process::id()));
+        let mut file = Writer::create(&path, true, None).unwrap();
+        file.write("numbers", Data::Numbers(DType::UInt8, &[7; 5000]), &[5000], &Packing::default()).unwrap();
+        file.finish().unwrap();
+        let file = File::open(&path, Options::default()).unwrap();
+        let store = &file.store;
+        let whole = store.size();
+        for (start, len) in [(0, 8), (100, 4096), (whole - 9, 9), (whole - 5000, 5000)] {
+            assert_eq!(store.raw(start, len).unwrap().len() as u64, len);
+            for size in [0, 5, start + len - 1] {
+                store.here.blocks.lock().map.clear();
+                store.size.store(size, SeqCst);
+                assert!(store.raw(start, len).is_err(), "{len} bytes at {start} of {size}");
+            }
+            store.size.store(whole, SeqCst);
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 }

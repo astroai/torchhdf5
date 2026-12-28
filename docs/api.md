@@ -620,8 +620,11 @@ A dataset without any of these notes gives what it gives without this class.
 If `units` is something like "hours since 1970-01-01", the numbers come as `Times`. Texts of single characters come as
 whole texts.
 
-With datasets of many files that `join` has put together, each part has the notes of its own file.
+With datasets of many files that `join` has put together, each part has the notes of its own file. If another program
+changes the notes while the file is open, they count from the next call on.
 
+- **`dtype`**  
+  The type of the numbers that come.
 - **`shape`**
 - **`ndim`**
 - **`nbytes`**  

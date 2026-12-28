@@ -35,6 +35,7 @@ pub mod python;
 mod raw;
 mod read;
 mod request;
+mod seal;
 mod space;
 mod sparse;
 mod store;

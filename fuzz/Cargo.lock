@@ -11,7 +11,7 @@ checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 [[package]]
 name = "bolide-base"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=b17c0319860ff19c2ee9dc479a7600bade592573#b17c0319860ff19c2ee9dc479a7600bade592573"
+source = "git+https://github.com/astroai/bolide?rev=fba3b54ef0a996be113517ee8d3162add7065675#fba3b54ef0a996be113517ee8d3162add7065675"
 dependencies = [
  "bolide-map",
  "libc",
@@ -21,7 +21,7 @@ dependencies = [
 [[package]]
 name = "bolide-map"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=b17c0319860ff19c2ee9dc479a7600bade592573#b17c0319860ff19c2ee9dc479a7600bade592573"
+source = "git+https://github.com/astroai/bolide?rev=fba3b54ef0a996be113517ee8d3162add7065675#fba3b54ef0a996be113517ee8d3162add7065675"
 dependencies = [
  "libc",
 ]
@@ -29,7 +29,7 @@ dependencies = [
 [[package]]
 name = "bolide-pack"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=b17c0319860ff19c2ee9dc479a7600bade592573#b17c0319860ff19c2ee9dc479a7600bade592573"
+source = "git+https://github.com/astroai/bolide?rev=fba3b54ef0a996be113517ee8d3162add7065675#fba3b54ef0a996be113517ee8d3162add7065675"
 dependencies = [
  "bzip2",
  "crc32fast",

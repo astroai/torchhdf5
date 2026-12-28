@@ -2,7 +2,7 @@
 
 import json
 
-from ._native import Dataset, File
+from ._native import Dataset, File, _steadily
 from ._ragged import Ragged
 from ._sparse import layout, sparse
 from ._tables import Table, categories
@@ -22,13 +22,17 @@ def load_anndata(path, names=None, *, library="torch", **options):
     """
     if library not in ("torch", "jax", "numpy"):
         raise ValueError('library is "torch", "jax" or "numpy"')
-    with File(path, library=library, **options) as file:
+
+    def work():
         try:
             if isinstance(names, str):
                 return element(file[names])
-            found = {name: element(file[name]) for name in (file if names is None else names)}
+            return {name: element(file[name]) for name in (file if names is None else names)}
         except (AttributeError, IndexError, TypeError) as error:
             raise OSError(f"this is not what AnnData writes: {error!r}") from error
+
+    with File(path, library=library, **options) as file:
+        found = _steadily([file], work)
     if names is None and (old := [name for name in found if name.startswith("raw.")]):  # until version 0.7
         found["raw"] = {name.removeprefix("raw."): found.pop(name) for name in old}
     return found

@@ -2,8 +2,9 @@
 
 from array import array
 from bisect import bisect_right
+from typing import NamedTuple
 
-from ._native import Dataset
+from ._native import Dataset, _steadily
 from ._samples import listed
 
 
@@ -21,16 +22,9 @@ class SparseRows:
     """
 
     def __init__(self, matrix, *, columns=None):
-        by_rows, (rows, count) = layout(matrix)
-        if not by_rows:
-            raise ValueError(
-                f"the numbers of a column lie next to each other in {matrix.name}, not those of a row. So single rows "
-                "take as long as all of them. Read all of it with load_anndata"
-            )
-        self.data, self.places = matrix["data"], matrix["indices"]
-        self.ends = whole_numbers(matrix["indptr"])
-        if len(self.ends) != rows + 1 or self.ends[0] != 0 or self.ends[-1] != len(self.data):
-            raise OSError(f"the rows of {matrix.name} do not end where they should")
+        self._source = matrix
+        self._known = _steadily([matrix], lambda: look(matrix))
+        self.rows, count = self._known.shape
         self.columns, self.new = count, None
         if columns is not None:
             chosen = [int(column) for column in listed(columns)]
@@ -41,6 +35,26 @@ class SparseRows:
                 new[column] = i
             self.new = new, len(chosen)
 
+    def _steady(self, read, *wanted):
+        """What `read` makes of the matrix, as the file has it now. If another program has changed the file, the rows can end
+        somewhere else, and all that comes is of the same version."""
+
+        def work():
+            known = self._known
+            version = known.data._version()
+            if version is None or version != known.version:
+                known = look(self._source)
+                if known.shape[0] < self.rows or known.shape[1] != self.columns:
+                    raise OSError(f"another program has made something else of {self._source.name}. Open it again")
+                self._known = known
+            return read(known, *wanted)
+
+        return _steadily([self._source], work)
+
+    def __getstate__(self):
+        # Another process opens the file again, and that can be another version.
+        return {**self.__dict__, "_known": self._known._replace(version=None)}
+
     @property
     def shape(self):
         """The number of rows and columns."""
@@ -49,61 +63,68 @@ class SparseRows:
     @property
     def dtype(self):
         """The type of the numbers in the file."""
-        return self.data.dtype
+        return self._known.data.dtype
 
     @property
     def nbytes(self):
         """How much memory all rows would need."""
-        return len(self) * self.shape[1] * (self.data.nbytes // max(1, len(self.data)))
+        data = self._known.data
+        return len(self) * self.shape[1] * (data.nbytes // max(1, len(data)))
 
     def __len__(self):
-        return len(self.ends) - 1
+        return self.rows
 
     def read(self, rows=slice(None), dtype=None):
         """Some rows: a number, a slice, or a list of numbers in any order. `dtype` is the type of the tensor."""
-        is_one = hasattr(rows, "__index__") and not getattr(rows, "ndim", 0)
-        starts, stops = self._ends(slice(rows, rows + 1 or None) if is_one else rows)
-        if is_one and len(starts) != 1:
-            raise IndexError(f"row {rows} of {len(self)}")
-        found = self._spread(starts, stops, dtype)
-        return found[0] if is_one else found
+        return self._steady(self._read, rows, dtype)
 
     __getitem__ = read
+
+    def _read(self, known, rows, dtype):
+        is_one = hasattr(rows, "__index__") and not getattr(rows, "ndim", 0)
+        starts, stops = self._ends(known.ends, slice(rows, rows + 1 or None) if is_one else rows)
+        if is_one and len(starts) != 1:
+            raise IndexError(f"row {rows} of {len(self)}")
+        found = self._spread(known, starts, stops, dtype)
+        return found[0] if is_one else found
 
     def sparse(self, rows=slice(None), dtype=None):
         """The same as a sparse matrix of the library, which has all columns: CSR for PyTorch."""
         if self.new is not None:
             raise ValueError("a sparse matrix has all columns, so do not say which ones you want")
-        starts, stops = self._ends(rows)
-        values = self.data.ranges(starts, stops, dtype=dtype).values
-        places = self.places._plain().ranges(starts, stops, dtype="int64")
+        return self._steady(self._sparse, rows, dtype)
+
+    def _sparse(self, known, rows, dtype):
+        starts, stops = self._ends(known.ends, rows)
+        values = known.data.ranges(starts, stops, dtype=dtype).values
+        places = known.places._plain().ranges(starts, stops, dtype="int64")
         return sparse(values, places.values, places.offsets, (len(starts), self.columns), by_rows=True)
 
-    def _ends(self, rows):
+    def _ends(self, ends, rows):
         """Where these rows start and end in the file."""
         if isinstance(rows, slice):
             start, stop, step = rows.indices(len(self))
             if step == 1:
-                return self.ends[start : max(start, stop)], self.ends[start + 1 : max(start, stop) + 1]
+                return ends[start : max(start, stop)], ends[start + 1 : max(start, stop) + 1]
             rows = range(start, stop, step)
         rows = array("q", listed(rows))
         if any(not -len(self) <= row < len(self) for row in rows):
             raise IndexError(f"there are only {len(self)} rows")
         rows = [row % len(self) for row in rows]
-        return array("q", map(self.ends.__getitem__, rows)), array("q", [self.ends[row + 1] for row in rows])
+        return array("q", map(ends.__getitem__, rows)), array("q", [ends[row + 1] for row in rows])
 
-    def _spread(self, starts, stops, dtype):
-        device = self.data._device
+    def _spread(self, known, starts, stops, dtype):
+        device = known.data._device
         if device is None:
-            return self.data._spread(self.places, starts, stops, self.columns, self.new, dtype)
-        return self._spread_there(starts, stops, dtype, device)
+            return known.data._spread(known.places, starts, stops, self.columns, self.new, dtype)
+        return self._spread_there(known, starts, stops, dtype, device)
 
-    def _spread_there(self, starts, stops, dtype, device):
+    def _spread_there(self, known, starts, stops, dtype, device):
         """The same on a GPU, which gets the few numbers, and not all of the zeros."""
         import torch
 
-        values = self.data.ranges(starts, stops, dtype=dtype)
-        places = self.places.ranges(starts, stops, dtype="int64").values
+        values = known.data.ranges(starts, stops, dtype=dtype)
+        places = known.places.ranges(starts, stops, dtype="int64").values
         if len(places) and not 0 <= places.min() <= places.max() < self.columns:
             raise OSError(f"a sparse matrix with {self.columns} columns has a number outside of them")
         rows = torch.arange(len(starts), device=device).repeat_interleave(values.offsets.to(device).diff())
@@ -116,22 +137,45 @@ class SparseRows:
 
     def _spans(self, rows):
         """All rows in pieces of about so many, which are quick to read at once."""
-        chunks = self.data.chunks
+        chunks, ends = self._known.data.chunks, self._known.ends
         spans, start = [], 0
         while start < len(self):
             end = min(start + rows, len(self))
             if chunks and end < len(self):
                 # The last one is in the same chunk as the ones before.
-                chunk = max(1, self.ends[end] // chunks[0]) * chunks[0]
-                if chunk <= self.ends[start]:
-                    chunk = (self.ends[start] // chunks[0] + 1) * chunks[0]
-                end = min(max(bisect_right(self.ends, chunk) - 1, start + 1), len(self))
+                chunk = max(1, ends[end] // chunks[0]) * chunks[0]
+                if chunk <= ends[start]:
+                    chunk = (ends[start] // chunks[0] + 1) * chunks[0]
+                end = min(max(bisect_right(ends, chunk) - 1, start + 1), len(self))
             spans.append((start, end))
             start = end
         return spans
 
     def __repr__(self):
-        return f"<SparseRows of {self.data.name}: shape {self.shape}, {self.dtype}>"
+        return f"<SparseRows of {self._source.name}: shape {self.shape}, {self.dtype}>"
+
+
+class Known(NamedTuple):
+    """What one has to know of a matrix before one can read a row."""
+
+    version: int | None  # of the file, or None if a change could go unnoticed
+    shape: tuple
+    ends: array  # where each row ends, and before that a 0
+    data: Dataset
+    places: Dataset  # the column of each number
+
+
+def look(matrix):
+    by_rows, shape = layout(matrix)
+    if not by_rows:
+        raise ValueError(
+            f"the numbers of a column lie next to each other in {matrix.name}, not those of a row. So single rows "
+            "take as long as all of them. Read all of it with load_anndata"
+        )
+    data, places, ends = matrix["data"], matrix["indices"], whole_numbers(matrix["indptr"])
+    if len(ends) != shape[0] + 1 or ends[0] != 0 or ends[-1] != len(data):
+        raise OSError(f"the rows of {matrix.name} do not end where they should")
+    return Known(data._version(), shape, ends, data, places)
 
 
 def layout(matrix):

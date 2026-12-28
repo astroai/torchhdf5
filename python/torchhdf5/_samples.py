@@ -101,7 +101,8 @@ class Samples:
         if self.numbers is not None:
             i = self.numbers[i] if hasattr(i, "__index__") and not getattr(i, "ndim", 0) else self._numbers(listed(i))
             i = slice(i.start, i.stop, i.step) if isinstance(i, range) else i
-        return _steadily(list(self.datasets.values()), lambda: self._read_each(i))
+        sources = [getattr(dataset, "_source", dataset) for dataset in self.datasets.values()]
+        return _steadily(sources, lambda: self._read_each(i))
 
     def _read_each(self, i):
         types = {name: self.dtypes.get(name) for name in self.datasets}

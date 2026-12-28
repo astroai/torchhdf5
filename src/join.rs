@@ -16,6 +16,7 @@ use crate::error::{Result, argument, unsupported};
 use crate::file::{File, Object, Options};
 use crate::look::share;
 use crate::request::{Axis, List, Request, apart};
+use crate::seal::Seals;
 use crate::store::Store;
 use crate::values::{Part, Texts, Values};
 
@@ -158,12 +159,6 @@ impl Joined {
         self.files.iter().map(|file| &file.store).collect()
     }
 
-    /// One of the datasets, as it is now.
-    #[cfg_attr(not(feature = "python"), expect(dead_code, reason = "only Python looks at their notes"))]
-    pub(crate) fn piece(&self, i: usize) -> Option<Result<Dataset>> {
-        self.pieces.get(i).map(Piece::open)
-    }
-
     /// The shape of the chunks, if all of them have the same.
     pub(crate) fn chunks(&self) -> Option<&[u64]> {
         let first = self.chunks.first()?;
@@ -192,7 +187,15 @@ impl Joined {
         if i == 0 { 0 } else { self.ends[i - 1] }
     }
 
-    fn dataset(&self, i: usize, like: &Dataset) -> Result<Dataset> {
+    pub(crate) fn dataset(&self, i: usize, like: &Dataset) -> Result<Dataset> {
+        let seal = match like.seal.as_deref() {
+            Some(Seals::Each(all)) => all.get(i).cloned(),
+            _ => None,
+        };
+        Ok(Dataset { seal, ..self.open(i, like)? })
+    }
+
+    fn open(&self, i: usize, like: &Dataset) -> Result<Dataset> {
         if let Piece::Open(dataset) = &self.pieces[i] {
             return Ok(dataset.clone());
         }

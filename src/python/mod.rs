@@ -44,6 +44,7 @@ use crate::file::Folders;
 use crate::file::{Again, Found};
 use crate::filters::Filter;
 use crate::join::{Piece, for_files};
+use crate::look;
 use crate::store::{Place, Remote, Store};
 use crate::values::{Part, Pointer, load_many_into};
 use crate::virtuals::boxes;
@@ -79,6 +80,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<virtuals::PySource>()?;
     module.add_class::<virtuals::PyLayout>()?;
     module.add("UNLIMITED", virtuals::UNLIMITED)?;
+    module.add("OTHER_NOTES", crate::seal::OTHER_NOTES)?;
     module.add_class::<windows::Windows>()?;
     module.add_class::<writer::PyWriter>()?;
     module.add_function(wrap_pyfunction!(keep_unpacked, module)?)?;
@@ -379,20 +381,26 @@ fn _steadily(py: Python<'_>, sources: Vec<Bound<'_, PyAny>>, work: Py<PyAny>) ->
     let mut tries = 0;
     let work = || {
         tries += 1;
-        Ok((tries, Python::attach(|py| work.call0(py))))
+        let work = || Python::attach(|py| work.call0(py));
+        // The first look is not compared with others.
+        let is_later = stores.iter().any(|store| store.lasting().is_none());
+        let (made, heard) = if is_later { look::listen(work) } else { (work(), None) };
+        Ok((made, heard.unwrap_or(tries)))
     };
-    // What cannot be compared counts as another answer each time.
-    let print = |(tries, made): &(u64, PyResult<Py<PyAny>>)| {
+    // If there is no number for the answer, there is one for everything that it was made of. What cannot be compared at all
+    // counts as another answer each time.
+    let print = |(made, heard): &(PyResult<Py<PyAny>>, u64)| {
         let made = made.as_ref().ok();
-        made.and_then(|made| Python::attach(|py| print_of(made.bind(py)))).unwrap_or(*tries)
+        made.and_then(|made| Python::attach(|py| print_of(made.bind(py)))).unwrap_or(*heard)
     };
-    py.detach(|| Store::look_at_all(&stores, work, print))?.1
+    py.detach(|| Store::look_at_all(&stores, work, print))?.0
 }
 
-/// A number for some values that two different ones hardly ever share. None for all that is not in memory, or that comes
-/// from no file.
+/// A number for some values that two different ones hardly ever share. None for all that is not in memory, or that is more
+/// than numbers and texts.
 fn print_of(made: &Bound<'_, PyAny>) -> Option<u64> {
-    if let Ok(dict) = made.cast::<PyDict>() {
+    // Classes that are more than a dict have other things in them too.
+    if let Ok(dict) = made.cast_exact::<PyDict>() {
         return print_of(dict.items().as_any());
     }
     if let Ok(items) = made.cast::<PyList>() {

@@ -6,7 +6,7 @@ import re
 import zipfile
 from itertools import groupby
 
-from ._native import Dataset, File
+from ._native import Dataset, File, _steadily
 
 # What a file has beside the weights of layers.
 OTHERS = {"optimizer", "optimizer_weights", "metrics", "seed_generator", "compile_metrics", "loss_tracker"}
@@ -35,7 +35,33 @@ def load_keras(model, path, names=None, *, strict=True, threads=None, **options)
     import torch
 
     file, order = opened(path, options)
-    layers = Layers(file, order)
+    planned = None
+
+    def work():
+        nonlocal planned
+        planned = plan_for(torch, model, Layers(file, order), names, strict)
+        return file.load(planned[-1], threads=threads)
+
+    values = _steadily([file], work)
+    plan, missing, left, _ = planned
+    ready = {}
+    for key, (own, sources, change) in plan.items():
+        value = change(*(values[source] for source in sources))
+        if value.shape != own.shape:
+            shapes = ", ".join(f"{source} {tuple(values[source].shape)}" for source in sources)
+            raise RuntimeError(f"{key} has the shape {tuple(own.shape)}, and that does not fit {shapes}")
+        ready[key] = value
+    if any(own.is_meta for own, *_ in plan.values()):
+        raise RuntimeError("the model has no memory yet. Call model.to_empty(device=...) before")
+    with torch.no_grad():
+        for key, value in ready.items():
+            plan[key][0].copy_(value)
+    return torch.nn.modules.module._IncompatibleKeys(missing, left)
+
+
+def plan_for(torch, model, layers, names, strict):
+    """For each weight of a model its tensor, which datasets it gets, and what makes the weight of them. Then the weights that
+    nothing is there for, the datasets that have no place, and all that are needed."""
     find = names if callable(names) else (names or {}).get
     plan, missing, known, done = {}, [], set(), set()
     for name, module in model.named_modules():
@@ -68,20 +94,7 @@ def load_keras(model, path, names=None, *, strict=True, threads=None, **options)
         lines = [f"the file has nothing for {', '.join(missing)}"] if missing else []
         lines += [f"the model has no place for {', '.join(left)}"] if left else []
         raise RuntimeError(". And ".join(lines) + ". `names` can say which layer a module gets")
-    values = file.load(sorted(used), threads=threads)
-    ready = {}
-    for key, (own, sources, change) in plan.items():
-        value = change(*(values[source] for source in sources))
-        if value.shape != own.shape:
-            shapes = ", ".join(f"{source} {tuple(values[source].shape)}" for source in sources)
-            raise RuntimeError(f"{key} has the shape {tuple(own.shape)}, and that does not fit {shapes}")
-        ready[key] = value
-    if any(own.is_meta for own, *_ in plan.values()):
-        raise RuntimeError("the model has no memory yet. Call model.to_empty(device=...) before")
-    with torch.no_grad():
-        for key, value in ready.items():
-            plan[key][0].copy_(value)
-    return torch.nn.modules.module._IncompatibleKeys(missing, left)
+    return plan, missing, left, sorted(used)
 
 
 def keras_layers(path, **options):
@@ -93,7 +106,8 @@ def keras_layers(path, **options):
     >>> names = dict(zip(["conv1", "conv2", "fc"], h5.keras_layers("model.weights.h5")))
     >>> h5.load_keras(model, "model.weights.h5", names)
     """
-    layers = Layers(*opened(path, options))
+    file, order = opened(path, options)
+    layers = _steadily([file], lambda: Layers(file, order))
     found = {}
     for place, weight, path in layers.weights:
         found.setdefault("/".join(place), {})[weight] = layers.shapes[path]
@@ -153,7 +167,7 @@ class Layers:
 
     def _once(self, names):
         """Older files have the name of a layer twice, and in between that of the model or nothing."""
-        if self.is_numbered:
+        if self.is_numbered or not names:
             return names
         return names[len(names) - 1 - names[::-1].index(names[0]) :]
 

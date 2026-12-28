@@ -6,7 +6,7 @@ import pickle
 import struct
 import warnings
 
-from ._native import File, Group, _type_of
+from ._native import File, Group, _steadily, _type_of
 from ._tables import UNITS, Categories, Table, Times, categories
 
 
@@ -24,21 +24,23 @@ def load_frame(path, name=None, *, columns=None, rows=slice(None), library="torc
     if library not in ("torch", "jax", "numpy"):
         raise ValueError('library is "torch", "jax" or "numpy"')
     with File(path, library=library, **options) as file:
-        if name is None:
-            names = list(frames(file))
-            if len(names) != 1:
-                raise ValueError(
-                    f"which one of these tables? {names}" if names else "pandas has written no table into it"
-                )
-            name = names[0]
-        group = file[name]
-        kind = group.attrs.get("pandas_type")
-        if kind is None:
-            raise ValueError(f"{name} is nothing that pandas has written")
-        try:
-            return whole_table(group, columns, rows) if "table" in group else fixed(group, kind, columns, rows)
-        except (AttributeError, IndexError, KeyError, TypeError, struct.error) as error:
-            raise OSError(f"{name} is not what pandas writes: {error!r}") from error
+        return _steadily([file], lambda: frame(file, name, columns, rows))
+
+
+def frame(file, name, columns, rows):
+    if name is None:
+        names = list(frames(file))
+        if len(names) != 1:
+            raise ValueError(f"which one of these tables? {names}" if names else "pandas has written no table into it")
+        name = names[0]
+    group = file[name]
+    kind = group.attrs.get("pandas_type")
+    if kind is None:
+        raise ValueError(f"{name} is nothing that pandas has written")
+    try:
+        return whole_table(group, columns, rows) if "table" in group else fixed(group, kind, columns, rows)
+    except (AttributeError, IndexError, KeyError, TypeError, struct.error) as error:
+        raise OSError(f"{name} is not what pandas writes: {error!r}") from error
 
 
 def frames(group, path=""):

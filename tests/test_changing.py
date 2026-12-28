@@ -1,6 +1,7 @@
 """Files that another program overwrites while somebody reads them. What comes out is one of the versions."""
 
 import contextlib
+import pickle
 import shutil
 import subprocess
 import sys
@@ -151,6 +152,126 @@ def test_other_structures(tmp_path, libver, stays_open):
                 assert answer in right[what], what
                 seen[what].add(right[what].index(answer))
     assert all(found == {0, 1} for found in seen.values())
+
+
+def matrix_of(group, dice):
+    """A sparse matrix, with as many numbers as any other of these."""
+    ends = np.sort(dice.integers(0, 40_000, 2001))
+    ends[[0, -1]] = 0, 40_000
+    group.attrs.update({"encoding-type": "csr_matrix", "encoding-version": "0.1.0", "shape": [2000, 50]})
+    group["data"], group["indptr"] = dice.random(40_000, "f4"), ends
+    group["indices"] = dice.integers(0, 50, 40_000)
+
+
+def write_parts(path, number):
+    """What one can only read in several steps. Two of these files have other numbers everywhere."""
+    dice = np.random.default_rng(number)
+    with h5py.File(path, "w") as file:
+        for name, scale in (("temperature", number), ("pressure", 10 * number)):
+            file.create_dataset(name, data=dice.integers(-99, 99, (5000, 20), dtype="i2"), chunks=(50, 20))
+            file[name].attrs.update({"scale_factor": scale / 4, "add_offset": scale, "_FillValue": np.int16(number)})
+        matrix_of(file.create_group("cells/X"), dice)
+        file["cells"].attrs.update({"encoding-type": "anndata", "encoding-version": "0.1.0"})
+        for i in range(30):
+            file[f"matlab/variable{i}"] = np.full((9, 1), number)
+            file[f"matlab/variable{i}"].attrs["MATLAB_class"] = np.bytes_("double")
+        for i in range(20):
+            file[f"keras/layer{i}/layer{i}/kernel:0"] = np.full((9, 9), number, "f4")
+            file[f"keras/layer{i}/layer{i}/bias:0"] = np.full(9, number, "f4")
+
+
+def weights_of(path):
+    model = torch.nn.ModuleDict({f"layer{i}": torch.nn.Linear(9, 9) for i in range(20)})
+    h5.load_keras(model, path, lambda name: name and f"keras/{name}", strict=False)
+    return list(model.state_dict().values())
+
+
+STEPS = {
+    "decoded": lambda file: h5.Decoded(file["temperature"]),
+    "joined": lambda file: h5.Decoded(h5.join([file["temperature"], file["pressure"]])),
+    "joined by name": lambda file: h5.Decoded(h5.join([file.filename] * 2, "temperature")),
+    "samples": lambda file: h5.Samples(a=h5.Decoded(file["temperature"]), b=h5.Decoded(file["pressure"])),
+    "sparse": lambda file: h5.SparseRows(file["cells/X"]),
+    "sparse samples": lambda file: h5.Samples(cells=h5.SparseRows(file["cells/X"])),
+    "anndata": lambda file: lambda _: h5.load_anndata(file.filename, ["cells"])["cells"]["X"].to_dense(),
+    "matlab": lambda file: lambda _: list(h5.load_matlab(file.filename, "matlab").values()),
+    "keras": lambda file: lambda _: weights_of(file.filename),
+}
+
+
+def bytes_of(answer):
+    parts = answer.values() if isinstance(answer, dict) else answer if isinstance(answer, list) else [answer]
+    return b"".join(part.numpy().tobytes() for part in parts)
+
+
+@told
+@pytest.mark.parametrize("what", STEPS)
+def test_what_belongs_together(tmp_path, what):
+    """The numbers of one version never come with the scale, the rows or the other parts of the other one."""
+    versions = [tmp_path / "1.h5", tmp_path / "2.h5"]
+    for number, version in enumerate(versions, 1):
+        write_parts(version, number)
+    ask = lambda thing: bytes_of(thing(None) if callable(thing) else thing[:])  # noqa: E731
+    right = [ask(STEPS[what](h5.File(version))) for version in versions]
+    assert right[0] != right[1]
+    path = tmp_path / "file.h5"
+    shutil.copy(versions[0], path)
+    file = h5.File(path)
+    # Somebody has it since the first version.
+    kept, found = STEPS[what](file), set()
+    assert ask(kept) == right[0]
+    with being_overwritten(path, versions):
+        begin = time.monotonic()
+        while (spent := time.monotonic() - begin) < 1.5 or (len(found) < 2 and spent < 20):
+            for thing in (kept, None):
+                try:
+                    answer = ask(thing or STEPS[what](h5.File(path)))
+                except OSError as error:
+                    # On a busy computer, many steps can take longer than the longest break of the other program.
+                    assert "changes the file all the time" in str(error)
+                    continue
+                found.add(right.index(answer))
+    assert found == {0, 1}
+
+
+def test_a_name_that_leads_to_another_dataset(tmp_path):
+    """This is what somebody sees who has a dataset with a scale, or a sparse matrix, for a long time."""
+    path = tmp_path / "a.h5"
+    write_parts(path, 1)
+    with h5py.File(path, "r+") as file:
+        matrix_of(file.create_group("cells/Y"), np.random.default_rng(5))
+    file = h5.File(path)
+    kept = [h5.Decoded(file["temperature"]), h5.SparseRows(file["cells/X"])]
+    kept += [pickle.loads(pickle.dumps(one)) for one in kept]
+    joined = h5.Decoded(h5.join([path, path], "temperature"))
+    before = [one[:].nan_to_num(77) for one in kept]
+    assert torch.equal(joined[:].nan_to_num(77), before[0].repeat(2, 1))
+    with h5.File(path, "r+") as other:
+        for one, two in (("temperature", "pressure"), ("cells/X", "cells/Y")):
+            other.move(one, "for a moment")
+            other.move(two, one)
+            other.move("for a moment", two)
+    file = h5.File(path)
+    after = [h5.Decoded(file["temperature"])[:].nan_to_num(77), h5.SparseRows(file["cells/X"])[:]]
+    for one, old, new in zip(kept, before, after * 2):
+        assert not torch.equal(new, old) and torch.equal(one[:].nan_to_num(77), new)
+    assert torch.equal(joined[:].nan_to_num(77), after[0].repeat(2, 1)) and joined.dtype == "float32"
+    # And if only the note changes, also in this program.
+    for mode in ("r", "r+"):
+        with h5.File(path, mode) as file:
+            kept = h5.Decoded(file["pressure"])
+            old = kept[7:9]
+            with contextlib.nullcontext(file) if mode == "r+" else h5.File(path, "r+") as other:
+                other["pressure"].attrs["scale_factor"] = other["pressure"].attrs["scale_factor"] * 3
+                other["pressure"].attrs["add_offset"] = 0.0
+            new = kept[7:9]
+            assert torch.equal(new, h5.Decoded(file["pressure"])[7:9]) and not torch.equal(new, old)
+    # Other columns are something else.
+    rows = h5.SparseRows(h5.File(path)["cells/X"])
+    with h5py.File(path, "r+") as other:
+        other["cells/X"].attrs["shape"] = [2000, 60]
+    with pytest.raises(OSError, match="something else of /cells/X. Open it again"):
+        rows[0]
 
 
 def test_a_dataset_that_is_replaced(tmp_path):

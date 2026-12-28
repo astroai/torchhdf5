@@ -3,6 +3,7 @@
 use super::*;
 use crate::error::{damaged, unsupported};
 use crate::packed::{self, Meaning, Note};
+use crate::seal::Notes;
 use crate::sparse;
 use crate::values::Values;
 
@@ -21,6 +22,9 @@ pub struct PyDataset {
     /// The type of its tensors, if somebody has asked for another one than that of the file.
     pub dtype: Option<DType>,
 }
+
+/// How many rows there are, their attributes, and the value of what nobody has written.
+type Noted<'py> = (u64, Bound<'py, PyDict>, Bound<'py, PyAny>);
 
 #[pymethods]
 impl PyDataset {
@@ -532,12 +536,29 @@ impl PyDataset {
         Ok(rows)
     }
 
-    /// One of the datasets of which `join` has made this one.
-    fn _piece(&self, py: Python<'_>, i: usize) -> PyResult<PyDataset> {
-        let now = self.now();
-        let piece = py.detach(|| now.joined().and_then(|joined| joined.piece(i))).transpose()?;
-        let piece = piece.ok_or_else(|| PyKeyError::new_err(format!("there is no part {i}")))?;
-        Ok(PyDataset::new(self.home.clone(), piece, Way::Name(String::new())))
+    /// The same dataset for whoever makes something of its attributes of these names, and what is in them. To read it is an
+    /// error with the text `OTHER_NOTES` if they are not the same any more.
+    ///
+    /// The second part is a list with the number of rows, the attributes, and the value of what nobody has written. If `join`
+    /// has made the dataset of others, that is one entry for each of them.
+    fn _sealed<'py>(&self, py: Python<'py>, names: Vec<String>) -> PyResult<(PyDataset, Vec<Noted<'py>>)> {
+        let (dataset, names) = (self.now(), Arc::from(names));
+        let (sealed, notes) = py.detach(|| dataset.sealed(&names))?;
+        let refer = |pointer| Reference::new(&self.home, &dataset.file, pointer);
+        let values = |notes: Notes| {
+            let attributes = PyDict::new(py);
+            for (name, parts) in notes.attributes {
+                attributes.set_item(name, plain(py, parts, &refer)?)?;
+            }
+            PyResult::Ok((notes.rows, attributes, plain(py, notes.fill, &refer)?))
+        };
+        let notes = notes.into_iter().map(values).collect::<PyResult<_>>()?;
+        Ok((PyDataset { dtype: self.dtype, ..PyDataset::new(self.home.clone(), sealed, self.way.clone()) }, notes))
+    }
+
+    /// Another number for each version of the file, and None if a change could go unnoticed at the moment.
+    fn _version(&self) -> Option<u64> {
+        self.dataset.file.store.lasting()
     }
 
     /// What the numbers at `key` stand for, or those of the boxes that begin at `starts`.

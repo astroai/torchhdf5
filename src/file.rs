@@ -302,7 +302,7 @@ impl File {
     pub fn at(self: &Arc<Self>, address: u64) -> Result<Object> {
         self.store.look(|| {
             let version = self.store.lasting();
-            let dataset = |about| Object::Dataset(Dataset { file: self.clone(), about, way: None });
+            let dataset = |about| Object::Dataset(Dataset { file: self.clone(), about, way: None, seal: None });
             if let Some(about) = self.known(|known| known.datasets.get(&address).cloned()).flatten() {
                 return Ok(dataset(about));
             }

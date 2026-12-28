@@ -8,7 +8,7 @@ import sys
 from array import array
 from math import prod
 
-from ._native import Dataset, File, Reference
+from ._native import Dataset, File, Reference, _steadily
 from ._sparse import sparse
 from ._tables import UNITS, Categories, Table, Times, categories
 
@@ -59,15 +59,19 @@ def load_matlab(path, names=None, *, library="torch", squeeze=False, **options):
             raise OSError(f"{path} has been saved without -v7.3, and scipy.io.loadmat reads such files") from error
         raise
     with file:
-        reader = Reader(file, library, squeeze)
-        if names is None:
-            names = [name for name in file.keys() if name not in ("#refs#", "#subsystem#")]
-        things = [file[name] for name in ([names] if isinstance(names, str) else names)]
-        try:
-            values = [reader.value(thing) for thing in things]
-        except (AttributeError, IndexError, KeyError, TypeError, struct.error) as error:
-            raise OSError(f"this is not what MATLAB writes: {error!r}") from error
-        return values[0] if isinstance(names, str) else dict(zip(names, values))
+        return _steadily([file], lambda: variables(file, names, library, squeeze))
+
+
+def variables(file, names, library, squeeze):
+    reader = Reader(file, library, squeeze)
+    if names is None:
+        names = [name for name in file.keys() if name not in ("#refs#", "#subsystem#")]
+    things = [file[name] for name in ([names] if isinstance(names, str) else names)]
+    try:
+        values = [reader.value(thing) for thing in things]
+    except (AttributeError, IndexError, KeyError, TypeError, struct.error) as error:
+        raise OSError(f"this is not what MATLAB writes: {error!r}") from error
+    return values[0] if isinstance(names, str) else dict(zip(names, values))
 
 
 def is_older(path):
