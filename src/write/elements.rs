@@ -102,8 +102,20 @@ impl Data<'_> {
         Ok(found / each)
     }
 
+    /// Whether there is nothing, which can be written wherever there is no place. The parts of a table still have names.
+    fn is_empty(&self) -> bool {
+        match self {
+            Data::Numbers(_, bytes) | Data::Raw(_, bytes) => bytes.is_empty(),
+            Data::Texts(texts) => texts.is_empty(),
+            Data::Lists { offsets, .. } => offsets.len() < 2,
+            Data::References(all) => all.is_empty(),
+            Data::Table(_) => false,
+            Data::Nothing => true,
+        }
+    }
+
     /// How a new dataset has them. Text has the size of the longest one, unless that takes much more room than the texts,
-    /// or `is_long` says so.
+    /// or `is_long` says so. Without any text, nobody knows how long those are that come later.
     pub fn kind(&self, is_long: bool) -> Result<Type> {
         /// The most bytes of a text that is not in the heap.
         const MOST: usize = u16::MAX as usize;
@@ -116,7 +128,7 @@ impl Data<'_> {
             Data::Texts(texts) => {
                 let longest = texts.iter().map(|text| text.len()).max().unwrap_or(0).max(1);
                 let all: usize = texts.iter().map(|text| text.len() + 32).sum();
-                if is_long || longest.saturating_mul(texts.len()) > 2 * all || longest > MOST {
+                if is_long || texts.is_empty() || longest.saturating_mul(texts.len()) > 2 * all || longest > MOST {
                     Type::LongText
                 } else {
                     Type::Text(longest as u32)
@@ -132,7 +144,7 @@ impl Data<'_> {
 
 /// The bytes of so many elements in a file that has them in this way. Texts and lists of any length go there right away.
 pub fn encode<'a>(data: &Data<'a>, datatype: &Datatype, count: usize, out: &mut dyn Out) -> Result<Cow<'a, [u8]>> {
-    if matches!(data, Data::Nothing) && count == 0 {
+    if count == 0 && data.is_empty() {
         return Ok((&[][..]).into());
     }
     if let &Data::Raw(size, bytes) = data {
@@ -208,6 +220,9 @@ fn items<'a>(data: &Data<'a>, column: &Column, count: usize, out: &mut dyn Out) 
     let found = data.count(1)?;
     if found != count {
         return argument(format!("there are {found} values for {count} places"));
+    }
+    if count == 0 && data.is_empty() {
+        return Ok((&[][..]).into());
     }
     match (data, &column.item) {
         (&Data::Numbers(dtype, bytes), Item::Number(number)) => numbers(dtype, bytes, *number),

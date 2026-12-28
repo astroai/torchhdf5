@@ -107,8 +107,8 @@ A group of datasets and of other groups. It is used like a dict.
   Writes a tensor, a number, a text, lists of them, or a dict of all these, which becomes a group. The arguments are those of `Writer.write`.
 - **`append(name: str, data: Any, *, compression: Codec=None, level: int | Sequence[int] | None=None, chunks: Chunks=None, shuffle: bool | None=None, checksum: bool=False, dtype: Any=None) -> None`**  
   Adds rows at the end of a dataset. If it is not there, it is made, and these are its first rows. The arguments are those of `Writer.append`.
-- **`update(values: dict[str, Any]) -> None`**  
-  Does `group[name] = value` for all of them.
+- **`update(self, values: Mapping[str, Any] | Iterable[tuple[str, Any]] | None=None, /, **named: Any) -> None`**  
+  Does `group[name] = value` for all of these. They can be whatever a dict can be made of.
 - **`clear() -> None`**  
   Removes everything that is in this group.
 - **`move(source: str, dest: str) -> None`**  
@@ -228,8 +228,8 @@ The attributes of a group or a dataset, as plain values of Python. It is used li
   Writes an attribute with a type and a shape.
 - **`modify(name: str, value: Any) -> None`**  
   The same as `attrs[name] = value`.
-- **`update(values: dict[str, Any]) -> None`**  
-  Does `attrs[name] = value` for all of these.
+- **`update(self, values: Mapping[str, Any] | Iterable[tuple[str, Any]] | None=None, /, **named: Any) -> None`**  
+  Does `attrs[name] = value` for all of these. They can be whatever a dict can be made of, also other attributes.
 - **`pop(name: str, *default: Any) -> Any`**  
   Removes an attribute, and the answer is its value.
 

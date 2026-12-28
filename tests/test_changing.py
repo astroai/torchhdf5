@@ -16,16 +16,19 @@ import torch
 import torchhdf5 as h5
 from systems import not_on_windows
 
-# Writes one file after the other over the first one, each with a single call, and sometimes takes a break.
+# Writes one file after the other over the first one, each with a single call, and sometimes takes a break. If the reader has
+# not seen all versions after some seconds, the computer is busy, and the breaks get longer and longer.
 WRITER = """
 import os, random, sys, time
 versions = [open(path, "rb").read() for path in sys.argv[2:]]
 file = os.open(sys.argv[1], os.O_WRONLY)
 print("go", flush=True)
+begin = time.monotonic()
 while True:
     for version in versions:
         assert os.pwrite(file, version, 0) == len(version)
-        time.sleep(random.choice([0, 0, 0.001, 0.003, 0.03]))
+        spent = time.monotonic() - begin
+        time.sleep(random.choice([0, 0, 0.001, 0.003, 0.03]) * max(1, 10 * (spent - 5)))
 """
 SHAPE = (6000, 1000)
 told = not_on_windows("Windows only tells that a file has changed when the other program closes it")

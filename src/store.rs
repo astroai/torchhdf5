@@ -298,9 +298,14 @@ pub enum Kind {
     Checked(Option<[u8; 4]>),
 }
 
+/// No superblock has more bytes.
+const FRONT: u64 = 100;
+
 /// What the superblock says.
 #[derive(Clone, Copy, Hash)]
 pub struct Head {
+    /// How many bytes it has. It is in front of everything else.
+    front: u64,
     /// Where address 0 is. Some programs put their own bytes in front of the HDF5 file.
     base: u64,
     sizes: Sizes,
@@ -324,7 +329,7 @@ struct Ours {
 /// Before the superblock is read.
 impl Default for Head {
     fn default() -> Self {
-        Self { base: 0, sizes: Sizes { offset: 8, length: 8 }, root: 0, extension: None }
+        Self { front: 0, base: 0, sizes: Sizes { offset: 8, length: 8 }, root: 0, extension: None }
     }
 }
 
@@ -457,7 +462,9 @@ impl Store {
                 }
                 cursor.address(sizes)?;
                 let root = cursor.place(sizes)?;
-                (Head { base, sizes, root, extension: None }, end, false)
+                // What else is known about the root has 24 bytes.
+                let front = cursor.at() as u64 + 24;
+                (Head { front, base, sizes, root, extension: None }, end, false)
             }
             2 | 3 => {
                 let sizes = sizes_of(cursor.u8()?, cursor.u8()?)?;
@@ -471,7 +478,8 @@ impl Store {
                 if !is_right(checked, cursor.u32()?) {
                     return damaged("the checksum of the superblock is wrong");
                 }
-                (Head { base, sizes, root, extension }, end, version == 3 && flags & 0b101 != 0)
+                let front = cursor.at() as u64;
+                (Head { front, base, sizes, root, extension }, end, version == 3 && flags & 0b101 != 0)
             }
             _ => return unsupported(format!("version {version} of the HDF5 file format is not known yet")),
         };
@@ -1087,6 +1095,10 @@ impl Store {
 
     /// Where these bytes are in the source, which has all of them.
     pub fn position(&self, address: u64, bytes: u64) -> Result<u64> {
+        if address < FRONT && bytes > 0 && address < self.head().1.front {
+            // Whoever changes these elements would destroy the whole file.
+            return damaged(format!("{bytes} bytes at {address} would lie where the superblock is"));
+        }
         match address.checked_add(bytes) {
             Some(end) if end <= self.len() || self.has(self.base.saturating_add(end)) => Ok(self.base + address),
             _ => damaged(format!("{bytes} bytes at {address} would lie behind the end of the file")),
@@ -1102,6 +1114,11 @@ impl Store {
     /// The bytes of a structure. Nothing is allocated for bytes that the file does not have.
     pub fn bytes(&self, address: u64, len: u64) -> Result<Bytes> {
         self.raw(self.position(address, len)?, len)
+    }
+
+    /// The first bytes of the superblock, or fewer if the file has no more.
+    pub fn front(&self, bytes: u64) -> Result<Bytes> {
+        self.raw(self.base, bytes.min(self.len()))
     }
 
     /// The same for a place in the source.

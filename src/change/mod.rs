@@ -95,7 +95,7 @@ impl Front {
             return unsupported("only files with addresses of 8 bytes can be changed");
         }
         let base = store.position(0, 0)?;
-        let bytes = store.bytes(0, 52.min(store.len()))?.to_vec();
+        let bytes = store.front(52)?.to_vec();
         let version = bytes[8];
         let short = |at: usize| usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
         let halves = match version {
@@ -183,9 +183,11 @@ fn open(path: &Path, how: &mut fs::OpenOptions, options: &Options) -> Result<Cla
 impl Changes {
     /// The store has the same file.
     pub fn open(store: &Store, claim: Claim, path: PathBuf, threads: Option<usize>) -> Result<Self> {
-        /// Messages of the extension about free room, and about the numbers of children.
+        /// Messages of the extension about free room, about the numbers of children, and about a table of messages that
+        /// several objects have.
         const FREE: u16 = 0x17;
         const HALVES: u16 = 0x13;
+        const TABLE: u16 = 0x0f;
         let (front, halves) = Front::read(store)?;
         let mut halves =
             halves.unwrap_or(Halves { list: tree::HALVES.0, group: tree::HALVES.1, chunks: tree::OF_CHUNKS });
@@ -198,6 +200,13 @@ impl Changes {
                 if let (Some(chunks), Some(group), Some(list)) = (short(1), short(3), short(5)) {
                     halves = Halves { list, group, chunks };
                 }
+            }
+            if header.find(TABLE).is_some() {
+                // It also knows where messages are that only one object has, and the HDF5 library looks there.
+                return unsupported(
+                    "this file has a table for what its objects have in common, and cannot be changed yet. Copies of the \
+                     objects in a new file can",
+                );
             }
             if header.find(FREE).is_some_and(|message| message.data().get(2) == Some(&1)) {
                 return unsupported(
@@ -368,9 +377,11 @@ impl Hand<'_> {
         Ok(())
     }
 
-    /// Says that nobody needs these bytes after the next step.
+    /// Says that nobody needs these bytes after the next step. A damaged file can name some that it does not have.
     pub fn leave(&mut self, address: u64, bytes: u64) {
-        self.state.rooms.leave(address..address + bytes);
+        if self.store.position(address, bytes).is_ok() {
+            self.state.rooms.leave(address..address + bytes);
+        }
     }
 
     /// Room for so many bytes, and whether they are zeros.

@@ -41,6 +41,9 @@ impl Node {
         if !head.starts_with(b"TREE\0") || level.is_some_and(|level| level != head[5]) || count > 2 * half {
             return damaged("a B-tree has a node of another tree");
         }
+        if count == 0 && head[5] > 0 {
+            return damaged("a B-tree has a node above nothing");
+        }
         let node = store.bytes(address + 24, (16 * count + 8) as u64)?;
         Ok(Self {
             address,

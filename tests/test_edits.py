@@ -47,6 +47,35 @@ def test_random_changes(part, tmp_path):
         edits.same_edits(seed, 25, tmp_path)
 
 
+def files_of_others():
+    """Files in the source code of the HDF5 library, if TORCHHDF5_HDF_GROUP names a folder that has it."""
+    folder = os.environ.get("TORCHHDF5_HDF_GROUP")
+    files = sorted(Path(folder).glob("**/*.h5")) if folder else []
+    # The HDF5 library itself crashes with the damaged ones and the references, and makes gigabytes of a few. What zfp
+    # leaves of a number depends on how often a chunk is packed, and NumPy has no bfloat16. With other seeds, there are wrong
+    # numbers where a chunk has had no gzip, and gets as many bytes with it: the HDF5 library does not say so then.
+    known = ("bad_", "h5repack_attr_refs", "h5diff_hyper", "tbigdims", "h5ex_d_zfp", "tbfloat16")
+    return [path for path in files if not path.name.startswith(known) and path.stat().st_size < 3_000_000]
+
+
+@pytest.mark.parametrize("path", files_of_others(), ids=lambda path: path.stem)
+def test_the_same_edits_of_files_of_others(tmp_path, path):
+    """Some are from programs of twenty years ago."""
+    start = tmp_path / "start.h5"
+    shutil.copyfile(path, start)
+    try:
+        with h5py.File(start) as file:
+            edits.contents(file)
+    except (KeyError, MemoryError, OSError, RuntimeError, TypeError, ValueError) as error:
+        pytest.skip(f"h5py cannot read it: {error}")
+    try:
+        h5.File(start, "r+").close()
+    except NotImplementedError as error:
+        pytest.skip(str(error))
+    for seed in range(2):
+        edits.same_edits(seed, 12, tmp_path, start)
+
+
 @pytest.mark.skipif(sys.platform != "linux" or not shutil.which("cc"), reason="needs LD_PRELOAD and a compiler")
 @pytest.mark.parametrize("first", [0, 10])
 def test_killed_programs(first):
@@ -777,6 +806,111 @@ def test_other_sizes_of_nodes(tmp_path, version, half):
     with h5.File(path) as file:
         assert (file["more chunks"][100:] == 9).all() and (file["more chunks"][:100].numpy() == numbers).all()
         assert set(file["links"]) == links and len(file["other links"]) == 101
+
+
+@pytest.mark.parametrize("kind", ["table", "free", "addresses"])
+def test_files_that_stay_as_they_are(tmp_path, kind):
+    path, copy = tmp_path / "a.h5", tmp_path / "b.h5"
+    library, made = edits.h5py_library(), h5py.h5p.create(h5py.h5p.FILE_CREATE)
+    number = ctypes.c_int64(made.id)
+    if kind == "free":
+        made.set_file_space_strategy(h5py.h5f.FSPACE_STRATEGY_FSM_AGGR, True, 1)
+    elif library is None:
+        pytest.skip("the HDF5 library of h5py is somewhere else")
+    elif kind == "table":
+        assert library.H5Pset_shared_mesg_nindexes(number, 1) >= 0
+        assert library.H5Pset_shared_mesg_index(number, 0, 0x182A, 20) >= 0
+    else:
+        assert library.H5Pset_sizes(number, ctypes.c_size_t(4), ctypes.c_size_t(4)) >= 0
+    with h5py.File(h5py.h5f.create(str(path).encode(), fcpl=made)) as file:
+        for i in range(5):
+            file[f"group/{i}"] = np.arange(100)
+            file[f"group/{i}"].attrs["what"] = "the same text for all of them"
+        del file["group/3"]
+    before = path.read_bytes()
+    with pytest.raises(NotImplementedError, match="can be changed|cannot be changed yet"):
+        h5.File(path, "r+")
+    assert path.read_bytes() == before
+    with h5.File(path) as old, h5.File(copy, "w") as new:
+        if kind == "addresses":
+            for i in range(5):
+                if i != 3:
+                    new[f"group/{i}"] = old[f"group/{i}"][...]
+                    new[f"group/{i}"].attrs.update(old[f"group/{i}"].attrs)
+        else:
+            old.copy("group", new)
+    with h5.File(copy, "r+") as file:
+        file["group/3"] = file["group/2"][:50]
+        file["group/1"][5] = -1
+    with h5py.File(copy) as file:
+        assert file["group/3"].shape == (50,) and file["group/1"][5] == -1
+        assert (file["group/4"][...] == np.arange(100)).all()
+        assert file["group/4"].attrs["what"] == "the same text for all of them"
+
+
+def test_a_tree_above_nothing(tmp_path):
+    """The tree of an empty group has one level. If a damaged file says that it has more, nothing can be put into it."""
+    path = tmp_path / "a.h5"
+    with h5py.File(path, "w", libver="earliest"):
+        pass
+    healthy = path.read_bytes()
+    at = healthy.index(b"TREE\0\0") + 5
+    path.write_bytes(healthy[:at] + b"\1" + healthy[at + 1 :])
+    with h5.File(path, "r+") as file:
+        for _ in range(2):
+            with pytest.raises(OSError, match="above nothing"):
+                file.create_group("new")
+            assert list(file) == []
+    assert h5.File(path).keys() == []
+
+
+@pytest.mark.parametrize("compression", [None, "gzip"])
+def test_a_damaged_dataset_keeps_its_shape(tmp_path, compression):
+    """A resize that fails has done nothing."""
+    path = tmp_path / "a.h5"
+    with h5py.File(path, "w", libver="earliest") as file:
+        x = file.create_dataset("x", data=np.arange(100), chunks=(10,), maxshape=(200,), compression=compression)
+        chunk = x.id.get_chunk_info(5)
+    healthy = path.read_bytes()
+    if compression:
+        damaged = healthy[: chunk.byte_offset] + bytes(chunk.size) + healthy[chunk.byte_offset + chunk.size :]
+    else:
+        place = chunk.byte_offset.to_bytes(8, "little")
+        assert healthy.count(place) == 1
+        damaged = healthy.replace(place, (1 << 40).to_bytes(8, "little"))
+    path.write_bytes(damaged)
+    with h5.File(path, "r+") as file:
+        for _ in range(2):
+            with pytest.raises(OSError):
+                file["x"].resize(55, axis=0)
+            assert file["x"].shape == (100,) and file["x"][:50].tolist() == list(range(50))
+        file["x"][60] = -1
+        file["x"].resize(50, axis=0)
+        file["x"].resize(70, axis=0)
+    with h5py.File(path) as file:
+        assert file["x"][...].tolist() == [*range(50), *[0] * 20]
+
+
+def test_elements_where_the_superblock_is(tmp_path):
+    """No healthy file has them there. Whoever changed them would destroy the file."""
+    path = tmp_path / "a.h5"
+    with h5py.File(path, "w", libver="earliest") as file:
+        file["a"] = np.arange(1000)
+        file["b"] = np.arange(10)
+        place = file["a"].id.get_offset()
+    healthy = path.read_bytes()
+    where, bytes_of_a = place.to_bytes(8, "little"), (8000).to_bytes(8, "little")
+    assert healthy.count(where + bytes_of_a) == 1
+    for address in 0, 88:
+        before = healthy.replace(where + bytes_of_a, address.to_bytes(8, "little") + bytes_of_a)
+        path.write_bytes(before)
+        with h5.File(path, "r+") as file:
+            with pytest.raises(OSError, match="superblock"):
+                file["a"][...]
+            with pytest.raises(OSError, match="superblock"):
+                file["a"][:5] = 7
+            assert file["b"][3] == 3
+        assert path.read_bytes() == before
 
 
 def test_bytes_behind_the_end(tmp_path):

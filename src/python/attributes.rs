@@ -9,6 +9,17 @@ pub struct PyAttributes {
     pub attributes: Attributes,
 }
 
+/// Does this for each name and value of what the `update` of a dict takes.
+pub fn each(
+    values: Option<&Bound<'_, PyAny>>,
+    named: Option<&Bound<'_, PyDict>>,
+    set: impl Fn(&str, &Bound<'_, PyAny>) -> PyResult<()>,
+) -> PyResult<()> {
+    let Some(first) = values.or(named.map(|named| named.as_any())) else { return Ok(()) };
+    let all = first.py().get_type::<PyDict>().call((first,), named)?.cast_into::<PyDict>()?;
+    all.iter().try_for_each(|(name, value)| set(&name.extract::<String>()?, &value))
+}
+
 #[pymethods]
 impl PyAttributes {
     /// The names of all of them.
@@ -65,9 +76,10 @@ impl PyAttributes {
         self.create(name, value, None, None)
     }
 
-    /// Does `attrs[name] = value` for all of these.
-    pub fn update(&self, values: &Bound<'_, PyDict>) -> PyResult<()> {
-        values.iter().try_for_each(|(name, value)| self.create(&name.extract::<String>()?, &value, None, None))
+    /// Does `attrs[name] = value` for all of these. They can be whatever a dict can be made of, also other attributes.
+    #[pyo3(signature = (values=None, /, **named))]
+    pub fn update(&self, values: Option<&Bound<'_, PyAny>>, named: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
+        each(values, named, |name, value| self.create(name, value, None, None))
     }
 
     fn __delitem__(&self, py: Python<'_>, name: &str) -> PyResult<()> {

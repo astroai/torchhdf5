@@ -737,3 +737,34 @@ def test_links(tmp_path, many):
         assert file["soft"][()].tolist() == [4, 5]
         if not many:
             assert file["outside"][()].tolist() == [1, 2, 3]
+
+
+def test_nothing(tmp_path):
+    """An array of texts without any text is not one of numbers, and nothing can be written wherever there is no place."""
+    path = tmp_path / "a.h5"
+    table = np.dtype([("a", "i4"), ("name", "S5")])
+    with h5.File(path, "w") as file:
+        for name, empty in {
+            "bytes": np.empty(0, "S5"),
+            "text": np.empty((0, 3), "U5"),
+            "any": np.empty(0, object),
+        }.items():
+            file[name] = empty
+        file.create_dataset("later", data=np.empty(0, "U1"), maxshape=(None,))
+        file["later"].append(["a", "a longer text"])
+        file["later"].append([])
+        file["table"], file["numbers"] = np.zeros(3, table), torch.arange(3)
+        for name in ("table", "numbers", "later"):
+            file[name][:0] = []
+        file["later"][:0] = np.empty(0, "S3")
+        file["table"][:0] = np.empty(0, table)
+        file["table"][:0] = {"a": [], "name": []}
+        with pytest.raises(ValueError, match="missing"):
+            file["table"][:0] = {"a": [], "text": []}
+        with pytest.raises(ValueError, match="numbers cannot be written where the file has text"):
+            file["later"][:1] = [1.5]
+    with h5py.File(path) as file:
+        for name, shape in {"bytes": (0,), "text": (0, 3), "any": (0,)}.items():
+            assert h5py.check_string_dtype(file[name].dtype) and file[name].shape == shape
+        assert file["later"][...].tolist() == [b"a", b"a longer text"] and file["numbers"][...].tolist() == [0, 1, 2]
+        assert file["table"].shape == (3,)

@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import h5py
@@ -45,11 +46,26 @@ class Different(Exception):
 
 def plain(value):
     """An array as something that can be compared, whatever the order of its bytes is."""
-    if isinstance(value, np.ndarray) and value.dtype.kind == "O":
-        return [item.tolist() if hasattr(item, "tolist") else item for item in value.ravel()]
+    if isinstance(value, (h5py.Empty, h5py.Reference, h5py.RegionReference)):
+        return type(value).__name__  # where they lead is different in each file
     value = np.asarray(value)
+    if value.dtype.names:
+        # What is between the columns can be anything.
+        return value.shape, {name: plain(value[name]) for name in value.dtype.names}
+    if value.dtype.kind == "O":
+        return value.shape, [plain(item) if isinstance(item, SPECIAL) else item for item in value.ravel()]
     value = value.astype(value.dtype.newbyteorder("<"))
     return value.shape, value.dtype.str, str(value.dtype), value.tobytes()
+
+
+SPECIAL = np.ndarray, h5py.Empty, h5py.Reference, h5py.RegionReference
+
+
+def is_plain(dtype):
+    """Whether every array of this type can be written."""
+    if dtype.names:
+        return all(is_plain(dtype[name]) for name in dtype.names)
+    return is_plain(dtype.base) if dtype.shape else dtype.kind in "biufcSV"
 
 
 def contents(file):
@@ -60,6 +76,8 @@ def contents(file):
         return {name: plain(value) for name, value in thing.attrs.items()}
 
     def values(thing):
+        if not thing.size:
+            return "nothing"
         for part in thing.virtual_sources() if thing.is_virtual else ():
             source = thing.file.get(part.dset_name)
             if not isinstance(source, h5py.Dataset):
@@ -75,8 +93,9 @@ def contents(file):
                 return "from another shape"
         return plain(thing[()])
 
-    def walk(group, path):
+    def walk(group, path, above=()):
         found[path] = {"kind": "group", "attributes": attributes(group), "names": sorted(group)}
+        above = (*above, h5py.h5o.get_info(group.id).addr)
         for name in group:
             here = f"{path}/{name}"
             link = group.get(name, getlink=True)
@@ -85,7 +104,12 @@ def contents(file):
                 continue
             thing = group[name]
             if isinstance(thing, h5py.Group):
-                walk(thing, here)
+                # A group can be in itself.
+                if h5py.h5o.get_info(thing.id).addr not in above:
+                    walk(thing, here, above)
+                continue
+            if isinstance(thing, h5py.Datatype):
+                found[here] = {"kind": "type", "type": str(thing.dtype), "attributes": attributes(thing)}
                 continue
             found[here] = {
                 "kind": "dataset",
@@ -111,6 +135,71 @@ def compare(one, other):
 
 def library(file):
     return h5py if isinstance(file, h5py.File) else h5
+
+
+def h5py_library():
+    """The HDF5 library of h5py, for what only programs in C can say. None if it is somewhere else."""
+    paths = Path(h5py.__file__).parents[1].glob("h5py.libs/*hdf5-*")
+    return next((ctypes.CDLL(str(path)) for path in paths), None)
+
+
+@contextmanager
+def settings_of_c(dice):
+    """What h5py makes meanwhile has settings that h5py has no words for."""
+    library, create = h5py_library(), h5py.h5p.create
+    if library is None:
+        yield {}
+        return
+    half, few = dice.choice([3, 32, 32, 64]), dice.randrange(1, 9)
+    attributes, is_packed, is_plain = dice.randrange(9), dice.random() < 0.3, dice.random() < 0.3
+
+    def call(name, made, *numbers):
+        if getattr(library, name)(ctypes.c_int64(made.id), *map(ctypes.c_uint, numbers)) < 0:
+            raise ValueError(f"{name} {numbers}")
+
+    def create_with(kind):
+        made = create(kind)
+        if kind is h5py.h5p.FILE_CREATE:
+            call("H5Pset_istore_k", made, half)
+            call("H5Pset_sym_k", made, dice.choice([2, 16]), dice.choice([1, 4]))
+        elif kind is h5py.h5p.GROUP_CREATE:
+            call("H5Pset_link_phase_change", made, few, few // 2)
+            if is_packed:
+                call("H5Pset_deflate", made, 6)
+        elif kind is h5py.h5p.DATASET_CREATE:
+            call("H5Pset_attr_phase_change", made, attributes, attributes // 2)
+        return made
+
+    def new_dataset(place, name, kind, space, dcpl=None, **others):
+        if is_plain and dcpl is not None and dcpl.get_layout() == h5py.h5d.CHUNKED:
+            # Chunks at the end that are not full have no filters.
+            call("H5Pset_chunk_opts", dcpl, 2)
+        return create_dataset(place, name, kind, space, dcpl, **others)
+
+    create_dataset = h5py.h5d.create
+    h5py.h5p.create, h5py.h5d.create = create_with, new_dataset
+    try:
+        settings = {"half": half, "links": few, "attributes": attributes}
+        yield {**settings, "packed": is_packed, "plain": is_plain}
+    finally:
+        h5py.h5p.create, h5py.h5d.create = create, create_dataset
+
+
+class Fault(Exception):
+    """One of them cannot do something, and that is known. Then there is nothing to compare any more."""
+
+
+def is_known_fault(step, settings, theirs, ours):
+    """Whether only one of them has an error, for a reason that is known."""
+    if theirs and step.startswith("resize"):
+        # The HDF5 library cannot make a dataset without chunks longer if those at the end have no filters.
+        return "'plain': True" in settings
+    if theirs and step.startswith("write"):
+        # h5py cannot write all parts of a table, and not all arrays that are elements.
+        return isinstance(theirs, (TypeError, ValueError))
+    # Where a number or a text does not fit, h5py writes something else. And there are numbers of rare forms.
+    reasons = "is no name for|which is not there|do not fit into|has room for|native-only|rare form|do not fit \\[|part of the elements"
+    return bool(ours and re.search(reasons, str(ours)))
 
 
 class Edits:
@@ -216,7 +305,7 @@ class Edits:
 
     def maybe(self, file):
         dice = self.dice
-        groups, datasets, virtual_ones, links = [], [], [], []
+        groups, datasets, others, links = [], [], [], []
 
         def walk(group, path, above=()):
             groups.append(path or "/")
@@ -226,13 +315,15 @@ class Edits:
                 here = f"{path}/{name}"
                 if not isinstance(group.get(name, getlink=True), h5py.HardLink):
                     links.append(here)
+                elif isinstance(group[name], h5py.Dataset) and group[name].shape is not None:
+                    (others if group[name].is_virtual else datasets).append(here)
                 elif not isinstance(group[name], h5py.Group):
-                    (virtual_ones if group[name].is_virtual else datasets).append(here)
+                    others.append(here)
                 elif h5py.h5o.get_info(group[name].id).addr not in above:
                     walk(group[name], here, above)
 
         walk(file, "")
-        things = groups + datasets + virtual_ones
+        things = groups + datasets + others
 
         def can_follow(link):
             # The HDF5 library stops at a link that leads nowhere, and writes a damaged file if the copy of a link has the
@@ -240,7 +331,8 @@ class Edits:
             if isinstance(file.get(link, getlink=True), h5py.ExternalLink):
                 return True
             target = file.get(link)
-            return isinstance(target, h5py.Dataset) or (target is not None and not any_link(target))
+            is_group = isinstance(target, h5py.Group)
+            return target is not None and not (is_group and any_link(target))
 
         def any_link(group, above=()):
             above = (*above, h5py.h5o.get_info(group.id).addr)
@@ -324,13 +416,18 @@ class Edits:
     def write(self, path, dataset):
         dice, shape, dtype = self.dice, dataset.shape, dataset.dtype
         if dtype.kind == "O":
-            if not shape or not shape[0]:
+            is_text = h5py.check_string_dtype(dtype) is not None
+            if len(shape or ()) != 1 or not shape[0] or not (is_text or h5py.check_vlen_dtype(dtype) == np.int32):
                 return None
             i = dice.randrange(shape[0])
-            is_text = h5py.check_string_dtype(dtype) is not None
             value = self.text("neu", 27) if is_text else self.data(dice.randrange(30), "i4")
             return f"write {path} {i}", lambda file: file[path].__setitem__(i, value)
-        key = self.key(shape)
+        if shape is None or not is_plain(dtype):
+            return None
+        is_new = dataset.id.get_offset() is None
+        is_flat = dataset.id.get_create_plist().get_layout() == h5py.h5d.CONTIGUOUS
+        # Where nobody has written, the HDF5 library can leave what has been in that place of the file.
+        key = (...,) if is_flat and is_new else self.key(shape)
         has_list = any(isinstance(part, list) for part in key)
         try:
             part = np.empty(shape, "u1")[key].shape
@@ -358,9 +455,10 @@ class Edits:
         dice = self.dice
         block = dice.choice([0, 0, 0, 512, 4096])
         options = {"libver": dice.choice(VERSIONS), "track_order": dice.random() < 0.3, "userblock_size": block}
-        self.log.append(f"{options}")
         many = dice.random()
-        with h5py.File(path, "w", **options) as file:
+        settings = settings_of_c(dice) if dice.random() < 0.5 else nullcontext({})
+        with settings as settings, h5py.File(path, "w", **options) as file:
+            self.log.append(f"{options} {settings}")
             for _ in range(dice.choice([0, 3, 10])):
                 make(self.next(file)[1], file)
             if many < 0.15:
@@ -390,13 +488,18 @@ def make(change, file):
         return error
 
 
-def same_edits(seed, steps, folder):
-    """h5py changes one file, and torchhdf5 another one. Then h5py goes on with both."""
+def same_edits(seed, steps, folder, start=None):
+    """h5py changes one file, and torchhdf5 another one. Then h5py goes on with both. `start` is a file that they copy."""
     edits = Edits(seed)
     dice = edits.dice
     theirs, ours = (Path(folder) / f"{seed}_{name}.h5" for name in ("theirs", "ours"))
     mode = "w"
-    if dice.random() < 0.75:
+    if start:
+        shutil.copy(start, theirs)
+        shutil.copy(start, ours)
+        edits.log.append(str(start))
+        mode = "r+"
+    elif dice.random() < 0.75:
         edits.start(theirs)
         shutil.copy(theirs, ours)
         mode = "r+"
@@ -407,15 +510,24 @@ def same_edits(seed, steps, folder):
                 step, change = edits.next(a)
                 errors = make(change, a), make(change, b)
                 if (errors[0] is None) != (errors[1] is None):
+                    if is_known_fault(step, edits.log[0], *errors):
+                        raise Fault
                     raise Different(f"only one of them can do it: {step}: {errors}")
                 if dice.random() < 0.05:
                     b.flush()
                 path = step.split()[1]
-                if dice.random() < 0.1 and step.startswith("write") and a[path].dtype.kind not in "OV":
+                if dice.random() < 0.1 and step.startswith("write") and path in a and a[path].dtype.kind in "biufc":
                     if plain(np.asarray(a[path])) != plain(b[path][()]):
                         raise Different(f"it reads something else after: {step}")
-        with h5py.File(theirs) as a, h5py.File(ours) as b:
-            compare(contents(a), contents(b))
+        try:
+            with h5py.File(theirs) as file:
+                right = contents(file)
+        except (KeyError, OSError, RuntimeError) as error:
+            # The HDF5 library sometimes writes damaged files: if it copies some links, or objects that others have made, and
+            # chunks that szip does not make smaller.
+            raise Fault from error
+        with h5py.File(ours) as file:
+            compare(right, contents(file))
 
     try:
         for _ in range(dice.choice([1, 1, 2, 3])):
@@ -423,6 +535,8 @@ def same_edits(seed, steps, folder):
             go_on(lambda: h5.File(ours, mode, "numpy", threads=threads), steps)  # noqa: B023
             mode = "r+"
             go_on(lambda: h5py.File(ours, "r+"), dice.choice([0, 10]))
+    except Fault:
+        pass
     except Exception as error:
         raise Different(
             f"seed {seed}: {error}\n" + "\n".join(edits.log[:1] + edits.log[-int(os.environ.get("LOG", 9)) :])
@@ -449,17 +563,22 @@ def is_known(now, before, after):
     known = [old for old in known if now["attributes"] == old["attributes"]]
     if not any(now["shape"] == old["shape"] for old in known):
         return False
-    if isinstance(now["values"], list):
-        return True
     values = [now["values"], *(old["values"] for old in known)]
-    if "from nowhere" in values:
+    if "from nowhere" in values or now["values"] == "nothing":
         # What a virtual dataset shows moves in the same step.
         return True
-    size = np.dtype(np.uint8), int(np.prod(now["shape"], dtype=int))
-    if not size[1]:
+    return are_known(values[0], [value for value in values[1:] if value != "nothing"])
+
+
+def are_known(now, others):
+    """Whether each number is as in one of the others."""
+    shape, found = now[0], now[-1]
+    if isinstance(found, dict):
+        return all(are_known(part, [other[1][name] for other in others]) for name, part in found.items())
+    if isinstance(found, list):
         return True
-    width = len(now["values"][3]) // size[1]
-    arrays = [np.frombuffer(value[3], "u1").reshape(*value[0], width) for value in values]
+    width = len(found) // int(np.prod(shape, dtype=int))
+    arrays = [np.frombuffer(value[3], "u1").reshape(*value[0], width) for value in (now, *others)]
     right = np.zeros(arrays[0].shape, bool)
     for array in arrays[1:]:
         part = tuple(slice(min(a, b)) for a, b in zip(right.shape, array.shape))

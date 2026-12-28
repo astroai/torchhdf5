@@ -416,10 +416,10 @@ impl<'a> Copier<'a> {
                 if address != end || count > 0 && end - start + u64::from(len) > BAND as u64 {
                     break;
                 }
+                store.position(address, len.into())?;
                 end += u64::from(len);
                 count += 1;
             }
-            store.position(start, end - start)?;
             raw.resize((end - start) as usize, 0);
             store.read_into(&mut raw, start)?;
             let new = hand.add(&raw)?;

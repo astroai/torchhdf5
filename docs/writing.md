@@ -142,6 +142,25 @@ New rows come into the file together with their number, so nobody sees rows that
 shared, room that gets free is not used again, because somebody may still read what was there. So it is best to append
 rows, and to flush not more often than others need.
 
+### Files that stay as they are
+
+Some rare kinds of files can be read, and not changed. The error says so before anything happens to them:
+
+- those with a list of their free parts, which h5py makes with `fs_persist=True`;
+- those with a table for what their objects have in common, which programs in C make with `H5Pset_shared_mesg_nindexes`;
+- those with addresses that do not have 8 bytes, which programs in C make with `H5Pset_sizes`.
+
+A copy in a new file can be changed:
+
+```python
+with h5.File("data.h5") as old, h5.File("copy.h5", "w") as new:
+    new.attrs.update(old.attrs)
+    for name in old:
+        old.copy(name, new)
+```
+
+What has other addresses cannot be copied like that. Read its elements and write them, as with `new[name] = old[name][...]`.
+
 ## Tables
 
 ```python

@@ -291,6 +291,10 @@ impl Value {
             // Arrays of texts have no memory that others understand.
             Err(error) => match object.getattr("dtype").and_then(|dtype| dtype.getattr("kind")?.extract::<String>()) {
                 Ok(kind) if matches!(&kind[..], "U" | "S" | "O" | "T") => {
+                    let shape: Vec<usize> = object.getattr("shape")?.extract()?;
+                    if shape.contains(&0) {
+                        return Ok(Value::Texts { shape, texts: vec![] });
+                    }
                     return Self::of_plain(&object.call_method0("tolist")?);
                 }
                 _ => return Err(error),

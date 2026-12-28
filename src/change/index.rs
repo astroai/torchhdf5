@@ -38,6 +38,9 @@ impl Node {
         if !head.starts_with(b"TREE\x01") || level.is_some_and(|level| level != head[5]) {
             return damaged("a B-tree has a node of another tree");
         }
+        if count == 0 && head[5] > 0 {
+            return damaged("a B-tree has a node above nothing");
+        }
         let node = store.bytes(address + 24, (count * (len + 8) + len) as u64)?;
         let keys: Vec<Key> = node.chunks(len + 8).map(|both| both[..len].to_vec()).collect();
         if !keys.is_sorted_by(|one, other| start_of(one).lt(start_of(other))) {

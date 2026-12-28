@@ -146,7 +146,14 @@ def write_special_types(h5, file):
 def write_tree(h5, file):
     for name in ("b", "a", "ä/ö", "c/d/e"):
         file.create_group(name).attrs["name"] = name
-    file.create_group("ordered", track_order=True).update({"z": 1, "y": 2, "x": 3})
+    ordered = file.create_group("ordered", track_order=True)
+    ordered.update({"z": 1, "y": 2, "x": 3})
+    for place in ordered.attrs, file.create_group("updated"):
+        place.update()
+        place.update({"a": 1, "b": 2}, bb=3)
+        place.update([("c", 4.5)])
+        place.update(d=5)
+    file["updated"].attrs.update(ordered.attrs)
     file["a/x"], file["a/y"] = np.arange(4), np.arange(3)
     file["again"], file["soft"] = file["a/x"], h5.SoftLink("/a/x")
     file["nowhere"], file["elsewhere"] = h5.SoftLink("/no"), h5.ExternalLink("other.h5", "/x")

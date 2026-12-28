@@ -398,9 +398,10 @@ impl PyGroup {
         away(py, || self.group.remove(name))
     }
 
-    /// Does `group[name] = value` for all of them.
-    fn update(&self, values: &Bound<'_, PyDict>) -> PyResult<()> {
-        values.iter().try_for_each(|(name, value)| self.set(&name.extract::<String>()?, &value))
+    /// Does `group[name] = value` for all of these. They can be whatever a dict can be made of.
+    #[pyo3(signature = (values=None, /, **named))]
+    fn update(&self, values: Option<&Bound<'_, PyAny>>, named: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
+        attributes::each(values, named, |name, value| self.set(name, value))
     }
 
     /// Removes everything that is in this group.
@@ -532,7 +533,7 @@ impl PyGroup {
             Some(Object::Datatype(named)) => named.attributes(),
             None => return Err(PyKeyError::new_err(name.to_string())),
         };
-        PyAttributes { home: self.home.clone(), attributes }.update(attrs)
+        PyAttributes { home: self.home.clone(), attributes }.update(Some(attrs), None)
     }
 
     /// What is below this group: each group before what is in it, and otherwise by name.

@@ -149,7 +149,9 @@ fuzz_target!(|data: &[u8]| {
     }
     let here = everything(&file);
     // An error leaves everything as it was.
-    assert!(has_changed || here == before);
+    if !has_changed {
+        assert_eq!(here, before);
+    }
     let after = file.close().is_ok().then(|| read(&path));
     // And what somebody sees during the changes is what the file has in the end. In a damaged file, things can lie in the
     // same place, or behind the end, where nobody knows of them.
