@@ -18,7 +18,7 @@ impl PyDatatype {
     /// The path of the type, or None if no name leads to it.
     #[getter]
     fn name(&self, py: Python<'_>) -> PyResult<Option<String>> {
-        self.way.name_in(py, &self.named.file)
+        Ok(self.way.name(py)?.map(Cow::into_owned))
     }
 
     /// What is noted about the type, like a dict. See `Attributes`.
@@ -30,7 +30,7 @@ impl PyDatatype {
     /// The file that it is in.
     #[getter]
     fn file(&self, py: Python<'_>) -> PyResult<Py<PyFile>> {
-        self.home.open(py)
+        self.home.open(py, &self.way)
     }
 
     /// The group that it is in.
@@ -64,6 +64,7 @@ impl PyDatatype {
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(format!("<Datatype {}: {}>", self.way.name().unwrap_or("without a name"), self.dtype(py)?.str()?))
+        let name = self.way.name(py)?.unwrap_or("without a name".into());
+        Ok(format!("<Datatype {name}: {}>", self.dtype(py)?.str()?))
     }
 }

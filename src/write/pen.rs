@@ -243,6 +243,16 @@ pub fn chunked(index: u64, shape: &[u64], size: usize) -> Vec<u8> {
     shape.iter().fold(pen, |pen, &length| pen.u32(length as u32)).u32(size as u32).0
 }
 
+/// The same with a B-tree of version 2, whose nodes have so many bytes. HDF5 can read it since version 1.10.
+pub fn chunked_by(tree: u64, shape: &[u64], size: usize, node: usize) -> Vec<u8> {
+    let lengths = || shape.iter().copied().chain([size as u64]);
+    let bytes = lengths().map(bytes_for).max().unwrap_or(1);
+    let pen = Pen(vec![4, 2, 0, shape.len() as u8 + 1, bytes as u8]);
+    let pen = lengths().fold(pen, |pen, length| pen.put(&length.to_le_bytes()[..bytes]));
+    // When nodes split and join, in percent.
+    pen.put(&[5]).u32(node as u32).put(&[100, 40]).u64(tree).0
+}
+
 /// The same without numbers.
 pub fn object_by_name(messages: &[(u16, Vec<u8>)]) -> Vec<u8> {
     let len = messages.iter().map(|(_, message)| 4 + message.len()).sum::<usize>();

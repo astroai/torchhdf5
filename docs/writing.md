@@ -122,8 +122,25 @@ This is about programs, and not about the power. If the whole computer stops, th
 changes in any order. For what you cannot lose, write a whole new file with `replace=True`: the old one goes when the
 new one is safe on the disk.
 
-One program at a time can change a file. Another one that tries gets an error. Others can read it meanwhile, see
-[Safety](safety.md#files-that-change).
+### While others read it
+
+One program at a time can change a file. Another one that tries gets an error. To read it meanwhile, a program with
+torchhdf5 needs `while_written=True`. One with the HDF5 library, such as h5py, can follow the changes too (SWMR), if the
+file is made for that and shared:
+
+```python
+with h5.File("log.h5", "w", libver="latest") as file:
+    loss = file.create_dataset("loss", shape=(0,), maxshape=(None,), dtype="float32")
+    file.share()
+    for step in range(3):
+        loss.append([1 / (step + 1)])
+        file.flush()
+        # Another program can have h5py.File("log.h5", swmr=True)["loss"] open, and see new rows after each refresh().
+```
+
+New rows come into the file together with their number, so nobody sees rows that are not written yet. While a file is
+shared, room that gets free is not used again, because somebody may still read what was there. So it is best to append
+rows, and to flush not more often than others need.
 
 ## Tables
 

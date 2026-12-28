@@ -2,6 +2,7 @@
 //! with all details of the types.
 
 use super::*;
+use crate::change::claim;
 use crate::raw::{InHeap, Raw};
 use crate::virtuals::new::region;
 use crate::{Datatype, Type};
@@ -40,7 +41,7 @@ pub fn _named_type(py: Python<'_>, attributes: &Bound<'_, PyAttributes>, name: O
         let address = own.attributes.named_type(name)?;
         address.map(|address| Ok::<_, Error>((address, file.at(address)?))).transpose()
     })?;
-    found.map_or_else(|| Ok(py.None()), |(address, object)| wrap(py, home, object, Way::Address(address)))
+    found.map_or_else(|| Ok(py.None()), |(address, object)| wrap(py, home, object, Way::at(file, address)))
 }
 
 /// Selected elements: the shape of the selection, the bytes, and what the heaps of the file have for them.
@@ -96,7 +97,7 @@ pub fn _forget_name(py: Python<'_>, group: &Bound<'_, PyGroup>, name: &str) -> P
         Object::Dataset(dataset) => dataset.about.address,
         Object::Datatype(named) => named.address,
     };
-    wrap(py, own.home.clone(), object, Way::Address(address))
+    wrap(py, own.home.clone(), object, Way::at(&own.group.file, address))
 }
 
 /// The path of the file that an object is in, and its address there, if a link to another file has led to it. Otherwise it is
@@ -224,4 +225,15 @@ fn give_raw<'py>(
 pub fn kind_of_message(message: &[u8]) -> PyResult<Type> {
     let size = Datatype::parse(message)?.size;
     Ok(Type::Known(message.to_vec(), size))
+}
+
+/// A file that other programs cannot change for as long as this exists.
+#[pyclass(name = "Lock", module = "torchhdf5._native", frozen)]
+pub struct PyLock(#[expect(dead_code, reason = "the system has the lock until it is closed")] std::fs::File);
+
+/// Keeps other programs from changing a file. It is an error if one does so now, and None if there are no locks.
+#[pyfunction]
+pub fn _keep_unchanged(py: Python<'_>, path: PathBuf) -> PyResult<Option<PyLock>> {
+    let kept = py.detach(|| claim::keep(&path)).map_err(|error| of_system(&path, error))?;
+    Ok(kept.map(PyLock))
 }

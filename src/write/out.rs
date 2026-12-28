@@ -20,6 +20,11 @@ pub trait Out {
         None
     }
 
+    /// Whether others can read the file while it changes. Only newer programs know such files.
+    fn is_newer(&self) -> bool {
+        false
+    }
+
     /// Room for so many bytes at a multiple of `unit`. The answer is where that is.
     fn aligned(&mut self, bytes: u64, unit: u64) -> u64;
 

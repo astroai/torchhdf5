@@ -25,8 +25,8 @@ from . import (
     _dims,
     _errors,
     _files,
+    _filters,
     _groups,
-    _new,
     _objects,
     _virtual,
     h5a,
@@ -98,14 +98,7 @@ h5 = _module(
 )
 h5py_warnings = _module("h5py_warnings", H5pyWarning=H5pyWarning, H5pyDeprecationWarning=H5pyDeprecationWarning)
 _selector = _module("_selector", MultiBlockSlice=MultiBlockSlice)
-filters = _module(
-    "filters",
-    decode=("gzip", "shuffle", "fletcher32", "lzf", "szip", "scaleoffset", "nbit"),
-    encode=("gzip", "shuffle", "fletcher32", "lzf", "scaleoffset"),
-    Gzip=_new.Gzip,
-    FilterRefBase=_new.FilterRefBase,
-    guess_chunk=_dataset.guess_chunk,
-)
+filters = _filters
 vars(_base).update(phil=_objects.phil, with_phil=_objects.with_phil, is_hdf5=is_hdf5, product=math.prod)
 _hl = _module(
     "_hl",
@@ -144,7 +137,7 @@ def install():
     module = ModuleType("h5py", __doc__)
     vars(module).update((name, value) for name, value in globals().items() if not name.startswith("__"))
     # Some programs ask for the version, for the name, or where something is from.
-    vars(module).update(__version__=__version__, __all__=__all__, __path__=[], __spec__=_spec)
+    vars(module).update(__version__=__version__, __all__=__all__, __path__=[], __spec__=_spec, __file__=__file__)
     sys.modules["h5py"] = module
     for name, part in _MODULES.items():
         sys.modules[f"h5py.{name}"] = part

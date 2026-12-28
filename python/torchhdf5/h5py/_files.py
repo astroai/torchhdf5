@@ -13,6 +13,7 @@ from weakref import WeakSet, WeakValueDictionary
 import torchhdf5
 
 from .. import _native
+from .._native import _keep_unchanged
 from ._base import text_of
 from ._groups import Group
 from ._objects import ObjectInFile
@@ -76,9 +77,15 @@ class Shared:
         self.notes = {}
         # An object that gets the bytes in the end, and the file that has them until then.
         self.back = self.temporary = self._descriptor = None
+        # What keeps others from changing it.
+        self.lock_of_file = None
+        # A number for each file. Those that are opened several times keep it.
+        self.number = next(_numbers)
         place = None if path is None else _place(path)
         if place is not None:
-            self.everywhere[place].add(self)
+            with self.lock:
+                self.number = next((one.number for one in self.everywhere[place] if one.users), self.number)
+                self.everywhere[place].add(self)
 
     @classmethod
     def of(cls, path):
@@ -108,7 +115,8 @@ class Shared:
             if self._descriptor is not None:
                 os.close(self._descriptor)
                 self._descriptor = None
-            self.back, temporary = None, self.temporary
+            self.back = self.lock_of_file = None
+            temporary = self.temporary
             if temporary is not None:
                 temporary.close()
 
@@ -144,29 +152,29 @@ class Home:
     def __init__(self, shared, filename, driver="sec2"):
         self.shared, self.native = shared, shared.native
         self.filename, self.driver = filename, driver
+        self.number = shared.number
         self.is_open = True
-        # Every file that is open has another number.
-        self.number = next(_numbers)
         # Files to which this one leads.
         self._others = WeakValueDictionary()
         with shared.lock:
             shared.users += 1
 
     def beside(self, filename, mode=None, swmr=None, locking=None):
-        """The home of another file, to which a link leads. It is opened to be changed if this one is."""
+        """The home of another file, to which a link leads. It is opened to be changed if this one is.
+
+        Each time it is a new one. If a program closes it, what other links have found there stays open.
+        """
         if self.native.mode == "r+" and self.shared.notes["swmr"] and (mode == "r" or swmr is False):
             raise ValueError("a file that others read while it is written opens other files in the same way")
         mode = mode or self.native.mode
         locking = self.shared.notes["locking"] if locking is None else locking
-        home = self._others.get((filename, mode))
-        if home is None or not home.is_open:
-            file = File(
-                filename,
-                mode,
-                swmr=bool(self.shared.notes["swmr"] if swmr is None else swmr) and mode == "r",
-                locking=locking,
-            )
-            home = self._others[(filename, mode)] = file._home
+        with self.shared.lock:
+            known = self._others.get((filename, mode))
+            if known is not None and known.users:
+                return Home(known, filename)
+        swmr = bool(self.shared.notes["swmr"] if swmr is None else swmr) and mode == "r"
+        home = File(filename, mode, swmr=swmr, locking=locking)._home
+        self._others[(filename, mode)] = home.shared
         return home
 
     def close(self):
@@ -224,13 +232,14 @@ class File(Group):
         _check_driver(driver, is_object, kwds)
         swmr = bool(swmr) and mode == "r"
         order = _config.track_order if track_order is None else track_order
-        new = {"track_order": bool(order), "userblock_size": userblock_size or 0} if mode != "r" else {}
+        new = {"track_order": bool(order), "userblock_size": userblock_size or 0, "libver": _versions(libver)}
+        new = new if mode != "r" else {}
         path = name if is_object else os.fsdecode(name)
         in_memory = driver == "core" and not kwds.get("backing_store", True)
 
         def open_it(source, mode):
             # What is missing in a virtual dataset has the fill value, as in h5py.
-            choices = {"swmr": swmr, "other_files": "anywhere", "fill_missing": True}
+            choices = {"swmr": swmr, "locking": locking, "other_files": "anywhere", "fill_missing": True}
             is_empty = mode in ("a", "r+") and os.path.exists(source) and os.path.getsize(source) == 0
             return torchhdf5.File(source, mode, "numpy", **choices, **({"track_order": False} if is_empty else new))
 
@@ -241,6 +250,8 @@ class File(Group):
                 shared = _in_memory(name if is_object else None, path, mode, open_it)
             else:
                 shared = _on_disk(path, mode, locking, lambda: open_it(path, mode))
+                if swmr and shared.native.mode == "r" and _changes_alone(path, shared.native.userblock_size):
+                    raise OSError("Unable to synchronously open file (file is not already open for SWMR writing)")
             self._native = shared.native
             shown = repr(name) if is_object else path
             self._home = Home(shared, shown, driver or ("fileobj" if is_object else "sec2"))
@@ -302,8 +313,10 @@ class File(Group):
             raise ValueError("It is not possible to forcibly switch SWMR mode off.")
         if self.mode == "r":
             raise ValueError("a file that is open to read cannot begin to write")
-        # Whatever is flushed is there for others in any case.
-        self.flush()
+        try:
+            self._it.share()
+        except ValueError as error:
+            raise RuntimeError(f"Unable to start swmr writing ({error})") from None
         self._home.shared.notes["swmr"] = True
 
     @property
@@ -350,11 +363,34 @@ def _on_disk(path, mode, locking, open_it):
         raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
     writer = next((one for one in known if one.native.mode == "r+"), None)
     if writer is None or mode == "x":
-        return Shared(open_it(), path)
+        what = "create" if mode in ("w", "x") else "open"
+        try:
+            # While a file is open to read, nobody can change it.
+            lock = _keep_unchanged(path) if mode == "r" and LOCKING[locking][0] else None
+            shared = Shared(open_it(), path)
+        except BlockingIOError as error:
+            text = f"unable to lock file, errno = {error.errno}, error message = '{os.strerror(error.errno)}'"
+            raise BlockingIOError(error.errno, f"Unable to synchronously {what} file ({text})") from None
+        except OSError as error:
+            if "while_written=True" not in str(error):
+                raise
+            use = "write" if mode == "r" else "write/SWMR write"
+            text = f"file is already open for {use} (may use <h5clear file> to clear file consistency flags)"
+            raise OSError(f"Unable to synchronously open file ({text})") from None
+        shared.lock_of_file = lock
+        return shared
     before = writer.notes["locking"]
     if locking is not None and before is not None and locking != before:
         raise OSError(errno.EBUSY, "Unable to synchronously open file (file locking flag values don't match)", path)
     return writer
+
+
+def _changes_alone(path, start):
+    """Whether the file says that a program changes it and does not want others to read it meanwhile."""
+    with open(path, "rb") as file:
+        file.seek(start)
+        head = file.read(12)
+    return head[8] >= 3 and head[11] & 0b101 == 1
 
 
 def _in_memory(back, path, mode, open_it):

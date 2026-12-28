@@ -70,6 +70,7 @@ Each process needs its own call, also one that a `DataLoader` starts with "spawn
 | `texts.asstr()[...]` | `texts[...]`; `asstr()` is there and changes nothing |
 | `h5py.File(path, rdcc_nbytes=n)`, for each dataset | `h5.keep_unpacked(n)`, for all files together |
 | `h5py.File(path, swmr=True)` | the same, or `while_written=True` |
+| `file.swmr_mode = True` | `file.share()` |
 | `import hdf5plugin` | not needed |
 | `data.resize(...)`, then `data[n:] = rows` | `data.append(rows)` |
 
@@ -85,9 +86,9 @@ Each process needs its own call, also one that a `DataLoader` starts with "spawn
 - A new dataset without `maxshape` cannot be resized, as in h5py. Chunks that are longer than an axis are cut to its
   length.
 - `create_dataset(data=...)` takes a dict, which becomes a table. `file[name] = dict` makes a group.
-- Files that are open to be changed are written in single steps, so a program that is killed does not damage them. There
-  is no `libver` for new files: all of them can be read by every HDF5 library since 1.8, and only virtual datasets need
-  1.10.
+- Files that are open to be changed are written in single steps, so a program that is killed does not damage them. Every
+  HDF5 library since 1.8 can read new files, and only virtual datasets need 1.10. With `libver="latest"`, all of a new
+  file needs 1.10, and other programs can read it while it changes.
 
 ## What is not there
 

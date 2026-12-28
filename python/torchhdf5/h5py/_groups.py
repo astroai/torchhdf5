@@ -113,7 +113,7 @@ class Group(HLObject):
 
     def _beyond(self, name, place, mode=None, **options):
         """An object of another file, to which a link leads that is somewhere in this path."""
-        filename, address = place
+        filename, address = os.fspath(place[0]), place[1]
         home = self._home.beside(filename, mode, **options)
         found = wrap(_native._reference(home.native, address).open(), home)
         way = _path_beyond(self._it, name)

@@ -311,7 +311,7 @@ pub fn _load_files<'py>(
     while_written: bool,
     threads: Option<usize>,
 ) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    let options = Options { cache, others: others_of(other_files)?, fill_missing, while_written };
+    let options = Options { cache, others: others_of(other_files)?, fill_missing, while_written, locks: true };
     let mut answers = vec![];
     for paths in paths.chunks(FILES) {
         let places = paths.iter().map(|path| path.extract::<PathBuf>()).collect::<PyResult<Vec<_>>>()?;

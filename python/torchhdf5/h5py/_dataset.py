@@ -2,6 +2,7 @@
 
 import json
 import math
+import operator
 import os
 from collections import namedtuple
 
@@ -208,7 +209,12 @@ class Dataset(HLObject):
             # Nearly all datasets.
             if type(args) in (int, slice) or args is Ellipsis:
                 if native.shape != ():
-                    array = _of_numpy(native[args], kind.dtype)
+                    try:
+                        array = _of_numpy(native[args], kind.dtype)
+                    except (IndexError, ValueError):
+                        # This raises the error of h5py, if the index is wrong.
+                        _plain_index((args,), native.shape)
+                        raise
                     return array if array.ndim else array[()]
         args = args if isinstance(args, tuple) else (args,)
         names = tuple(_name(arg) for arg in args if isinstance(arg, (str, bytes)))
@@ -382,8 +388,12 @@ class Dataset(HLObject):
         args = tuple(arg for arg in args if not isinstance(arg, (str, bytes)))
         if names and kind.dtype.names is None:
             raise TypeError("Illegal slicing argument (not a compound dataset)")
-        if any(name not in kind.dtype.names for name in names):
-            raise ValueError(f"Illegal slicing argument (fields {names} not in dataset type)")
+        unknown = [name for name in names if name not in kind.dtype.names]
+        if unknown:
+            if len(names) == 1:
+                raise ValueError(f"No such field for indexing: {names[0]}")
+            text = ", ".join(f'"{name}"' for name in unknown)
+            raise ValueError(f"Illegal slicing argument (fields {text} not in dataset type)")
         given = getattr(getattr(val, "dtype", None), "names", None)
         if given is not None and kind.dtype.names is not None and (names or set(given) != set(kind.dtype.names)):
             # Only what both have changes.
@@ -703,37 +713,80 @@ def _is_mask(args):
 
 
 def _plain_index(args, shape):
-    """An index that torchhdf5 understands as h5py does."""
+    """An index that torchhdf5 understands as h5py does. If something is wrong with it, the errors are those of h5py, because
+    some programs read their texts.
+    """
     if shape is None:
         raise ValueError("Empty datasets cannot be sliced")
-    count = sum(np.ndim(arg) if _is_bool(arg) and np.ndim(arg) else arg is not Ellipsis for arg in args)
-    if count > len(shape) and not any(arg is None for arg in args):
-        raise ValueError(f"{count} indexing arguments for {len(shape)} dimensions")
-    found = []
-    for arg in args:
-        if arg is None:
-            raise TypeError('Simple selections can only process integers, not None ("newaxis" is not there)')
-        if hasattr(arg, "detach"):
-            arg = arg.detach().cpu().numpy()
-        if isinstance(arg, MultiBlockSlice):
-            arg = arg.numbers(shape[len(found)])
-        if isinstance(arg, (list, tuple)):
-            arg = np.asarray(arg) if len(arg) else np.empty(0, "i8")
-            if arg.dtype.kind not in "iub":
-                raise TypeError(f"Indexing elements must be integers, not {arg.dtype}")
-        if _is_bool(arg) and np.ndim(arg):
-            has_dots = any(one is Ellipsis for one in found)
-            at = len(shape) - (len(args) - len(found)) if has_dots else len(found)
-            if arg.shape != shape[at : at + arg.ndim]:
-                raise TypeError("Boolean indexing array has incompatible shape")
-        elif isinstance(arg, np.ndarray) and arg.ndim and arg.dtype.kind in "iu":
-            arg = arg.astype("i8")
-        elif isinstance(arg, (float, np.floating)):
-            raise TypeError(f"Simple selections can only process integers, not {arg!r}")
+    counts = [1 if type(arg) in (int, slice) else _count_axes(arg) for arg in args]
+    left = sum(counts)
+    if left > len(shape):
+        raise ValueError(f"{left} indexing arguments for {len(shape)} dimensions")
+    found, axis = [], 0
+    for arg, count in zip(args, counts):
+        if arg is Ellipsis:
+            axis = len(shape) - left
+        elif type(arg) is int:
+            arg = _number(arg, shape[axis])
+        elif not isinstance(arg, slice):
+            arg = _list_or_number(arg, shape[axis : axis + count], len(args) == 1)
+        elif arg.step is not None and arg.indices(shape[axis])[2] < 1:
+            raise ValueError(f"Step must be >= 1 (got {arg.step})")
         found.append(arg)
-    if any(arg is Ellipsis for arg in found[:-1]) and found[-1:] == [Ellipsis]:
+        axis += count
+        left -= count
+    if sum(arg is Ellipsis for arg in found) > 1:
         raise ValueError("Only one ellipsis may be used.")
+    if sum(isinstance(arg, np.ndarray) for arg in found) > 1:
+        raise TypeError("Only one indexing vector or array is currently allowed for fancy indexing")
     return tuple(found)
+
+
+def _count_axes(arg):
+    """For how many axes this part of an index is."""
+    if arg is None:
+        raise TypeError("Indexing with None (or np.newaxis) is not supported")
+    return 0 if arg is Ellipsis else np.ndim(arg) or 1 if _is_bool(arg) else 1
+
+
+def _number(number, length):
+    place = number + length if number < 0 else number
+    if not length:
+        raise IndexError(f"Index ({place}) out of range for empty dimension")
+    if not 0 <= place < length:
+        raise IndexError(f"Index ({place}) out of range for (0-{length - 1})")
+    return place
+
+
+def _list_or_number(arg, lengths, is_alone):
+    """A part of an index that is no slice: an array with numbers or with one bool for each element, or else a number."""
+    if isinstance(arg, MultiBlockSlice):
+        return arg.numbers(lengths[0])
+    given = arg
+    if hasattr(arg, "detach"):
+        arg = arg.detach().cpu().numpy()
+    elif isinstance(arg, (list, tuple, range)):
+        arg = np.asarray(arg) if len(arg) else np.empty(0, "i8")
+    if not isinstance(arg, np.ndarray) or not arg.ndim:
+        try:
+            return _number(operator.index(arg), lengths[0])
+        except TypeError:
+            raise TypeError(f"Selection can't process {given!r}") from None
+    if arg.dtype.kind == "b":
+        if arg.shape != lengths:
+            is_mask = is_alone and not isinstance(given, (list, tuple))
+            text = "Boolean indexing array has incompatible shape"
+            raise TypeError(text if is_mask else "boolean index did not match indexed array")
+        return arg
+    if arg.ndim > 1:
+        text = "Only 1D arrays allowed for fancy indexing"
+        raise TypeError(text if given is arg else f"Selection can't process {given!r}")
+    if arg.dtype.kind not in "iu":
+        raise TypeError("Indexing arrays must have integer dtypes")
+    (length,) = lengths
+    if arg.size and not (-length <= arg.min() and arg.max() < length):
+        raise IndexError(f"Fancy indexing out of range for {f'(0-{length - 1})' if length else 'empty dimension'}")
+    return arg.astype("i8")
 
 
 class MultiBlockSlice:
@@ -753,7 +806,9 @@ class MultiBlockSlice:
         most = (length - self.start - self.block) // self.stride + 1
         count = most if self.count is None else self.count
         if count > most or count < 1:
-            raise ValueError(f"{self} range extends beyond maximum index ({length - 1})")
+            last = self.start + (count - 1) * self.stride + self.block - 1
+            text = f"{self} range ({self.start} - {last}) extends beyond maximum index ({length - 1})"
+            raise ValueError(text)
         return self.start, self.stride, count, self.block
 
     def numbers(self, length):
@@ -764,29 +819,4 @@ class MultiBlockSlice:
         return f"MultiBlockSlice(start={self.start}, stride={self.stride}, count={self.count}, block={self.block})"
 
 
-def guess_chunk(shape, maxshape, typesize):
-    """The chunks that h5py takes if somebody only says that there should be some.
-
-    Their size grows with that of the dataset, from 8 KB to 1 MB. Beginning with the whole dataset, one axis after the
-    other is cut in half until a chunk is small enough.
-    """
-    shape = [length or 1024 for length in shape] or [1]
-    chunks = np.array(shape, dtype="=f8")
-    if not np.all(np.isfinite(chunks)):
-        raise ValueError("Illegal value in chunk tuple")
-    bytes_of_all = np.prod(chunks) * typesize
-    least, most, base = 8 * 1024, 1024 * 1024, 16 * 1024
-    target = min(max(base * 2 ** math.log10(bytes_of_all / 1024.0 / 1024.0), least), most)
-    axis = 0
-    while True:
-        size = np.prod(chunks) * typesize
-        if (size < target or abs(size - target) / target < 0.5) and size < most:
-            break
-        if np.prod(chunks) == 1:
-            break
-        chunks[axis % len(chunks)] = np.ceil(chunks[axis % len(chunks)] / 2.0)
-        axis += 1
-    return tuple(int(length) for length in chunks)
-
-
-__all__ = ["Dataset", "MultiBlockSlice", "guess_chunk", "_is_direct"]
+__all__ = ["Dataset", "MultiBlockSlice", "_is_direct"]

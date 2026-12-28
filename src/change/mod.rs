@@ -3,6 +3,7 @@
 //! Every step first writes to parts of the file that nobody refers to, and then changes a single place that refers to them.
 //! So a program that ends in the middle leaves a file that is as before the step or as after it, and never a broken one.
 
+pub mod claim;
 mod copy;
 mod data;
 mod group;
@@ -18,7 +19,7 @@ pub use header::Draft;
 pub use object::{NewFile, Order};
 
 use std::collections::BTreeMap;
-use std::fs::{self, TryLockError};
+use std::fs;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -26,10 +27,12 @@ use std::sync::Arc;
 
 use bolide_base::{Source, pool};
 
+use claim::Claim;
 use data::Tray;
 use room::Rooms;
 
-use crate::error::{Error, Result, damaged, unsupported};
+use crate::error::{Error, Result, argument, damaged, unsupported};
+use crate::file::Options;
 use crate::object::Header;
 use crate::store::Store;
 use crate::write::out::{Out, Piece, keep};
@@ -45,7 +48,7 @@ const AT_ONCE: usize = 8 << 20;
 pub struct Changes(Option<Box<State>>);
 
 pub struct State {
-    disk: Arc<fs::File>,
+    claim: Claim,
     path: PathBuf,
     front: Front,
     rooms: Rooms,
@@ -123,6 +126,19 @@ impl Front {
         self.bytes[at..].first_chunk().map_or(0, |bytes| u64::from_le_bytes(*bytes))
     }
 
+    /// The flags that say that somebody writes to the file while others read it. Only new superblocks have them.
+    fn with_mark(&mut self, is_shared: bool) -> Option<Vec<u8>> {
+        const AT: usize = 11;
+        const WRITTEN_AND_READ: u8 = 0b101;
+        let flags = if is_shared { WRITTEN_AND_READ } else { 0 };
+        if self.version != 3 || self.bytes[AT] == flags {
+            return None;
+        }
+        self.bytes[AT] = flags;
+        self.bytes = Pen(self.bytes[..44].to_vec()).check().0;
+        Some(self.bytes.clone())
+    }
+
     /// The bytes that say where the file ends, and where they are.
     fn with_end(&mut self, end: u64) -> (Vec<u8>, u64) {
         self.end = end;
@@ -184,20 +200,15 @@ fn write_all_at(file: &fs::File, mut bytes: &[u8], mut at: u64) -> io::Result<()
     Ok(())
 }
 
-/// Opens a file to read and write, and keeps other programs from doing the same. `how` says whether it can be a new one.
-fn open(path: &Path, how: &mut fs::OpenOptions) -> Result<Arc<fs::File>> {
+/// Opens a file to read and write, and keeps others from doing the same. `how` says whether it can be a new one.
+fn open(path: &Path, how: &mut fs::OpenOptions, options: &Options) -> Result<Claim> {
     let disk = how.read(true).write(true).open(path).map_err(|error| Error::io(path, &error))?;
-    // Some file systems have no locks.
-    if let Err(TryLockError::WouldBlock) = disk.try_lock() {
-        let text = format!("{} is open in another program, or a second time in this one", path.display());
-        return Err(Error::File(text));
-    }
-    Ok(Arc::new(disk))
+    Claim::new(disk, path, options.locks)
 }
 
 impl Changes {
     /// The store has the same file.
-    pub fn open(store: &Store, disk: Arc<fs::File>, path: PathBuf, threads: Option<usize>) -> Result<Self> {
+    pub fn open(store: &Store, claim: Claim, path: PathBuf, threads: Option<usize>) -> Result<Self> {
         /// Messages of the extension about free room, and about the numbers of children.
         const FREE: u16 = 0x17;
         const HALVES: u16 = 0x13;
@@ -227,7 +238,7 @@ impl Changes {
         // Some programs put bytes of their own behind the end.
         rooms.clean = store.len();
         let trays = BTreeMap::new();
-        let state = State { disk, path, front, rooms, halves, threads, piece: None, trays, waiting: 0, clock: 0 };
+        let state = State { claim, path, front, rooms, halves, threads, piece: None, trays, waiting: 0, clock: 0 };
         Ok(Self(Some(Box::new(state))))
     }
 
@@ -245,9 +256,9 @@ impl Changes {
     /// Writes what is not in the file yet, and lets others open it.
     pub fn close(&mut self, store: &Store) -> Result<()> {
         let Some(state) = self.0.as_deref_mut() else { return Ok(()) };
-        let done = Hand { store, state }.flush();
-        // Without locks, there was none.
-        _ = state.disk.unlock();
+        let mut hand = Hand { store, state };
+        hand.state.rooms.use_again();
+        let done = hand.flush().and(hand.mark(false));
         self.0 = None;
         done
     }
@@ -262,7 +273,7 @@ pub struct Hand<'a> {
 impl Hand<'_> {
     fn write_to(&self, bytes: &[u8], address: u64) -> Result<()> {
         let at = self.state.front.base + address;
-        write_all_at(&self.state.disk, bytes, at).map_err(|error| Error::io(&self.state.path, &error))?;
+        write_all_at(&self.state.claim.disk, bytes, at).map_err(|error| Error::io(&self.state.path, &error))?;
         self.store.wrote(at..at + bytes.len() as u64);
         Ok(())
     }
@@ -317,26 +328,57 @@ impl Hand<'_> {
 
     /// Changes the length of the file, and what the superblock says about it. The file is never shorter than that.
     fn set_end(&mut self, end: u64, len: u64) -> Result<()> {
-        let State { front, disk, path, .. } = &mut *self.state;
+        let State { front, claim, path, .. } = &mut *self.state;
         let is_longer = end > front.end;
         let base = front.base;
         let (bytes, at) = front.with_end(end);
-        let resize = || disk.set_len(base + len).map_err(|error| Error::io(path, &error));
+        let resize = || claim.disk.set_len(base + len).map_err(|error| Error::io(path, &error));
         if is_longer {
             resize()?;
         }
         self.write_to(&bytes, at)?;
         if !is_longer {
-            let State { disk, path, .. } = &*self.state;
-            disk.set_len(base + len).map_err(|error| Error::io(path, &error))?;
+            let State { claim, path, .. } = &*self.state;
+            claim.disk.set_len(base + len).map_err(|error| Error::io(path, &error))?;
         }
         self.store.set_len(base + len);
         Ok(())
     }
 
-    /// Writes everything to the file, which then has no more bytes than it needs.
+    /// Lets other programs read the file while it changes (SWMR), also those with the HDF5 library. They keep places of
+    /// the file for a while, so nothing new comes to where something was. If this program ends without closing the file,
+    /// the mark stays there, as with that library.
+    pub fn share(&mut self) -> Result<()> {
+        if self.state.front.version < 3 {
+            return argument(
+                "others can read a file while it changes if it was made with libver=\"v110\" or a later one",
+            );
+        }
+        self.flush()?;
+        self.state.rooms.stop_using_again();
+        self.mark(true)?;
+        self.state.claim.share();
+        Ok(())
+    }
+
+    fn mark(&mut self, is_shared: bool) -> Result<()> {
+        match self.state.front.with_mark(is_shared) {
+            Some(bytes) => {
+                self.write_to(&bytes, 0)?;
+                self.store.forget();
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Writes everything to the file, which then has no more bytes than it needs. While others read it, it never gets
+    /// shorter.
     pub fn flush(&mut self) -> Result<()> {
         self.settle(None)?;
+        if self.state.rooms.is_read() {
+            return Ok(());
+        }
         self.state.rooms.trim();
         let end = self.state.rooms.end;
         if end != self.state.front.end {
@@ -372,6 +414,10 @@ impl Hand<'_> {
 impl Out for Hand<'_> {
     fn path(&self) -> Option<&Path> {
         Some(&self.state.path)
+    }
+
+    fn is_newer(&self) -> bool {
+        self.state.front.version >= 3
     }
 
     fn take_piece(&mut self) -> Option<Piece> {

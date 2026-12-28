@@ -60,19 +60,22 @@ fn tree(out: &mut dyn Out, kind: u8, half: usize, mut keys: Vec<Vec<u8>>, mut ch
     }
 }
 
+/// Where the chunk with a number begins on each axis.
+pub fn start_of(mut number: u64, grid: &[u64], chunk: &[u64]) -> Vec<u64> {
+    let mut start: Vec<u64> = vec![0; grid.len()];
+    for axis in (0..grid.len()).rev() {
+        start[axis] = number % grid[axis] * chunk[axis];
+        number /= grid[axis];
+    }
+    start
+}
+
 /// The index of all chunks of a dataset. `grid` says how many there are along each axis.
 pub fn chunks(out: &mut dyn Out, places: &[Place], grid: &[u64], chunk: &[u64], element: u64) -> Result<u64> {
     if places.is_empty() {
         return Ok(NOWHERE);
     }
-    let start = |mut number: u64| {
-        let mut start: Vec<u64> = vec![0; grid.len()];
-        for axis in (0..grid.len()).rev() {
-            start[axis] = number % grid[axis] * chunk[axis];
-            number /= grid[axis];
-        }
-        start
-    };
+    let start = |number| start_of(number, grid, chunk);
     let key =
         |(i, place): (usize, &Place)| Pen::default().u32(place.len).u32(place.mask).all(&start(i as u64)).u64(0).0;
     let mut keys: Vec<Vec<u8>> = places.iter().enumerate().map(key).collect();

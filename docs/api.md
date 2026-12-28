@@ -38,8 +38,12 @@ and `threads` says how many of its threads pack chunks.
 With `cache`, decoded chunks stay in memory for whoever wants another part of them. `keep_unpacked` says how many bytes
 those of all files may take. `other_files` says which files this one may lead to:
 those in its "folder", those "anywhere", or "never" any. With `fill_missing`, data in files that are missing has the
-fill value, and otherwise it is an error. With `while_written`, a file that another program is writing can be read.
-h5py calls this `swmr`, which works as well. Its other choices, such as `rdcc_nbytes`, change nothing here.
+fill value, and otherwise it is an error.
+
+It is an error to read a file that another program has open to write, because what is in it may be incomplete. With
+`while_written` it can be read. h5py calls this `swmr`, which works as well. `locking=False` does not ask whether anybody
+has the file open. With `libver="latest"`, others can read a new file while it changes, see `share`. Other choices of h5py,
+such as `rdcc_nbytes`, change nothing here.
 
 - **`filename: str | None`**  
   The path, or None if the file is only in memory.
@@ -49,6 +53,8 @@ h5py calls this `swmr`, which works as well. Its other choices, such as `rdcc_nb
   So many bytes are in front of it, with which everybody can do what they want.
 - **`flush() -> None`**  
   Writes what is in memory to the file, so that other programs see it.
+- **`share() -> None`**  
+  Lets other programs read the file while it changes (SWMR), also those with the HDF5 library. They see what was written before the last `flush`. The file has to be made with `libver="latest"`.
 - **`close() -> None`**  
   Writes what is in memory to the file. After that, neither it nor its datasets can be used, and other programs can change it. It does nothing for a file that is open to be read, which closes when nobody uses it any more.
 

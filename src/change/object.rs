@@ -61,6 +61,8 @@ pub struct NewFile {
     pub order: Order,
     /// It has so many bytes in front of it, with which everybody can do what they want.
     pub user_block: u64,
+    /// Others can read it while it changes (SWMR). Then, only the HDF5 library from 1.10 on can read it at all.
+    pub is_shared: bool,
 }
 
 /// The files that this process changes.
@@ -76,9 +78,23 @@ impl NewFile {
 
     /// Makes an HDF5 file without anything in it.
     fn start(&self, disk: &fs::File, path: &Path) -> Result<()> {
-        let bytes = [vec![0; self.user_block as usize], empty(self.order, self.user_block)].concat();
+        let bytes = [vec![0; self.user_block as usize], self.empty()].concat();
         let done = disk.set_len(0).and_then(|()| super::write_all_at(disk, &bytes, 0));
         done.map_err(|error| Error::io(path, &error))
+    }
+
+    /// The bytes of an empty file. Its root knows the order of its links, or has them by name.
+    fn empty(&self) -> Vec<u8> {
+        const SUPERBLOCK: u64 = 48;
+        let order = self.order;
+        let info = Pen(vec![0, u8::from(order.links)]);
+        let info = if order.links { info.u64(0) } else { info }.all(&[NOWHERE; 2]).0;
+        let root = [(kind::LINK_INFO, info), (kind::GROUP_INFO, vec![0, 0]), (0, vec![0; 512])];
+        let root = if order.attributes { pen::object(&root) } else { pen::object_by_name(&root) };
+        let version = if self.is_shared { 3 } else { 2 };
+        let pen = Pen(b"\x89HDF\r\n\x1a\n".to_vec()).put(&[version, 8, 8, 0]);
+        let end = self.user_block + SUPERBLOCK + root.len() as u64;
+        pen.all(&[self.user_block, NOWHERE, end, SUPERBLOCK]).check().put(&root).0
     }
 }
 
@@ -93,9 +109,9 @@ impl File {
     ) -> Result<Arc<File>> {
         let path = path.as_ref();
         new.check()?;
-        let disk = super::open(path, OpenOptions::new().create(new.replace).create_new(!new.replace))?;
-        new.start(&disk, path)?;
-        Self::change(disk, path, options, threads)
+        let claim = super::open(path, OpenOptions::new().create(new.replace).create_new(!new.replace), &options)?;
+        new.start(&claim.disk, path)?;
+        Self::change(claim, path, options, threads)
     }
 
     /// Opens a file that is there, to read and to change it. No other program can do so meanwhile. `threads` is how many
@@ -112,22 +128,22 @@ impl File {
         threads: Option<usize>,
     ) -> Result<Arc<File>> {
         let path = path.as_ref();
-        let disk = super::open(path, &mut OpenOptions::new())?;
-        if disk.metadata().is_ok_and(|about| about.is_file() && about.len() == 0) {
+        let claim = super::open(path, &mut OpenOptions::new(), &options)?;
+        if claim.disk.metadata().is_ok_and(|about| about.is_file() && about.len() == 0) {
             new.check()?;
-            new.start(&disk, path)?;
+            new.start(&claim.disk, path)?;
         }
-        Self::change(disk, path, options, threads)
+        Self::change(claim, path, options, threads)
     }
 
-    fn change(disk: Arc<fs::File>, path: &Path, options: Options, threads: Option<usize>) -> Result<Arc<File>> {
-        let place = Place::Near(Arc::new(Live(disk.clone())));
+    fn change(claim: super::Claim, path: &Path, options: Options, threads: Option<usize>) -> Result<Arc<File>> {
+        let place = Place::Near(Arc::new(Live(claim.disk.clone())));
         let change = |store: &mut Store| {
-            let changes = Changes::open(store, disk.clone(), path.to_path_buf(), threads)?;
+            let disk = claim.disk.clone();
+            let changes = Changes::open(store, claim, path.to_path_buf(), threads)?;
             store.allow_changes(changes, disk);
             Ok(())
         };
-        let options = Options { while_written: false, ..options };
         let file = File::with(place, Some(path.to_path_buf()), options, change);
         let file = file.map_err(|error| error.at(path.display()))?;
         let mut open = OPEN.lock();
@@ -156,6 +172,11 @@ impl File {
     /// Writes what is in memory to the file.
     pub fn flush(&self) -> Result<()> {
         if self.store.can_change() { self.store.change(|hand| hand.flush()) } else { Ok(()) }
+    }
+
+    /// Lets other programs read the file while this one changes it (SWMR).
+    pub fn share(&self) -> Result<()> {
+        self.store.change(|hand| hand.share())
     }
 
     /// Puts lists into its heap. Each is some bytes, for elements of so many of them. The answer has 16 bytes for each list,
@@ -590,17 +611,4 @@ impl Hand<'_> {
         }
         Ok(())
     }
-}
-
-/// The bytes of an empty file that has so many other ones in front of it. Its root knows the order of its links, or has them
-/// by name.
-fn empty(order: Order, before: u64) -> Vec<u8> {
-    const SUPERBLOCK: u64 = 48;
-    let info = Pen(vec![0, u8::from(order.links)]);
-    let info = if order.links { info.u64(0) } else { info }.all(&[NOWHERE; 2]).0;
-    let root = [(kind::LINK_INFO, info), (kind::GROUP_INFO, vec![0, 0]), (0, vec![0; 512])];
-    let root = if order.attributes { pen::object(&root) } else { pen::object_by_name(&root) };
-    let pen = Pen(b"\x89HDF\r\n\x1a\n\x02\x08\x08\0".to_vec());
-    let superblock = pen.all(&[before, NOWHERE, before + SUPERBLOCK + root.len() as u64, SUPERBLOCK]).check();
-    superblock.put(&root).0
 }

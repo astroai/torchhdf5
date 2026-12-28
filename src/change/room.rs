@@ -28,6 +28,8 @@ pub struct Rooms {
     next: u64,
     /// What comes in front of address 0. Pages count from there.
     base: u64,
+    /// Others may still read what is free now.
+    is_read: bool,
 }
 
 impl Rooms {
@@ -131,8 +133,26 @@ impl Rooms {
     /// The next step is done.
     pub fn done(&mut self) {
         for piece in std::mem::take(&mut self.left) {
-            self.free(piece);
+            if !self.is_read {
+                self.free(piece);
+            }
         }
+    }
+
+    /// From now on, what the file no longer refers to stays as it is.
+    pub fn stop_using_again(&mut self) {
+        self.is_read = true;
+        self.by_start.clear();
+        self.by_len.clear();
+    }
+
+    /// Nobody reads the file any more.
+    pub fn use_again(&mut self) {
+        self.is_read = false;
+    }
+
+    pub fn is_read(&self) -> bool {
+        self.is_read
     }
 
     /// Gives back what is free at the end of the file.

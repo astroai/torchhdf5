@@ -108,6 +108,9 @@ impl About {
             return damaged("a dataset has no shape or no type");
         };
         let mut space = Space::parse(&space, store.sizes)?;
+        if let Some(shape) = store.shape_of(address) {
+            space.shape = shape;
+        }
         let datatype = Datatype::parse(&datatype)?;
         space.check(datatype.size as u64)?;
         let columns = Column::of(&datatype)?;
@@ -151,11 +154,14 @@ impl About {
 
     /// Whether what somebody wants of an older version of this dataset is still there.
     pub(crate) fn has_all_of(&self, old: &About) -> bool {
-        let (shape, before) = (self.shape(), old.shape());
+        self.is_like(old) && self.shape().iter().zip(old.shape()).all(|(now, before)| now >= before)
+    }
+
+    /// Whether this can be the same dataset with another shape.
+    fn is_like(&self, old: &About) -> bool {
         self.datatype == old.datatype
             && self.space.is_null == old.space.is_null
-            && shape.len() == before.len()
-            && shape.iter().zip(before).all(|(now, before)| now >= before)
+            && self.shape().len() == old.shape().len()
     }
 
     pub fn shape(&self) -> &[u64] {
@@ -440,13 +446,17 @@ impl Dataset {
 
     /// The dataset as the file has it now, for whoever looks at the file. It may have become longer.
     pub(crate) fn now(&self) -> Result<Cow<'_, Dataset>> {
+        self.now_if(About::has_all_of)
+    }
+
+    fn now_if(&self, is_fine: impl FnOnce(&About, &About) -> bool) -> Result<Cow<'_, Dataset>> {
         if self.joined().is_some() || self.is_current() {
             return Ok(Cow::Borrowed(self));
         }
         let About { address, version, .. } = *self.about;
         let address = self.file.address_now(address, self.way.as_ref(), version)?;
         match self.file.at(address)? {
-            Object::Dataset(now) if now.about.has_all_of(&self.about) => {
+            Object::Dataset(now) if is_fine(&now.about, &self.about) => {
                 Ok(Cow::Owned(Dataset { way: self.way.clone(), ..now }))
             }
             _ => {
@@ -520,9 +530,9 @@ impl Dataset {
         })
     }
 
-    /// The same dataset as the file has it now, which can be longer.
+    /// The same dataset as the file has it now, which can be longer or shorter.
     pub fn refreshed(&self) -> Result<Dataset> {
-        self.file.store.look(|| Ok(self.now()?.into_owned()))
+        self.file.store.look(|| Ok(self.now_if(About::is_like)?.into_owned()))
     }
 
     pub fn attributes(&self) -> Attributes {

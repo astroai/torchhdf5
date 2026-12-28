@@ -35,8 +35,19 @@ torchhdf5 looks at the times of the file after each call. If somebody has writte
 again, until nobody writes, or until the same comes out for a while. If a program writes over the file without any
 pause, there is an error after two seconds.
 
-A file that only grows can be read all the time, and each call can end at a different row then. `while_written=True` is
-for files that a program with the HDF5 library is still writing (SWMR).
+A file that only grows can be read all the time, and each call can end at a different row then.
+
+While a program with the HDF5 library has a file open to write, parts of it are only in the memory of that program. So it
+is an error to open such a file, as in h5py. `while_written=True` opens it anyway. That is right if the program lets
+others read (SWMR), or if it writes nothing at the moment.
+
+How does one know? Whoever changes a file has a lock of the system on it, and some files also have a mark in them. If a
+program was killed, the mark stays. If you know that nobody has the file open, `h5.File(path, "r+", while_written=True)`
+takes it away. Some network file systems have no locks, or wait for them for ever. `locking=False` does without them, and
+so does the variable `HDF5_USE_FILE_LOCKING=FALSE`, which the HDF5 library knows too.
+
+A file that torchhdf5 changes is complete at any time, so `while_written=True` is always right for it. Programs with the
+HDF5 library can read it meanwhile after `file.share()`, see [Writing](writing.md#while-others-read-it).
 
 What is open sees the new numbers. A dataset keeps the shape that it had when it was opened, and `dataset.refresh()`
 gives it the new one. Its name counts: if a program puts another dataset in its place, that one is read, and it is an
@@ -63,4 +74,4 @@ step, so a program that is killed leaves the file as it was before the change or
   are written to the disk before the fork.
 - Files, groups, datasets and `Samples` can be pickled. The other process opens the file again, to read it.
 - A read uses all processors that the process may have, and one in a worker of a `DataLoader`. `threads=` changes that.
-- One program at a time can change a file.
+- One program at a time can change a file. Others can read it, if they use torchhdf5 or if the file is shared.

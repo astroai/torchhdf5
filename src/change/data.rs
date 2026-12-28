@@ -17,6 +17,7 @@ use crate::index::{self, Cells, Every, Wanted};
 use crate::layout::{Chunks, Index, Layout};
 use crate::object::kind;
 use crate::patch::{Grid, Leg, Patch};
+use crate::places::{self, Places};
 use crate::request::{Axis, Request};
 use crate::space::{Space, check_new};
 use crate::store::Store;
@@ -102,6 +103,10 @@ impl Form {
             is_number: matches!(&about.columns[..], [column] if matches!(column.item, Item::Number(_))),
             fill: about.fill().to_vec(),
         })
+    }
+
+    fn grid(&self) -> places::Grid<'_> {
+        places::Grid { chunk: &self.chunk, size: self.size, is_filtered: !self.pipeline.is_empty() }
     }
 
     fn empty(&self) -> Vec<u8> {
@@ -550,7 +555,8 @@ impl Hand<'_> {
     /// Writes everything that waits, for one dataset, or for all.
     pub fn settle(&mut self, dataset: Option<u64>) -> Result<()> {
         let all: Vec<u64> = self.state.trays.keys().copied().collect();
-        for address in all.into_iter().filter(|&address| dataset.is_none_or(|dataset| dataset == address)) {
+        let is_asked = |address: u64| dataset.is_none_or(|dataset| dataset == address);
+        for address in all.into_iter().filter(|&address| is_asked(address)) {
             let Some(mut tray) = self.state.trays.remove(&address) else { continue };
             let done = self.pack_waiting(&mut tray, u64::MAX).and_then(|()| self.tell(address, &mut tray));
             if done.is_err() {
@@ -558,7 +564,28 @@ impl Hand<'_> {
             }
             done?;
         }
+        // Those that got longer without new chunks.
+        for address in self.store.new_shapes().into_iter().filter(|&address| is_asked(address)) {
+            let mut draft = Draft::read(self.store, address)?;
+            self.set_new_shape(address, &mut draft)?;
+            self.put(draft)?;
+            self.store.keep_shape(address, None);
+        }
         Ok(())
+    }
+
+    /// Gives a dataset the shape that waits for it, and says whether there is one.
+    fn set_new_shape(&self, address: u64, draft: &mut Draft) -> Result<bool> {
+        let Some(shape) = self.store.shape_of(address) else { return Ok(false) };
+        draft.set_shape(&Space { shape, ..self.space_of(draft)? });
+        Ok(true)
+    }
+
+    fn space_of(&self, draft: &Draft) -> Result<Space> {
+        match draft.find(kind::DATASPACE) {
+            Some(line) => Space::parse(&draft.body(self.store, line)?, self.store.sizes),
+            None => damaged("a dataset has no shape"),
+        }
     }
 
     /// Writes an index that knows all chunks.
@@ -569,22 +596,41 @@ impl Hand<'_> {
         let form = &tray.form;
         let start = |cell: &Cell| cell.iter().zip(&form.chunk).map(|(i, chunk)| i * chunk).collect::<Vec<u64>>();
         let new: Vec<Entry> = tray.placed.iter().map(|(cell, place)| (start(cell), *place)).collect();
-        let draft = Draft::read(self.store, address)?;
+        let mut draft = Draft::read(self.store, address)?;
+        // The new shape and the new chunks come into the file in one step.
+        let is_longer = self.set_new_shape(address, &mut draft)?;
         let (space, chunks) = self.chunks_of(&draft, form.size)?;
-        match chunks.index {
-            Index::OldTree(root) => self.change_index(draft, form, Some(root), &new, vec![])?,
-            Index::Nothing => self.change_index(draft, form, None, &new, vec![])?,
+        let places = match chunks.index {
+            Index::NewTree(tree) if self.is_newer() => Places::open(self.store, tree, form.grid())?,
+            _ => None,
+        };
+        match (places, &chunks.index) {
+            (Some(places), _) => {
+                // Chunks behind the end of the dataset do no harm, so the shape can come after them.
+                places.change(self, &new)?;
+                if is_longer {
+                    self.put(draft)?;
+                }
+            }
+            (_, &Index::OldTree(root)) if !self.is_newer() => {
+                self.change_index(draft, form, Some(root), &new, vec![])?
+            }
+            (_, Index::Nothing) => self.change_index(draft, form, None, &new, vec![])?,
             _ => {
-                // Trees of the first kind can change, and all programs can read them.
+                // Trees can change, unlike some others.
                 let old = self.entries(&chunks, form, &space.shape)?;
                 let mut all: BTreeMap<Vec<u64>, Place> = old.into_iter().collect();
                 let gone = new.iter().filter_map(|(start, _)| all.get(start).map(|old| (old.address, old.len.into())));
-                let gone = gone.collect();
+                let mut gone = gone.collect();
+                self.list_index(&chunks, form, &mut gone)?;
                 all.extend(new);
                 self.change_index(draft, form, None, &all.into_iter().collect::<Vec<_>>(), gone)?;
             }
         }
         tray.placed.clear();
+        if is_longer {
+            self.store.keep_shape(address, None);
+        }
         Ok(())
     }
 
@@ -597,26 +643,58 @@ impl Hand<'_> {
         new: &[Entry],
         gone: Vec<(u64, u64)>,
     ) -> Result<()> {
-        let store = self.store;
-        let tree = Tree { store, half: self.state.halves.chunks, chunk: &form.chunk, element: form.size as u64 };
-        let rooms = &mut self.state.rooms;
-        let (root, mut change) = tree.change(root, new, &mut |bytes| rooms.take(bytes, UNIT))?;
-        change.finish(&tree, &mut |bytes, address| self.write_at(bytes, address))?;
-        draft.set(kind::LAYOUT, pen::chunked(root, &form.chunk, form.size));
+        let (message, change) = self.new_index(&form.grid(), root, new)?;
+        draft.set(kind::LAYOUT, message);
         change.left.iter().chain(&gone).for_each(|&(address, bytes)| self.leave(address, bytes));
         self.put(draft)?;
         change.neighbours.iter().try_for_each(|(at, address)| self.write_here(&address.to_le_bytes(), *at))
     }
 
+    /// Writes an index for a new dataset. The answer is the message about it.
+    pub fn index_of(&mut self, grid: &places::Grid<'_>, chunks: &[Entry]) -> Result<Vec<u8>> {
+        Ok(self.new_index(grid, None, chunks)?.0)
+    }
+
+    fn new_index(
+        &mut self,
+        grid: &places::Grid<'_>,
+        root: Option<u64>,
+        new: &[Entry],
+    ) -> Result<(Vec<u8>, super::index::Change)> {
+        if self.is_newer() {
+            return Ok((grid.write(self, new.iter().cloned())?, super::index::Change::default()));
+        }
+        let half = self.state.halves.chunks;
+        let tree = Tree { store: self.store, half, chunk: grid.chunk, element: grid.size as u64 };
+        let rooms = &mut self.state.rooms;
+        let (root, mut change) = tree.change(root, new, &mut |bytes| rooms.take(bytes, UNIT))?;
+        change.finish(&tree, &mut |bytes, address| self.write_at(bytes, address))?;
+        Ok((pen::chunked(root, grid.chunk, grid.size), change))
+    }
+
+    /// Which parts of the file the index of a dataset has, if it is a tree as we write it.
+    fn list_index(&self, chunks: &Chunks, form: &Form, gone: &mut Vec<(u64, u64)>) -> Result<()> {
+        match chunks.index {
+            Index::OldTree(root) => {
+                let half = self.state.halves.chunks;
+                let tree = Tree { store: self.store, half, chunk: &form.chunk, element: form.size as u64 };
+                tree.nodes(root, None, gone)?;
+            }
+            Index::NewTree(tree) => {
+                if let Some(places) = Places::open(self.store, tree, form.grid())? {
+                    gone.extend(places.parts(self.store, false)?);
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
     /// The shape of a dataset, and what it says about its chunks.
     fn chunks_of(&self, draft: &Draft, size: usize) -> Result<(Space, Chunks)> {
-        let sizes = self.store.sizes;
-        let space = match draft.find(kind::DATASPACE) {
-            Some(line) => Space::parse(&draft.body(self.store, line)?, sizes)?,
-            None => return damaged("a dataset has no shape"),
-        };
+        let space = self.space_of(draft)?;
         let layout = match draft.find(kind::LAYOUT) {
-            Some(line) => Layout::parse(&line.data, sizes, &space, size as u64)?,
+            Some(line) => Layout::parse(&line.data, self.store.sizes, &space, size as u64)?,
             None => return damaged("a dataset has no layout"),
         };
         match layout {
@@ -652,15 +730,16 @@ impl Hand<'_> {
             return Ok(());
         }
         check_new(shape, about.datatype.size as u64)?;
-        let is_shorter = shape.iter().zip(&old).any(|(new, old)| new < old);
-        if is_shorter {
-            self.settle(Some(about.address))?;
-            draft = Draft::read(self.store, about.address)?;
+        if shape.iter().zip(&old).all(|(new, old)| new >= old) {
+            self.store.keep_shape(about.address, Some(shape));
+            return Ok(());
         }
+        self.settle(Some(about.address))?;
+        draft = Draft::read(self.store, about.address)?;
         space.shape = shape.to_vec();
         draft.set_shape(&space);
         self.put(draft)?;
-        if is_shorter { self.cut(about, &old, shape) } else { Ok(()) }
+        self.cut(about, &old, shape)
     }
 
     /// Takes the chunks out of a dataset that are outside of its new shape, and the elements of others that are.
@@ -682,15 +761,7 @@ impl Hand<'_> {
             kept.push((start, place));
         }
         if !gone.is_empty() {
-            if let Index::OldTree(root) = chunks.index {
-                let tree = Tree {
-                    store: self.store,
-                    half: self.state.halves.chunks,
-                    chunk: &form.chunk,
-                    element: form.size as u64,
-                };
-                tree.nodes(root, None, &mut gone)?;
-            }
+            self.list_index(&chunks, &form, &mut gone)?;
             self.change_index(draft, &form, None, &kept, gone)?;
         }
         let mut tray = Tray { form: form.clone(), waiting: BTreeMap::new(), placed: BTreeMap::new() };
@@ -746,6 +817,7 @@ impl Hand<'_> {
             }
             return Ok(());
         }
+        self.store.keep_shape(address, None);
         let Ok((_, chunks)) = self.chunks_of(draft, size) else { return Ok(()) };
         if let Index::OldTree(root) = chunks.index {
             let tree =
@@ -754,6 +826,12 @@ impl Hand<'_> {
             tree.nodes(root, None, &mut gone)?;
             gone.extend(tree.entries(root)?.iter().map(|(_, place)| (place.address, place.len.into())));
             gone.into_iter().for_each(|(address, bytes)| self.leave(address, bytes));
+        }
+        let grid = places::Grid { chunk: &chunks.shape, size, is_filtered: draft.find(kind::FILTERS).is_some() };
+        if let Index::NewTree(tree) = chunks.index
+            && let Some(places) = Places::open(self.store, tree, grid)?
+        {
+            places.parts(self.store, true)?.into_iter().for_each(|(address, bytes)| self.leave(address, bytes));
         }
         Ok(())
     }

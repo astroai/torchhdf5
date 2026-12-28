@@ -129,7 +129,7 @@ impl New {
 
     /// Writes what is left, and says what its header has to say.
     pub fn messages(self, out: &mut dyn Out, threads: Option<usize>) -> Result<Vec<(u16, Vec<u8>)>> {
-        let Self { kind, datatype, shape, most, fill, fill_time, storage, is_broken } = self;
+        let Self { kind, shape, most, fill, fill_time, storage, is_broken, .. } = self;
         if is_broken {
             return Err(Error::File("a dataset is not complete, because of an earlier error".into()));
         }
@@ -147,8 +147,7 @@ impl New {
             Storage::Chunked(chunks) => {
                 messages.push((kind::FILL, pen::fill(fill.as_deref(), fill_time, true)));
                 let filters = chunks.filters();
-                let (index, shape) = chunks.finish(out, threads)?;
-                messages.push((kind::LAYOUT, pen::chunked(index, &shape, datatype.size)));
+                messages.push((kind::LAYOUT, chunks.finish(out, threads)?));
                 messages.extend(filters.map(|filters| (kind::FILTERS, filters)));
             }
         }

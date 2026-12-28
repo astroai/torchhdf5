@@ -452,6 +452,9 @@ def is_known(now, before, after):
     if isinstance(now["values"], list):
         return True
     values = [now["values"], *(old["values"] for old in known)]
+    if "from nowhere" in values:
+        # What a virtual dataset shows moves in the same step.
+        return True
     size = np.dtype(np.uint8), int(np.prod(now["shape"], dtype=int))
     if not size[1]:
         return True

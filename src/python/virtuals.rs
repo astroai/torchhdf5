@@ -111,7 +111,9 @@ impl PySource {
 impl PySource {
     fn of(dataset: &Bound<'_, PyDataset>) -> PyResult<Self> {
         let this = dataset.get();
-        let (Some(path), Some(name), now) = (this.home.file.path(), this.way.name(), this.now()) else {
+        let (Some(path), Some(name), now) =
+            (this.way.file(&this.home).path(), this.way.name(dataset.py())?, this.now())
+        else {
             let text = "a part of a virtual dataset has to be a dataset with a name, in a file that has a path";
             return Err(PyValueError::new_err(text));
         };

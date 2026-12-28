@@ -99,6 +99,11 @@ class HLObject:
 
         return AttributeManager(self)
 
+    @property
+    def _place(self):
+        """The number of the file and the address. A file that is open several times is still the same."""
+        return self._home.number, self._native.ref.address
+
     def __bool__(self):
         return self._home.is_open
 
@@ -107,10 +112,10 @@ class HLObject:
             return NotImplemented
         if not self._home.is_open or not other._home.is_open:
             return self is other
-        return self._home.native is other._home.native and self._native.ref == other._native.ref
+        return self._place == other._place
 
     def __hash__(self):
-        return hash(self._native.ref)
+        return hash(self._place)
 
     def __getnewargs__(self):
         raise TypeError("h5py objects cannot be pickled")

@@ -6,11 +6,12 @@ use bolide_base::pool;
 use torchhdf5_codecs::Buffer;
 
 use super::out::Out;
-use super::pen::Type;
+use super::pen::{self, Type};
 use super::tree::{self, Place};
 use crate::datatype::Datatype;
 use crate::error::{Result, argument};
 use crate::filters::{Desk, Filter, Packed, Pipeline, id, scaleoffset};
+use crate::places::Grid;
 use crate::virtuals::new::VirtualSource;
 
 /// How the chunks become smaller.
@@ -244,14 +245,20 @@ impl Chunks {
         Ok(())
     }
 
-    /// Writes what is left and the index. The answer is where that is, and the shape of the chunks.
-    pub fn finish(mut self, out: &mut dyn Out, threads: Option<usize>) -> Result<(u64, Vec<u64>)> {
+    /// Writes what is left and the index. The answer is the message about where the chunks are.
+    pub fn finish(mut self, out: &mut dyn Out, threads: Option<usize>) -> Result<Vec<u8>> {
         let rest = std::mem::take(&mut self.waiting);
         self.pack(out, &rest, threads)?;
         let mut grid = vec![0];
         grid.extend(self.rest.iter().zip(&self.shape[1..]).map(|(length, chunk)| length.div_ceil(*chunk)));
-        let index = tree::chunks(out, &self.places, &grid_of(self.places.len() as u64, grid), &self.shape, self.size)?;
-        Ok((index, self.shape))
+        let (grid, size) = (grid_of(self.places.len() as u64, grid), self.size as usize);
+        if out.is_newer() {
+            let own = Grid { chunk: &self.shape, size, is_filtered: !self.pipeline.is_empty() };
+            let chunks = (0..).zip(&self.places).map(|(i, place)| (tree::start_of(i, &grid, &self.shape), *place));
+            return own.write(out, chunks);
+        }
+        let index = tree::chunks(out, &self.places, &grid, &self.shape, self.size)?;
+        Ok(pen::chunked(index, &self.shape, size))
     }
 
     /// Packs and writes rows. All but the last ones of the dataset fill their chunks.

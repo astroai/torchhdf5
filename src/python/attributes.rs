@@ -143,7 +143,7 @@ impl Reference {
     /// The object to which it leads.
     pub fn open(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let object = py.detach(|| self.file.at(self.file.address_now(self.address(), None, self.version)?))?;
-        wrap(py, self.home.clone(), object, Way::Address(self.address()))
+        wrap(py, self.home.clone(), object, Way::at(&self.file, self.address()))
     }
 
     /// Where the object is in the file.

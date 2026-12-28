@@ -211,7 +211,7 @@ while True:
 @pytest.mark.parametrize("is_swmr", [False, True])
 def test_a_file_that_grows_all_the_time(tmp_path, is_swmr, stays_open):
     path = tmp_path / "file.h5"
-    options = {"while_written": is_swmr}
+    options = {"while_written": True}
     command = [sys.executable, "-I", "-c", GROWS, str(path), str(is_swmr)]
     with subprocess.Popen(command, stdout=subprocess.PIPE) as writer:
         try:

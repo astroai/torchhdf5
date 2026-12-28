@@ -15,7 +15,7 @@ impl PyGroup {
     /// The path of the group, or None if no name leads to it.
     #[getter]
     fn name(&self, py: Python<'_>) -> PyResult<Option<String>> {
-        self.way.name_in(py, &self.group.file)
+        Ok(self.way.name(py)?.map(Cow::into_owned))
     }
 
     /// What is noted about the group, like a dict. See `Attributes`.
@@ -27,7 +27,7 @@ impl PyGroup {
     /// The file that it is in.
     #[getter]
     fn file(&self, py: Python<'_>) -> PyResult<Py<PyFile>> {
-        self.home.open(py)
+        self.home.open(py, &self.way)
     }
 
     /// The group that it is in. For the first group of a file, that is this one itself.
@@ -57,7 +57,7 @@ impl PyGroup {
         let item = |(name, object): (String, Option<Object>)| {
             // A link can lead nowhere.
             let Some(object) = object else { return Ok((name, py.None())) };
-            let object = wrap(py, self.home.clone(), object, self.way.join(&name))?;
+            let object = wrap(py, self.home.clone(), object, self.join(&name))?;
             Ok((name, object))
         };
         py.detach(|| self.group.entries())?.into_iter().map(item).collect()
@@ -122,7 +122,7 @@ impl PyGroup {
     /// Does what `visit` does, for a function that also gets the group or the dataset itself.
     fn visititems<'py>(&self, py: Python<'py>, work: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
         for (path, object) in self.in_order(py)? {
-            let way = self.way.join(&path);
+            let way = self.join(&path);
             let answer = work.call1((path, wrap(py, self.home.clone(), object, way)?))?;
             if !answer.is_none() {
                 return Ok(Some(answer));
@@ -164,7 +164,7 @@ impl PyGroup {
         found
             .into_iter()
             .map(|(path, object)| {
-                let (way, object) = (self.way.join(&path), self.group.named(&path, object));
+                let (way, object) = (self.join(&path), self.group.named(&path, object));
                 Ok((path, wrap(py, self.home.clone(), object, way)?))
             })
             .collect()
@@ -447,14 +447,14 @@ impl PyGroup {
         let path = source.extract::<String>().ok();
         let (object, own) = if let Ok(dataset) = source.cast::<PyDataset>() {
             let dataset = dataset.get();
-            (Some(Object::Dataset(dataset.now())), dataset.way.name())
+            (Some(Object::Dataset(dataset.now())), dataset.way.name(py)?)
         } else if let Ok(group) = source.cast::<PyGroup>() {
             let group = group.get();
-            (Some(Object::Group(group.group.clone())), group.way.name())
+            (Some(Object::Group(group.group.clone())), group.way.name(py)?)
         } else {
-            (None, path.as_deref())
+            (None, path.as_deref().map(Cow::from))
         };
-        let own = own.and_then(|own| own.trim_end_matches('/').rsplit('/').next());
+        let own = own.as_ref().and_then(|own| own.trim_end_matches('/').rsplit('/').next());
         let (group, name) = match dest.cast::<PyGroup>() {
             Ok(group) => match name.or(own).filter(|name| !name.is_empty()) {
                 Some(name) => (group.get().group.clone(), name.to_string()),
@@ -491,7 +491,7 @@ impl PyGroup {
         let file = this.home.file.path().map_or("in memory".into(), |path| path.display().to_string());
         let class = slf.get_type().name()?;
         let count = this.__len__(slf.py())?;
-        Ok(match this.way.name() {
+        Ok(match this.way.name(slf.py())?.as_deref() {
             Some("/") => format!("<{class} {file}: {count} names>"),
             name => format!("<{class} {}: {count} names>", name.unwrap_or("without a name")),
         })
@@ -499,6 +499,11 @@ impl PyGroup {
 }
 
 impl PyGroup {
+    /// The way to what has this path in the group.
+    fn join(&self, path: &str) -> Way {
+        self.way.join(&self.home, &self.group.file, path)
+    }
+
     fn make(
         &self,
         py: Python<'_>,
@@ -604,7 +609,7 @@ impl PyGroup {
 
     fn find<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
         let object = py.detach(|| self.group.get(path))?;
-        object.map(|object| Ok(wrap(py, self.home.clone(), object, self.way.join(path))?.into_bound(py))).transpose()
+        object.map(|object| Ok(wrap(py, self.home.clone(), object, self.join(path))?.into_bound(py))).transpose()
     }
 
     /// The link with this path. The names in front of the last one lead to its group.

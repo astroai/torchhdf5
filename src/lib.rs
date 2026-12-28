@@ -22,8 +22,10 @@ mod link;
 mod look;
 mod names;
 mod near;
+mod nodes;
 mod object;
 mod patch;
+mod places;
 #[cfg(feature = "python")]
 pub mod python;
 mod raw;

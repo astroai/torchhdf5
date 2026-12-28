@@ -7,7 +7,7 @@ use std::ops::{Deref, Range};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 
-use bolide_base::lock::{self, Lock};
+use bolide_base::lock::{self, Lock, Locked};
 use bolide_base::slow::{Timed, Together, is_slow, is_very_slow};
 use bolide_base::steady::{self, version_at_rest};
 use bolide_base::{Source, Version};
@@ -231,6 +231,9 @@ struct Ours {
     changes: Lock<Changes>,
     /// Objects that are no more, and in which version of the file they went away. Others can be at the same address.
     gone: Lock<HashMap<u64, u64>>,
+    /// The shapes of datasets that got longer, by their address. The file gets them together with the new elements, so
+    /// that nobody finds a dataset that is longer than what is in it.
+    shapes: Lock<HashMap<u64, Vec<u64>>>,
 }
 
 /// Before the superblock is read.
@@ -243,7 +246,7 @@ impl Default for Head {
 /// What a look at a file needs of that which may still wait in the memory of whoever changes it.
 #[derive(Clone, Copy)]
 pub enum Needs {
-    /// Groups, attributes and shapes never wait.
+    /// Groups and attributes never wait, and the shapes that do are known, see [`Store::shape_of`].
     Structures,
     /// The elements of the dataset at this address.
     Elements(u64),
@@ -257,7 +260,7 @@ pub struct Store {
     /// Whether it is on a device of this machine. That can be late as well when it has much to do, but there each byte that
     /// nobody needs makes it later, while a network takes as long for a megabyte as for a few bytes.
     is_near: bool,
-    /// This grows with the file.
+    /// How long the file is.
     size: AtomicU64,
     base: u64,
     pub sizes: Sizes,
@@ -478,7 +481,7 @@ impl Store {
         }
         // Whoever reads next should not see half of what somebody writes now.
         *seen = version_at_rest(disk);
-        self.size.fetch_max(seen.or(now).map_or(0, |now| now.size), SeqCst);
+        self.measure(disk, &seen);
         // Whoever read something before the first of these does not keep it, and whoever got something out of memory
         // before the second one reads it again.
         self.changes.fetch_add(1, SeqCst);
@@ -489,6 +492,14 @@ impl Store {
         drop(seen);
         drop((blocks, structures, chunks));
         false
+    }
+
+    /// Finds out how long the file is now. Another program can have made it longer or shorter. Only one thread at a time does
+    /// this, with what it has `seen`, so that the last one has the last word.
+    fn measure(&self, disk: &fs::File, _seen: &Locked<'_, Option<Version>>) {
+        if let Ok(about) = disk.metadata() {
+            self.size.store(about.len(), SeqCst);
+        }
     }
 
     /// Whether every change from now on will be seen.
@@ -560,7 +571,12 @@ impl Store {
     pub fn allow_changes(&mut self, changes: Changes, disk: Arc<fs::File>) {
         self.is_near = has_device(&disk);
         self.disk = Some(disk);
-        let ours = Ours { process: lock::process(), changes: Lock::new(changes), gone: Lock::default() };
+        let ours = Ours {
+            process: lock::process(),
+            changes: Lock::new(changes),
+            gone: Lock::default(),
+            shapes: Lock::default(),
+        };
         self.changes_of_ours = Some(ours);
     }
 
@@ -578,6 +594,28 @@ impl Store {
         if let Some(ours) = self.ours() {
             ours.gone.lock().insert(address, self.version());
         }
+    }
+
+    /// The shape of the dataset at this address, if the file does not have it yet.
+    pub fn shape_of(&self, dataset: u64) -> Option<Vec<u64>> {
+        self.ours()?.shapes.lock().get(&dataset).cloned()
+    }
+
+    /// The datasets with such a shape.
+    pub fn new_shapes(&self) -> Vec<u64> {
+        self.ours().map_or_else(Vec::new, |ours| ours.shapes.lock().keys().copied().collect())
+    }
+
+    /// Keeps the new shape of a dataset for the file, or says that the file has it.
+    pub fn keep_shape(&self, dataset: u64, shape: Option<&[u64]>) {
+        let Some(ours) = self.ours() else { return };
+        let mut shapes = ours.shapes.lock();
+        match shape {
+            Some(shape) => _ = shapes.insert(dataset, shape.to_vec()),
+            None => _ = shapes.remove(&dataset),
+        }
+        drop(shapes);
+        self.forget();
     }
 
     /// How many bytes are in front of the file itself. Its addresses begin behind them.
@@ -798,9 +836,9 @@ impl Store {
     /// Whether the file has so many bytes by now. Another program can have made it longer.
     fn has(&self, end: u64) -> bool {
         if end > self.size()
-            && let Some(Ok(about)) = self.disk_of_others().map(|disk| disk.metadata())
+            && let Some(disk) = self.disk_of_others()
         {
-            self.size.fetch_max(about.len(), SeqCst);
+            self.measure(disk, &self.seen.lock());
         }
         end <= self.size()
     }

@@ -23,7 +23,7 @@ impl PyDataset {
     /// The path of the dataset, or None if no name leads to it.
     #[getter]
     fn name(&self, py: Python<'_>) -> PyResult<Option<String>> {
-        self.way.name_in(py, &self.dataset.file)
+        Ok(self.way.name(py)?.map(Cow::into_owned))
     }
 
     /// What is noted about the dataset, like a dict. See `Attributes`.
@@ -51,7 +51,7 @@ impl PyDataset {
     /// The file that it is in.
     #[getter]
     fn file(&self, py: Python<'_>) -> PyResult<Py<PyFile>> {
-        self.home.open(py)
+        self.home.open(py, &self.way)
     }
 
     /// The group that it is in.
@@ -497,8 +497,8 @@ impl PyDataset {
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let name = match (self.way.name(), self.parts()) {
-            (Some(name), _) => name.to_string(),
+        let name = match (self.way.name(py)?, self.parts()) {
+            (Some(name), _) => name.into_owned(),
             (None, Some(parts)) => format!("of {} parts", parts.len()),
             (None, None) => "without a name".into(),
         };

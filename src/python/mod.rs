@@ -21,6 +21,7 @@ mod virtuals;
 mod windows;
 mod writer;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ops::Range;
@@ -98,6 +99,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(raw::_to_heap, module)?)?;
     module.add_function(wrap_pyfunction!(raw::_region, module)?)?;
     module.add_function(wrap_pyfunction!(raw::_forget_name, module)?)?;
+    module.add_function(wrap_pyfunction!(raw::_keep_unchanged, module)?)?;
     module.add_function(wrap_pyfunction!(raw::_have_order, module)?)?;
     module.add_function(wrap_pyfunction!(raw::_elsewhere, module)?)?;
     module.add_function(wrap_pyfunction!(raw::_name_type, module)?)?;
@@ -134,33 +136,86 @@ pub struct Home {
 /// How to come to an object again.
 #[derive(Clone)]
 pub enum Way {
+    /// The path from the first group of the file that was opened. It can lead through links to other files.
     Name(String),
-    Address(u64),
+    Trail(Arc<Trail>),
     /// The datasets or the paths of which `join` has made it, and the name of the dataset in these files.
     Joined(Arc<(Vec<Py<PyAny>>, Option<String>)>),
 }
 
+/// The way from an object to which a reference has led, or from the first group of another file, to which a link has led.
+pub struct Trail {
+    file: Arc<File>,
+    /// Where the object is. None stands for the first group of the file.
+    start: Option<u64>,
+    /// The path from there. It is empty for the object itself.
+    path: String,
+}
+
+impl Trail {
+    fn name(&self) -> crate::Result<Option<String>> {
+        let Some(address) = self.start else { return Ok(Some(self.path.clone())) };
+        let start = self.file.name_of(address)?;
+        Ok(start.map(|start| if self.path.is_empty() { start } else { joined(&start, &self.path) }))
+    }
+
+    fn open(&self) -> crate::Result<Option<Object>> {
+        match self.start {
+            None => self.file.root().get(&self.path),
+            Some(address) => match (self.file.at(address)?, &*self.path) {
+                (object, "") => Ok(Some(object)),
+                (Object::Group(group), path) => group.get(path),
+                _ => Ok(None),
+            },
+        }
+    }
+}
+
+fn joined(start: &str, path: &str) -> String {
+    format!("{}/{}", start.trim_end_matches('/'), path.trim_end_matches('/'))
+}
+
 impl Way {
-    fn name(&self) -> Option<&str> {
+    /// The way to an object of this file by its address.
+    pub fn at(file: &Arc<File>, address: u64) -> Self {
+        Way::Trail(Arc::new(Trail { file: file.clone(), start: Some(address), path: String::new() }))
+    }
+
+    /// The way from the first group of this file, if `home` is what was opened.
+    fn from_root(home: &Home, file: &Arc<File>, path: &str) -> Self {
+        if Arc::ptr_eq(file, &home.file) {
+            return Way::Name(path.into());
+        }
+        Way::Trail(Arc::new(Trail { file: file.clone(), start: None, path: path.into() }))
+    }
+
+    /// The path of the object. For something to which a reference has led, the file says which one it has.
+    fn name(&self, py: Python<'_>) -> PyResult<Option<Cow<'_, str>>> {
+        Ok(match self {
+            Way::Name(name) => Some(name.into()),
+            Way::Trail(trail) => py.detach(|| trail.name())?.map(Cow::Owned),
+            Way::Joined(_) => None,
+        })
+    }
+
+    /// The file where the path starts.
+    fn file<'a>(&'a self, home: &'a Home) -> &'a Arc<File> {
         match self {
-            Way::Name(name) => Some(name),
-            Way::Address(_) | Way::Joined(_) => None,
+            Way::Trail(trail) => &trail.file,
+            _ => &home.file,
         }
     }
 
-    /// The same, but for something to which a reference has led, the file says which name it has.
-    fn name_in(&self, py: Python<'_>, file: &Arc<File>) -> PyResult<Option<String>> {
+    /// The way to what has this path in a group of this file, to which this way leads.
+    fn join(&self, home: &Home, file: &Arc<File>, path: &str) -> Self {
         match self {
-            Way::Address(address) => Ok(py.detach(|| file.name_of(*address))?),
-            _ => Ok(self.name().map(str::to_string)),
-        }
-    }
-
-    fn join(&self, path: &str) -> Way {
-        match self {
-            _ if path.starts_with('/') => Way::Name(path.into()),
-            Way::Name(name) => Way::Name(format!("{}/{}", name.trim_end_matches('/'), path.trim_end_matches('/'))),
-            Way::Address(_) | Way::Joined(_) => self.clone(),
+            _ if path.starts_with('/') => Self::from_root(home, file, path),
+            Way::Name(name) => Way::Name(joined(name, path)),
+            Way::Trail(trail) => {
+                let path = if trail.path.is_empty() { path.into() } else { joined(&trail.path, path) };
+                Way::Trail(Arc::new(Trail { file: trail.file.clone(), start: trail.start, path }))
+            }
+            Way::Joined(_) => self.clone(),
         }
     }
 }
@@ -350,40 +405,37 @@ fn print_of(made: &Bound<'_, PyAny>) -> Option<u64> {
 }
 
 /// How a file was opened, for another process.
-type Choices = (bool, u8, bool, bool);
+type Choices = (bool, u8, bool, bool, bool);
+/// What `_open` gets of a way: the address where it starts, if that is not the first group, and the path from there.
+type Steps = (Option<u64>, String);
 /// The library and the device of its tensors.
 type Aim<'py> = (Library, Option<Bound<'py, PyAny>>);
 
 fn choices(options: &Options) -> Choices {
-    let &Options { cache, others, fill_missing, while_written } = options;
-    (cache, others as u8, fill_missing, while_written)
+    let &Options { cache, others, fill_missing, while_written, locks } = options;
+    (cache, others as u8, fill_missing, while_written, locks)
 }
 
-fn options_of((cache, others, fill_missing, while_written): Choices) -> Options {
+fn options_of((cache, others, fill_missing, while_written, locks): Choices) -> Options {
     let others = [Others::Never, Others::Folder, Others::Anywhere][usize::from(others.min(2))];
-    Options { cache, others, fill_missing, while_written }
+    Options { cache, others, fill_missing, while_written, locks }
 }
 
 /// Opens an object of a file again.
 #[pyfunction]
-fn _open(source: Bound<'_, PyAny>, aim: Aim<'_>, options: Choices, way: Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+fn _open(source: Bound<'_, PyAny>, aim: Aim<'_>, options: Choices, way: Steps) -> PyResult<Py<PyAny>> {
     let py = source.py();
     let goal = Goal::new(aim.0, aim.1)?;
     let options = options_of(options);
     let file = open_file(&source, &options)?;
     let home = Arc::new(Home { source: source.unbind(), goal, options, file });
-    let (object, way) = match way.extract::<u64>() {
-        Ok(address) => (py.detach(|| home.file.at(address))?, Way::Address(address)),
-        Err(_) => {
-            let name: String = way.extract()?;
-            let object = py.detach(|| home.file.root().get(&name))?;
-            (object.ok_or_else(|| PyKeyError::new_err(name.clone()))?, Way::Name(name))
-        }
-    };
-    if way.name() == Some("/") {
-        let group = PyGroup { group: home.file.root(), home, way };
-        return Ok(Py::new(py, PyFile::of(group))?.into_any());
+    let (start, path) = way;
+    if start.is_none() && path == "/" {
+        return Ok(home.open(py, &Way::Name("/".into()))?.into_any());
     }
+    let trail = Trail { file: home.file.clone(), start, path };
+    let object = py.detach(|| trail.open())?.ok_or_else(|| PyKeyError::new_err(trail.path.clone()))?;
+    let way = if start.is_none() { Way::Name(trail.path) } else { Way::Trail(Arc::new(trail)) };
     wrap(py, home, object, way)
 }
 
@@ -398,42 +450,50 @@ type Reopen<'py> = (Bound<'py, PyAny>, Bound<'py, PyTuple>);
 fn reduce<'py>(py: Python<'py>, home: &Home, file: &Arc<File>, way: &Way) -> PyResult<Reopen<'py>> {
     let aim = home.goal.names(py)?;
     let module = py.import("torchhdf5._native")?;
-    let choices = choices(&home.options);
+    let mut choices = choices(&home.options);
+    // If this process changes the file, it still does so while the other one reads it.
+    choices.3 |= file.can_change();
     py.detach(|| file.flush())?;
-    let way = match way {
+    let steps: Steps = match way {
         Way::Joined(sources) => {
             let (sources, name) = &**sources;
             let sources: Vec<_> = sources.iter().map(|source| source.clone_ref(py)).collect();
             return Ok((module.getattr("_join")?, (sources, name, aim, choices).into_pyobject(py)?));
         }
-        Way::Name(name) => name.into_pyobject(py)?.into_any().unbind(),
-        Way::Address(address) if Arc::ptr_eq(file, &home.file) => address.into_pyobject(py)?.into_any().unbind(),
-        Way::Address(_) => return Err(PyTypeError::new_err("only what a name leads to can go to another process")),
+        Way::Name(name) => (None, name.clone()),
+        Way::Trail(trail) => (trail.start, trail.path.clone()),
     };
-    Ok((module.getattr("_open")?, (home.source.clone_ref(py), aim, choices, way).into_pyobject(py)?))
+    // The other process can be in another folder.
+    let own = way.file(home);
+    let source = match own.whole_path() {
+        Some(path) => path.into_pyobject(py)?.into_any().unbind(),
+        None if Arc::ptr_eq(own, &home.file) => home.source.clone_ref(py),
+        None => return Err(PyTypeError::new_err("only what is in a file with a path can go to another process")),
+    };
+    Ok((module.getattr("_open")?, (source, aim, choices, steps).into_pyobject(py)?))
 }
 
 impl Home {
-    /// The file itself.
-    fn open(self: &Arc<Self>, py: Python<'_>) -> PyResult<Py<PyFile>> {
-        let group = PyGroup { home: self.clone(), group: self.file.root(), way: Way::Name("/".into()) };
+    /// The file to which a way leads. It is another one behind a link to another file.
+    fn open(self: &Arc<Self>, py: Python<'_>, way: &Way) -> PyResult<Py<PyFile>> {
+        let file = way.file(self);
+        let group = PyGroup { home: self.clone(), group: file.root(), way: Way::from_root(self, file, "/") };
         Py::new(py, PyFile::of(group))
     }
 }
 
 /// The group of what a name has led to.
 fn parent(py: Python<'_>, home: &Arc<Home>, way: &Way) -> PyResult<Py<PyAny>> {
-    let Some(name) = way.name_in(py, &home.file)? else {
+    let Some(name) = way.name(py)? else {
         return Err(PyValueError::new_err("only what a name leads to is in a group"));
     };
-    match name.trim_end_matches('/').rsplit_once('/') {
-        None | Some(("", _)) => Ok(home.open(py)?.into_any()),
-        Some((path, _)) => {
-            let object = py.detach(|| home.file.root().get(path))?;
-            let object = object.ok_or_else(|| PyKeyError::new_err(path.to_string()))?;
-            wrap(py, home.clone(), object, Way::Name(path.into()))
-        }
-    }
+    let file = way.file(home);
+    let path = match name.trim_end_matches('/').rsplit_once('/') {
+        None | Some(("", _)) => return Ok(home.open(py, way)?.into_any()),
+        Some((path, _)) => path,
+    };
+    let object = py.detach(|| file.root().get(path))?.ok_or_else(|| PyKeyError::new_err(path.to_string()))?;
+    wrap(py, home.clone(), object, Way::from_root(home, file, path))
 }
 
 /// The same dataset with another type of its tensors, in another process.

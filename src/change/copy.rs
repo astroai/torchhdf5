@@ -6,7 +6,7 @@ use std::sync::Arc;
 use super::Hand;
 use super::data::{entries, load};
 use super::header::{Draft, Line};
-use super::index::{Entry, Tree};
+use super::index::Entry;
 use crate::attribute::{self, Pieces};
 use crate::cursor::text;
 use crate::datatype::{Class, Datatype};
@@ -18,6 +18,7 @@ use crate::index;
 use crate::layout::{Chunks, Layout};
 use crate::link::{self, Target};
 use crate::object::{Header, kind};
+use crate::places::Grid;
 use crate::space::Space;
 use crate::store::Store;
 use crate::virtuals;
@@ -25,7 +26,7 @@ use crate::write::dataset::unit;
 use crate::write::elements::heap;
 use crate::write::out::Out;
 use crate::write::pen;
-use crate::write::tree::{Place, UNIT};
+use crate::write::tree::Place;
 
 /// So many bytes are copied at once.
 const BAND: usize = 8 << 20;
@@ -299,7 +300,7 @@ impl<'a> Copier<'a> {
         if !self.is_same && has_references(&datatype) {
             let empty = match self.layout(header, &datatype)?.1 {
                 Layout::Compact(bytes) => pen::compact(&vec![0; bytes.len()]),
-                Layout::Chunked(chunks) => pen::chunked(pen::NOWHERE, &chunks.shape, datatype.size),
+                Layout::Chunked(chunks) => hand.index_of(&self.grid(header, &chunks, &datatype), &[])?,
                 _ => pen::flat(pen::NOWHERE, 0),
             };
             lines.push(Line::new(kind::LAYOUT, empty));
@@ -317,6 +318,10 @@ impl<'a> Copier<'a> {
         let layout = Layout::parse(layout_of(header)?, store.sizes, &space, datatype.size as u64)?;
         space.check(datatype.size as u64)?;
         Ok((space, layout))
+    }
+
+    fn grid<'c>(&self, header: &Header, chunks: &'c Chunks, datatype: &Datatype) -> Grid<'c> {
+        Grid { chunk: &chunks.shape, size: datatype.size, is_filtered: header.find(kind::FILTERS).is_some() }
     }
 
     /// Copies the elements of a dataset. The answer is the message about where they are.
@@ -345,16 +350,7 @@ impl<'a> Copier<'a> {
             }
             Layout::Chunked(chunks) => {
                 let new = self.chunks(hand, header, datatype, &space, &chunks)?;
-                if new.is_empty() {
-                    return Ok(pen::chunked(pen::NOWHERE, &chunks.shape, datatype.size));
-                }
-                let halves = hand.state.halves.chunks;
-                let tree =
-                    Tree { store: hand.store, half: halves, chunk: &chunks.shape, element: datatype.size as u64 };
-                let rooms = &mut hand.state.rooms;
-                let (root, mut change) = tree.change(None, &new, &mut |bytes| rooms.take(bytes, UNIT))?;
-                change.finish(&tree, &mut |bytes, address| hand.write_at(bytes, address))?;
-                Ok(pen::chunked(root, &chunks.shape, datatype.size))
+                hand.index_of(&self.grid(header, &chunks, datatype), &new)
             }
             Layout::Virtual(None) => Ok(layout_of(header)?.to_vec()),
             Layout::Virtual(Some((address, index))) => {

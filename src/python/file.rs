@@ -17,8 +17,12 @@ use super::*;
 /// With `cache`, decoded chunks stay in memory for whoever wants another part of them. `keep_unpacked` says how many bytes
 /// those of all files may take. `other_files` says which files this one may lead to:
 /// those in its "folder", those "anywhere", or "never" any. With `fill_missing`, data in files that are missing has the
-/// fill value, and otherwise it is an error. With `while_written`, a file that another program is writing can be read.
-/// h5py calls this `swmr`, which works as well. Its other choices, such as `rdcc_nbytes`, change nothing here.
+/// fill value, and otherwise it is an error.
+///
+/// It is an error to read a file that another program has open to write, because what is in it may be incomplete. With
+/// `while_written` it can be read. h5py calls this `swmr`, which works as well. `locking=False` does not ask whether anybody
+/// has the file open. With `libver="latest"`, others can read a new file while it changes, see `share`. Other choices of h5py,
+/// such as `rdcc_nbytes`, change nothing here.
 #[pyclass(name = "File", module = "torchhdf5", frozen, extends = PyGroup)]
 pub struct PyFile;
 
@@ -50,7 +54,8 @@ impl PyFile {
         let more = options.map_or_else(|| Ok(More::default()), More::of)?;
         let while_written = while_written || more.while_written;
         let goal = Goal::new(library, device)?;
-        let options = Options { cache, others: others_of(other_files)?, fill_missing, while_written };
+        let options =
+            Options { cache, others: others_of(other_files)?, fill_missing, while_written, locks: more.locks };
         let file = if mode == Mode::Read {
             open_file(&source, &options)?
         } else {
@@ -64,37 +69,44 @@ impl PyFile {
     /// The path, or None if the file is only in memory.
     #[getter]
     fn filename(this: PyRef<'_, Self>) -> Option<String> {
-        this.as_super().home.file.path().map(|path| path.to_string_lossy().into_owned())
+        this.as_super().group.file.path().map(|path| path.to_string_lossy().into_owned())
     }
 
     /// So many bytes are in front of it, with which everybody can do what they want.
     #[getter]
     fn userblock_size(this: PyRef<'_, Self>) -> u64 {
-        this.as_super().home.file.store.base()
+        this.as_super().group.file.store.base()
     }
 
     /// "r" if the file is open to be read, and "r+" if it can change.
     #[getter]
     fn mode(this: PyRef<'_, Self>) -> &str {
-        if this.as_super().home.file.can_change() { "r+" } else { "r" }
+        if this.as_super().group.file.can_change() { "r+" } else { "r" }
     }
 
     /// Writes what is in memory to the file, so that other programs see it.
     fn flush(slf: &Bound<'_, Self>) -> PyResult<()> {
-        let file = slf.as_super().get().home.file.clone();
+        let file = slf.as_super().get().group.file.clone();
         Ok(slf.py().detach(|| file.flush())?)
+    }
+
+    /// Lets other programs read the file while it changes (SWMR), also those with the HDF5 library. They see what was written
+    /// before the last `flush`. The file has to be made with `libver="latest"`.
+    fn share(slf: &Bound<'_, Self>) -> PyResult<()> {
+        let file = slf.as_super().get().group.file.clone();
+        Ok(slf.py().detach(|| file.share())?)
     }
 
     /// Writes what is in memory to the file. After that, neither it nor its datasets can be used, and other programs can
     /// change it. It does nothing for a file that is open to be read, which closes when nobody uses it any more.
     fn close(slf: &Bound<'_, Self>) -> PyResult<()> {
-        let file = slf.as_super().get().home.file.clone();
+        let file = slf.as_super().get().group.file.clone();
         Ok(slf.py().detach(|| file.close())?)
     }
 
     /// Whether it can be used, which it cannot after `close`.
     fn __bool__(slf: &Bound<'_, Self>) -> bool {
-        let file = slf.as_super().get().home.file.clone();
+        let file = slf.as_super().get().group.file.clone();
         slf.py().detach(|| !file.is_closed())
     }
 
@@ -160,7 +172,12 @@ impl Mode {
             check_new(&path)?;
         }
         let options = options.clone();
-        let new = NewFile { replace: self == Mode::New, order: more.order, user_block: more.user_block };
+        let new = NewFile {
+            replace: self == Mode::New,
+            order: more.order,
+            user_block: more.user_block,
+            is_shared: more.is_shared,
+        };
         let open = || {
             if is_new {
                 File::create(&path, &new, options, threads)
@@ -181,25 +198,32 @@ pub fn check_new(path: &Path) -> PyResult<()> {
 }
 
 /// The choices of h5py that mean something here.
-#[derive(Default)]
 struct More {
     /// Another program may be writing the file.
     while_written: bool,
+    /// The system says which program changes a file.
+    locks: bool,
     /// A new file knows in which order its first links were made.
     order: Order,
     /// A new file has so many bytes in front of it.
     user_block: u64,
+    /// Others can read a new file while it changes.
+    is_shared: bool,
+}
+
+impl Default for More {
+    fn default() -> Self {
+        Self { while_written: false, locks: true, order: Order::default(), user_block: 0, is_shared: false }
+    }
 }
 
 impl More {
     /// The others say how h5py works, and not what comes out.
     fn of(options: &Bound<'_, PyDict>) -> PyResult<Self> {
-        const TUNING: [&str; 13] = [
-            "libver",
+        const TUNING: [&str; 11] = [
             "rdcc_nslots",
             "rdcc_nbytes",
             "rdcc_w0",
-            "locking",
             "track_times",
             "page_buf_size",
             "min_meta_keep",
@@ -214,6 +238,13 @@ impl More {
             let name: String = name.extract()?;
             match &name[..] {
                 "swmr" => more.while_written = value.is_truthy()?,
+                "locking" => more.locks = !["false", "False"].contains(&&*value.str()?.to_cow()?),
+                "libver" if value.is_none() => {}
+                "libver" => {
+                    // The first one of two is the oldest that has to read the file.
+                    let first = if value.is_instance_of::<PyString>() { value } else { value.get_item(0)? };
+                    more.is_shared = !matches!(&*first.str()?.to_cow()?, "earliest" | "v108");
+                }
                 "track_order" => more.order = order_of(value.extract()?),
                 "userblock_size" if value.is_none() => {}
                 "userblock_size" => more.user_block = value.extract()?,

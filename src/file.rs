@@ -12,6 +12,7 @@ use bolide_base::slow::wait_for_all;
 use bolide_base::{Error, Version, steady};
 
 use crate::attribute::{self, Attribute, Pieces};
+use crate::change::claim;
 use crate::dataset::{About, Dataset};
 use crate::error::{Result, damaged, unsupported};
 use crate::link::{self, Link, Target};
@@ -40,11 +41,14 @@ pub struct Options {
     pub fill_missing: bool,
     /// Read a file also if another program has not closed it.
     pub while_written: bool,
+    /// Keep others from a file with the locks of the system while it changes, and look whether they do that. If the
+    /// variable `HDF5_USE_FILE_LOCKING` is `FALSE`, there are none.
+    pub locks: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { cache: true, others: Others::Folder, fill_missing: false, while_written: false }
+        Self { cache: true, others: Others::Folder, fill_missing: false, while_written: false, locks: true }
     }
 }
 
@@ -61,6 +65,8 @@ const HEADER: u64 = 1 << 10;
 pub struct File {
     pub(crate) store: Store,
     path: Option<PathBuf>,
+    /// The same, but it stays right if the program goes to another folder.
+    whole_path: Option<PathBuf>,
     options: Options,
     others: Lock<Vec<(PathBuf, Arc<File>)>>,
     known: Lock<Known>,
@@ -155,6 +161,9 @@ impl File {
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Arc<File>> {
         let path = path.as_ref();
         let source = bolide_base::File::open(path)?;
+        if !options.while_written {
+            claim::check(source.file(), path, options.locks)?;
+        }
         let disk = (source.file().clone(), (!source.is_young()).then(|| source.opened()));
         let file = Self::of(Place::Near(Arc::new(source)), Some(disk), Some(path.to_path_buf()), options);
         file.map_err(|error| error.at(path.display()))
@@ -192,11 +201,7 @@ impl File {
         change: impl FnOnce(&mut Store) -> Result<()>,
     ) -> Result<Arc<File>> {
         if store.is_open_elsewhere && !options.while_written {
-            return Err(Error::File(
-                "another program has this file open to write, or has ended without closing it, so what is in it may be \
-                 incomplete"
-                    .into(),
-            ));
+            return is_written();
         }
         let has_image =
             |extension| store.look(|| Ok(Header::read(&store, extension)?.find(kind::CACHE_IMAGE).is_some()));
@@ -207,11 +212,18 @@ impl File {
             );
         }
         change(&mut store)?;
-        Ok(Arc::new(File { store, path, options, others: Lock::default(), known: Lock::default() }))
+        let whole_path = path.as_ref().and_then(|path| std::path::absolute(path).ok());
+        let (others, known) = Default::default();
+        Ok(Arc::new(File { store, path, whole_path, options, others, known }))
     }
 
+    /// The path with which it was opened.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    pub(crate) fn whole_path(&self) -> Option<&Path> {
+        self.whole_path.as_deref()
     }
 
     pub fn options(&self) -> &Options {
@@ -371,11 +383,12 @@ impl File {
     /// Looks for a file as the HDF5 library does: next to this one, and then where the name itself leads.
     pub(crate) fn locate(&self, name: &str) -> Result<Option<PathBuf>> {
         let refuse = |why: &str| Err(Error::Forbidden(format!("this file refers to the file {name}, {why}")));
-        let Some(own) = &self.path else { return refuse("and nobody knows in which folder that is") };
+        let Some(folder) = self.whole_path().and_then(Path::parent) else {
+            return refuse("and nobody knows in which folder that is");
+        };
         if self.options.others == Others::Never {
             return refuse("and it was opened without access to other files");
         }
-        let folder = own.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
         // An absolute path is from the machine where the file was written, so the folder of this one counts too.
         let base = Path::new(name).file_name().map(|base| folder.join(base));
         let tries = [Some(folder.join(name)), Some(PathBuf::from(name)), base];
@@ -393,6 +406,15 @@ impl File {
         }
         Ok(Some(found))
     }
+}
+
+fn is_written<T>() -> Result<T> {
+    Err(Error::File(
+        "another program has this file open to write, or has ended without closing it, so what is in it may be \
+         incomplete. It can be read with while_written=True. If that program has ended, the same option with the mode \
+         r+ makes it a usual file again"
+            .into(),
+    ))
 }
 
 /// Adds to a map that has only so much room. When it is full, all of it goes.

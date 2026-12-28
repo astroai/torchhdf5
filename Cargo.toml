@@ -23,11 +23,9 @@ python = ["dep:pyo3", "bolide-base/python"]
 [dependencies]
 bolide-base = { workspace = true }
 bolide-map = { workspace = true }
+libc = "0.2"
 pyo3 = { version = "0.30.1", features = ["abi3-py311"], optional = true }
 torchhdf5-codecs = { path = "codecs" }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
 
 [lints]
 workspace = true

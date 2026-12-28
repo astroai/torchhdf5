@@ -1,49 +1,11 @@
 """New datasets: what the arguments of h5py mean for torchhdf5."""
 
-from collections.abc import Mapping
-
 import numpy as np
 
 from .. import _native
-from . import _dataset, h5z
+from . import _dataset, _filters, h5z
 from ._base import Empty, HLObject, kind_and_array
 from ._types import Kind, Number, convert, raw_of
-
-
-class FilterRefBase(Mapping):
-    """A compression with its options, as an argument: `create_dataset(..., **filter)`."""
-
-    filter_id = None
-    filter_options = ()
-
-    @property
-    def _kwargs(self):
-        return {"compression": self.filter_id, "compression_opts": self.filter_options}
-
-    def __hash__(self):
-        return hash((self.filter_id, self.filter_options))
-
-    def __eq__(self, other):
-        return isinstance(other, FilterRefBase) and hash(self) == hash(other)
-
-    def __len__(self):
-        return len(self._kwargs)
-
-    def __iter__(self):
-        return iter(self._kwargs)
-
-    def __getitem__(self, name):
-        return self._kwargs[name]
-
-
-class Gzip(FilterRefBase):
-    """The compression gzip with a level."""
-
-    filter_id = 1
-
-    def __init__(self, level=4):
-        self.filter_options = (level,)
-
 
 # What HDF5 has for a dataset, and nothing changes here. Chunks are kept by all datasets together, for example.
 TUNING = {"rdcc_nbytes", "rdcc_nslots", "rdcc_w0", "allow_unknown_filter", "efile_prefix"}
@@ -153,7 +115,7 @@ def _options(kind, shape, options, file):
                 f"{chunks} is not compatible with {shape}"
             )
     elif chunks is True or chunks is None and (is_packed or most and "external" not in found):
-        chunks = _dataset.guess_chunk(shape, most, kind.dtype.itemsize)
+        chunks = _filters.guess_chunk(shape, most, kind.dtype.itemsize)
     found |= {"chunks": chunks or None, "maxshape": most, "shuffle": shuffle, "fletcher32": checksum, **codec}
     if fill is not None:
         has_parts = isinstance(fill, tuple) or getattr(getattr(fill, "dtype", None), "names", None) is not None
@@ -182,7 +144,7 @@ def _fitting(name, value, shape):
 def _codec(options):
     """How the chunks become smaller."""
     codec, more = options.pop("compression", None), options.pop("compression_opts", None)
-    if isinstance(codec, FilterRefBase):
+    if isinstance(codec, _filters.FilterRefBase):
         codec, more = codec.filter_id, codec.filter_options
     if codec is None or codec is False:
         if more is not None:
@@ -193,7 +155,7 @@ def _codec(options):
     elif isinstance(codec, (int, np.integer)):
         if codec in _dataset._LEGACY_GZIP_COMPRESSION_VALS and more is None:
             codec, more = "gzip", int(codec)
-        elif codec == Gzip.filter_id:
+        elif codec == h5z.FILTER_DEFLATE:
             codec, more = "gzip", tuple(more or ())[0]
     if codec == "gzip":
         if more is not None and more not in range(10):
