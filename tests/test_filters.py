@@ -112,10 +112,11 @@ def test_szip_and_numbers_of_three_bytes(tmp_path):
         for count in 100, 101:
             plan = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
             plan.set_chunk((count,))
-            plan.set_szip(h5py.h5z.SZIP_NN_OPTION_MASK, 8)
+            # Not every h5py has szip. The options say that differences were packed, and that bits come highest first.
+            plan.set_filter(h5py.h5z.FILTER_SZIP, h5py.h5z.FLAG_OPTIONAL, (169, 8, 24, count))
             space = h5py.h5s.create_simple((count,))
             dataset = h5py.h5d.create(file.id, str(count).encode(), kind, space, plan)
-            # Not every version of the library packs both. In front of a chunk is how many bytes come out of it.
+            # In front of a chunk is how many bytes come out of it.
             dataset.write_direct_chunk((0,), struct.pack("<I", 3 * count) + b"\xff" * 300)
     with torchhdf5.File(tmp_path / "x.h5") as file:
         assert len(file["100"][()]) == 100
