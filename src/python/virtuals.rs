@@ -362,7 +362,7 @@ pub fn sources<'py>(py: Python<'py>, dataset: &Dataset) -> PyResult<Vec<Bound<'p
     let one = |Mapping { file, path, source, here }: Mapping| {
         class.bind(py).call1((index(py, &here)?, file, path, index(py, &source)?))
     };
-    py.detach(|| dataset.mappings())?.into_iter().map(one).collect()
+    away(py, || dataset.mappings())?.into_iter().map(one).collect()
 }
 
 /// An index that selects the same elements.

@@ -7,7 +7,7 @@ use std::slice::from_ref;
 
 use bolide_base::direct::seems_cached;
 use bolide_base::pool;
-use torchhdf5_codecs::Buffer;
+use bolide_codecs::Buffer;
 
 use crate::columns::{Item, Want};
 use crate::dataset::{Ask, Dataset};

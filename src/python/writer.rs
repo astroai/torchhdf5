@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use bolide_base::lock::Lock;
+use bolide_far::python::away;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -170,7 +171,7 @@ impl PyWriter {
 
     /// Completes the file and gives it its name.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
-        Ok(py.detach(|| self.writer.lock().take().map_or(Ok(()), Writer::finish))?)
+        away(py, || self.writer.lock().take().map_or(Ok(()), Writer::finish))
     }
 
     /// Throws away what was written. It does nothing after `close`.

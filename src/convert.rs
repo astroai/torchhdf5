@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::marker::PhantomData;
 
 use bolide_base::DType;
-use torchhdf5_codecs::wide::{Work, run};
+use bolide_pack::wide::{Work, with_wide_vectors};
 
 use crate::datatype::{Bits, Float, Order};
 use crate::error::{Result, argument, damaged, unsupported};
@@ -206,7 +206,7 @@ impl Converter {
         match self.first {
             First::Copy | First::Slow => {}
             First::Swap(unit) => swap(unit, numbers),
-            First::Bool => run(Bools(numbers)),
+            First::Bool => with_wide_vectors(Bools(numbers)),
         }
     }
 
@@ -358,9 +358,9 @@ fn wide_float(float: &Float, exponent: u64, mantissa: u128) -> f64 {
 /// Turns around the bytes of each number.
 pub fn swap(unit: usize, numbers: &mut [u8]) {
     match unit {
-        2 => run(Swap::<2>(numbers)),
-        4 => run(Swap::<4>(numbers)),
-        8 => run(Swap::<8>(numbers)),
+        2 => with_wide_vectors(Swap::<2>(numbers)),
+        4 => with_wide_vectors(Swap::<4>(numbers)),
+        8 => with_wide_vectors(Swap::<8>(numbers)),
         _ => numbers.chunks_exact_mut(unit).for_each(<[u8]>::reverse),
     }
 }
@@ -368,6 +368,8 @@ pub fn swap(unit: usize, numbers: &mut [u8]) {
 struct Swap<'a, const SIZE: usize>(&'a mut [u8]);
 
 impl<const SIZE: usize> Work for Swap<'_, SIZE> {
+    type Result = ();
+
     #[inline(always)]
     fn run(self) {
         self.0.as_chunks_mut::<SIZE>().0.iter_mut().for_each(|number| number.reverse());
@@ -377,6 +379,8 @@ impl<const SIZE: usize> Work for Swap<'_, SIZE> {
 struct Bools<'a>(&'a mut [u8]);
 
 impl Work for Bools<'_> {
+    type Result = ();
+
     #[inline(always)]
     fn run(self) {
         self.0.iter_mut().for_each(|byte| *byte = (*byte != 0).into());
@@ -538,30 +542,30 @@ fn narrow<const EXPONENT: u32, const MANTISSA: u32>(number: f64) -> u16 {
     sign | kept.min(infinite) as u16
 }
 
+/// Says whether all numbers fit.
 struct Cast<'a, S, D> {
     from: &'a [u8],
     to: &'a mut [u8],
-    is_fine: &'a mut bool,
     types: PhantomData<(S, D)>,
 }
 
 impl<S: Real + To<D>, D: Real> Work for Cast<'_, S, D> {
+    type Result = bool;
+
     #[inline(always)]
-    fn run(self) {
+    fn run(self) -> bool {
         let mut is_fine = true;
         for (from, to) in self.from.chunks_exact(size_of::<S>()).zip(self.to.chunks_exact_mut(size_of::<D>())) {
             let (number, fits) = S::read(from).to();
             number.write(to);
             is_fine &= fits;
         }
-        *self.is_fine = is_fine;
+        is_fine
     }
 }
 
 fn cast<S: Real + To<D>, D: Real>(from: &[u8], to: &mut [u8]) -> bool {
-    let mut is_fine = true;
-    run(Cast::<S, D> { from, to, is_fine: &mut is_fine, types: PhantomData });
-    is_fine
+    with_wide_vectors(Cast::<S, D> { from, to, types: PhantomData })
 }
 
 /// Numbers in memory as numbers of another type. Floats are rounded, and whole numbers that do not fit are an error.

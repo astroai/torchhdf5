@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use bolide_base::Source;
 use bolide_base::lock::Lock;
-use torchhdf5_codecs::Buffer;
-use torchhdf5_codecs::streams::{AT_ONCE, Job, Jobs, SPARE, Trouble, Wrapper};
+use bolide_codecs::Buffer;
+use bolide_pack::deflate::{AT_ONCE, Job, Jobs, SPARE, Trouble, Wrapper};
 
 use super::{Chunked, Desk, GAP, Have, Task};
 use crate::error::{Error, Result};

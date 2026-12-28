@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 
 use bolide_base::pool;
-use torchhdf5_codecs::Buffer;
+use bolide_codecs::Buffer;
 
 use super::out::Out;
 use super::pen::{self, Type};

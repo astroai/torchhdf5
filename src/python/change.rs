@@ -10,7 +10,7 @@ impl Place for PyGroup {
     const HAS_LONG_TEXTS: bool = true;
 
     fn group(&self, py: Python<'_>, name: &str) -> PyResult<()> {
-        py.detach(|| self.group.make_group(name, Order::default()))?;
+        away(py, || self.group.make_group(name, Order::default()))?;
         Ok(())
     }
 
@@ -19,10 +19,10 @@ impl Place for PyGroup {
         value.map_or(Ok(()), |value| value.check_home(Some(&self.group.file)))?;
         let mut packing = packing.clone();
         if is_append {
-            match py.detach(|| self.group.get(name))? {
+            match away(py, || self.group.get(name))? {
                 Some(Object::Dataset(dataset)) => {
                     let append = || value.map_or(Ok(()), |value| value.with(|data, _| dataset.append(&data, shape)));
-                    return Ok(py.detach(append)?);
+                    return away(py, append);
                 }
                 Some(_) => return Err(PyTypeError::new_err(format!("{name} is no dataset"))),
                 None => {}
@@ -30,7 +30,7 @@ impl Place for PyGroup {
             let rest = shape.iter().skip(1).map(|&length| Some(length as u64));
             packing.most = Some(std::iter::once(None).chain(rest).collect());
         }
-        py.detach(|| match value {
+        away(py, || match value {
             Some(value) => value.with(|data, _| self.group.make_dataset(name, Some(data), shape, &packing)),
             None => self.group.make_dataset(name, None, shape, &packing),
         })?;
@@ -64,12 +64,12 @@ impl PyGroup {
             Target::Other { file: link.get().filename.clone(), path: link.get().path.clone() }
         } else if is_dtype(value)? {
             let kind = kind_of(value)?;
-            py.detach(|| self.group.make_type(name, &kind, Order::default()))?;
+            away(py, || self.group.make_type(name, &kind, Order::default()))?;
             return Ok(());
         } else {
             return How::default().put(self, name, value, None);
         };
-        Ok(py.detach(|| self.group.make_link(name, &target))?)
+        away(py, || self.group.make_link(name, &target))
     }
 }
 
@@ -116,7 +116,7 @@ pub fn write(dataset: &PyDataset, key: &Bound<'_, PyAny>, value: &Bound<'_, PyAn
     };
     for request in &mut requests {
         spread(request, &shape, &steps);
-        py.detach(|| value.with(|data, _| now.write(request, &data, field)))?;
+        away(py, || value.with(|data, _| now.write(request, &data, field)))?;
     }
     Ok(())
 }

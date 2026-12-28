@@ -116,12 +116,15 @@ fn load_noted<'py>(
     // This takes turns with other threads, which may wait for us to change a file of our own.
     if first.home.goal.has_device() && !stores.iter().any(|store| store.can_change()) {
         let bring = || {
-            Ok(py.detach(|| Everything::find(wanted, note))?.map(|all| {
-                let values = bring_all(py, wanted, &all, threads);
-                (all, values)
+            let found = away(py, || Everything::find(wanted, note));
+            Ok(found.map(|found| {
+                found.map(|all| {
+                    let values = bring_all(py, wanted, &all, threads);
+                    (all, values)
+                })
             }))
         };
-        brought = Store::look_once(&stores, bring).transpose()?;
+        brought = Store::look_once(&stores, bring).transpose()?.transpose()?;
     }
     // Where there is no GPU. If the file has changed meanwhile, everything comes into the memory of this computer first.
     let found = match brought {
@@ -141,7 +144,7 @@ fn load_noted<'py>(
                 let parts = load_many(&all.datasets, threads)?;
                 Ok(Ok((all, parts)))
             };
-            py.detach(|| Store::look_at_all(&stores, load, steady::print))?.map(|(all, parts)| {
+            away(py, || Store::look_at_all(&stores, load, steady::print))?.map(|(all, parts)| {
                 let values = give_all(py, wanted, &all, parts);
                 (all, values)
             })
@@ -267,7 +270,7 @@ pub fn bring_all<'py>(
     let load = |numbers: Range<usize>, answers: &mut [Option<Bound<'py, PyAny>>]| {
         let numbers: Vec<usize> = numbers.filter(|&i| answers[i].is_none()).collect();
         let some: Vec<Dataset> = numbers.iter().map(|&i| datasets[i].clone()).collect();
-        for (i, parts) in numbers.into_iter().zip(py.detach(|| load_many(&some, threads))?) {
+        for (i, parts) in numbers.into_iter().zip(away(py, || load_many(&some, threads))?) {
             answers[i] = Some(give_one(&to, wanted, all, i, parts)?);
         }
         PyResult::Ok(())
@@ -317,7 +320,7 @@ pub fn _load_files<'py>(
     for paths in paths.chunks(FILES) {
         let places = paths.iter().map(|path| path.extract::<PathBuf>()).collect::<PyResult<Vec<_>>>()?;
         let open = |i: usize| File::open(&places[i], options.clone()).map(Some);
-        let files = py.detach(|| for_files(places.len(), open))?;
+        let files = away(py, || for_files(places.len(), open))?;
         let mut wanted = vec![];
         for ((file, path), place) in files.into_iter().flatten().zip(paths).zip(places) {
             let (goal, options, group) = (Goal::new(library, device.clone())?, options.clone(), file.root());

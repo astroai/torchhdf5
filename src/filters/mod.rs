@@ -1,9 +1,9 @@
 //! Filters, which HDF5 applies to each chunk before it writes it, one after the other. Here they are undone.
 
 mod apply;
-mod bits;
 mod blocks;
 mod lossy;
+mod nbit;
 pub mod options;
 pub mod own;
 pub mod scaleoffset;
@@ -12,7 +12,7 @@ mod szip;
 use std::ops::Range;
 
 pub use apply::{Desk, Packed};
-use torchhdf5_codecs::{Buffer, Decoder, Vbz, fletcher32, jpegls, lzf, unshuffle};
+use bolide_codecs::{Buffer, Decoder, Vbz, fletcher32, jpegls, lzf, unshuffle};
 
 use crate::cursor::{Cursor, text};
 use crate::error::{Error, Result, damaged, unsupported};
@@ -141,7 +141,7 @@ impl Filter {
             id::DEFLATE => decoder.zlib(packed, out),
             id::SHUFFLE => unshuffle(self.param(0)?, packed, out),
             id::SZIP => szip::undo(self, packed, out),
-            id::NBIT => bits::undo_nbit(&self.params, packed, out),
+            id::NBIT => nbit::undo(&self.params, packed, out),
             id::SCALEOFFSET => scaleoffset::undo(self, packed, out),
             id::BZIP2 => decoder.bzip2(packed, out),
             id::LZF => lzf(packed, out),

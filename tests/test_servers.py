@@ -13,7 +13,7 @@ pytest.importorskip("aiohttp")
 
 # A server that keeps its connections, and gives parts of the files in its folder.
 SERVER = """
-import re, sys
+import re, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -27,8 +27,13 @@ class Handler(BaseHTTPRequestHandler):
         self.do_GET(with_content=False)
 
     def do_GET(self, with_content=True):
-        data = (Path(sys.argv[1]) / self.path[1:]).read_bytes()
-        part = re.fullmatch(r"bytes=(\\d+)-(\\d+)", self.headers.get("Range", ""))
+        kind, _, name = self.path[1:].rpartition("/")
+        if not (Path(sys.argv[1]) / name).exists():
+            return self.send_error(404)
+        data = (Path(sys.argv[1]) / name).read_bytes()
+        if kind == "slow" and "Range" in self.headers and not self.headers["Range"].startswith("bytes=0-"):
+            time.sleep(60)
+        part = kind != "whole" and re.fullmatch(r"bytes=(\\d+)-(\\d+)", self.headers.get("Range", ""))
         start, end = (int(part[1]), min(int(part[2]) + 1, len(data))) if part else (0, len(data))
         self.send_response(206 if part else 200)
         self.send_header("Accept-Ranges", "bytes")
@@ -123,6 +128,37 @@ def test_after_a_fork(address, case, tmp_path):
     # Windows takes longer to begin a process.
     limit = 200 if os.name == "nt" else 40
     done = subprocess.run(command, capture_output=True, text=True, timeout=limit, check=False)
+    assert done.stdout == "done\n", done.stderr[-2000:]
+
+
+def test_what_a_server_does_wrong(address):
+    with pytest.raises(FileNotFoundError):
+        h5.File(address + "/nothing.h5")
+    # It sends all of the file, whatever somebody asks for.
+    with pytest.raises((OSError, ValueError)):
+        h5.File(address + "/whole/a.h5")["numbers"][...]
+
+
+INTERRUPTED = """
+import signal, sys, threading, time
+import torchhdf5 as h5
+
+main = threading.main_thread().ident
+threading.Timer(1, lambda: signal.pthread_kill(main, signal.SIGINT)).start()
+start = time.monotonic()
+try:
+    h5.File(sys.argv[1] + "/slow/a.h5")["numbers"][...]
+except KeyboardInterrupt:
+    print("done" if time.monotonic() - start < 20 else "late", flush=True)
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no such signal")
+def test_ctrl_c(address):
+    """A server that does not answer does not hold a program that somebody wants to stop."""
+    done = subprocess.run(
+        [sys.executable, "-c", INTERRUPTED, address], capture_output=True, text=True, timeout=100, check=False
+    )
     assert done.stdout == "done\n", done.stderr[-2000:]
 
 

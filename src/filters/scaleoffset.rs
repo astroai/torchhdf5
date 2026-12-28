@@ -1,8 +1,8 @@
 //! The filter scaleoffset, which writes the distance to the smallest number of a chunk with as few bits as possible.
 
-use torchhdf5_codecs::Buffer;
+use bolide_codecs::Buffer;
+use bolide_codecs::bits::{Bits, Writer};
 
-use super::bits::{Bits, Writer};
 use super::{Filter, id};
 use crate::convert::{Kind, Number, swap};
 use crate::datatype::{Class, Datatype, Order};

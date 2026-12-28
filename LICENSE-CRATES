@@ -1000,7 +1000,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 ==============================================================================
-zfp, whose format codecs/src reads with code of its own
+zfp, whose format bolide-codecs reads with code of its own
 https://github.com/llnl/zfp
 ------------------------------------------------------------------------------
 
@@ -1036,7 +1036,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 ==============================================================================
-CharLS, whose format codecs/src reads with code of its own
+CharLS, whose format bolide-codecs reads with code of its own
 https://github.com/team-charls/charls
 ------------------------------------------------------------------------------
 

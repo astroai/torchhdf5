@@ -321,10 +321,13 @@ fn for_many<T: Default + Send>(
     for some in small.chunks_mut(MOST_AT_ONCE) {
         some.iter().for_each(|(_, dataset, _)| dataset.prepare());
         // Those of one file are next to each other.
-        for same in some.chunk_by(|one, next| Arc::ptr_eq(&one.1.file, &next.1.file)) {
-            same[0].1.file.store.bring(same.iter().filter_map(|(_, dataset, _)| dataset.place()).collect());
-        }
-        let done = if some.iter().any(|(_, dataset, _)| dataset.file.store.is_waiting()) {
+        let mut files = some.chunk_by(|one, next| Arc::ptr_eq(&one.1.file, &next.1.file));
+        let brought = files.try_for_each(|same| {
+            same[0].1.file.store.bring(same.iter().filter_map(|(_, dataset, _)| dataset.place()).collect())
+        });
+        let done = if brought.is_err() {
+            brought
+        } else if some.iter().any(|(_, dataset, _)| dataset.file.store.is_waiting()) {
             let numbers: Vec<usize> = some.iter().map(|one| one.2).collect();
             wait_for_all(some.len(), share(|i| read(numbers[i], 1)))
                 .map(|values| some.iter_mut().zip(values).for_each(|((place, ..), value)| **place = value))
@@ -335,8 +338,7 @@ fn for_many<T: Default + Send>(
             };
             pool::run_each(some.iter_mut().collect(), threads, share(read))
         };
-        some.iter().for_each(|(_, dataset, _)| dataset.file.store.bring(vec![]));
-        done?;
+        done.and(some.iter().try_for_each(|(_, dataset, _)| dataset.file.store.bring(vec![])))?;
     }
     // The first one that nobody has asked for, and how many bytes were, and were read.
     let (mut next, mut asked, mut done) = (0, 0, 0);
@@ -439,27 +441,26 @@ pub(crate) fn resolve(store: &Store, item: &Item, size: usize, data: &[u8]) -> R
         _ => None,
     };
     let slots = data.chunks(size * SLOTS_AHEAD).flat_map(|slots| {
-        if let Some(before) = before {
-            let mut last = 0;
-            store.expect(slots.chunks_exact(size).filter_map(|slot| {
-                let heap = Cursor::new(slot.get(before..)?).address(store.sizes).ok()??;
-                (std::mem::replace(&mut last, heap) != heap).then_some((heap, GlobalHeap::USUAL))
-            }));
-        }
-        slots.chunks_exact(size)
+        let mut last = 0;
+        let heaps = slots.chunks_exact(size).filter_map(|slot| {
+            let heap = Cursor::new(slot.get(before?..)?).address(store.sizes).ok()??;
+            (std::mem::replace(&mut last, heap) != heap).then_some((heap, GlobalHeap::USUAL))
+        });
+        let error = if before.is_some() { store.expect(heaps).err() } else { None };
+        error.map(Err).into_iter().chain(slots.chunks_exact(size).map(Ok))
     });
     match item {
         Item::Number(_) => Err(Error::Internal("numbers are where they are".into())),
         Item::Text(padding) => {
             let mut texts = Texts::default();
-            slots.into_iter().try_for_each(|text| texts.push(trim(text, *padding)))?;
+            slots.into_iter().try_for_each(|text| texts.push(trim(text?, *padding)))?;
             Ok(Values::Texts(texts))
         }
         Item::LongText => {
             let mut texts = Texts::default();
             for slot in slots {
                 let start = texts.bytes.len();
-                follow(store, &mut heaps, slot, 1, &mut texts.bytes)?;
+                follow(store, &mut heaps, slot?, 1, &mut texts.bytes)?;
                 // Some programs write the zero at the end of a text as well.
                 let len = trim(&texts.bytes[start..], Padding::Zero).len();
                 texts.bytes.truncate(start + len);
@@ -470,7 +471,7 @@ pub(crate) fn resolve(store: &Store, item: &Item, size: usize, data: &[u8]) -> R
         Item::List(_) => Err(Error::Internal("lists have a way of their own".into())),
         Item::Reference(kind) => {
             let references = slots.map(|slot| {
-                let mut cursor = Cursor::new(slot);
+                let mut cursor = Cursor::new(slot?);
                 let address = cursor.address(store.sizes)?.filter(|&address| address != 0);
                 match (kind, address) {
                     (0, address) => Ok(address.map(|address| Pointer { address, region: None })),
@@ -537,7 +538,7 @@ pub(crate) fn lists(
     for slots in slots.chunks(at_once) {
         store.expect(
             slots.iter().map(|(heap, _, range)| (*heap, GlobalHeap::USUAL.max((range.len() * base.size) as u64))),
-        );
+        )?;
         // Neighbours are often in the same piece of the heap, so each thread gets many of them.
         let mut groups = vec![];
         let bytes = (slots[slots.len() - 1].2.end - slots[0].2.start) * base.size;

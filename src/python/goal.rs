@@ -4,6 +4,7 @@ use std::cell::RefCell;
 
 use bolide_base::Array;
 use bolide_base::python::{Gpu, Library, gpu};
+use bolide_far::python::away;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 
@@ -120,7 +121,7 @@ impl<'py> Delivery<'py> {
         let shape: Vec<usize> = shape.iter().copied().chain(column.shape()).collect();
         let bytes = shape.iter().fold(dtype.size(), |all, &length| all.saturating_mul(length));
         let bring = |gpu: &mut Gpu<'py>| {
-            let flow = self.py.detach(|| Flow::new(dataset, request, *ask, gpu::PIECE, threads))?;
+            let flow = away(self.py, || Flow::new(dataset, request, *ask, gpu::PIECE, threads))?;
             let Some(mut flow) = flow else { return Ok(None) };
             let lengths = flow.lengths().to_vec();
             let there = gpu.bring(dtype, &shape, lengths, |_, piece| flow.read(piece))??;

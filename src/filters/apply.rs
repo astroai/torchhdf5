@@ -1,6 +1,6 @@
 //! Filters the way they were meant: they make the bytes of a chunk smaller.
 
-use torchhdf5_codecs::{Buffer, Encoder, fletcher32, shuffle};
+use bolide_codecs::{Buffer, Encoder, fletcher32, shuffle};
 
 use super::{Filter, Pipeline, blocks, id, options, own};
 use crate::error::Result;

@@ -67,13 +67,13 @@ pub fn join_all(
                 home.get_or_insert_with(|| dataset.get().home.clone());
                 pieces.push(Piece::Open(dataset.get().now()));
             }
-            (Err(_), Some(name)) => match source.extract::<PathBuf>() {
-                Ok(path) if !path.to_string_lossy().contains("://") => {
+            (Err(_), Some(name)) => match Given::of(source)? {
+                Given::Path(path) => {
                     pieces.push(Piece::Closed { path, name: name.clone(), options: choices.clone() });
                 }
-                _ => {
-                    let file = open_file(source, &options)?;
-                    match py.detach(|| file.root().get(name))? {
+                given => {
+                    let file = open_file(py, given, &options)?;
+                    match away(py, || file.root().get(name))? {
                         Some(Object::Dataset(dataset)) => pieces.push(Piece::Open(dataset)),
                         _ => return Err(PyKeyError::new_err(name.to_string())),
                     }
@@ -82,7 +82,7 @@ pub fn join_all(
             _ => return Err(PyTypeError::new_err(SOURCES)),
         }
     }
-    let dataset = py.detach(|| Dataset::join(pieces))?;
+    let dataset = away(py, || Dataset::join(pieces))?;
     let home = home.unwrap_or_else(|| Arc::new(Home { source: py.None(), goal, options, file: dataset.file.clone() }));
     let sources = sources.iter().map(|source| source.clone().unbind()).collect();
     Ok(PyDataset::new(home, dataset, Way::Joined(Arc::new((sources, name)))))

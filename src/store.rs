@@ -11,6 +11,7 @@ use bolide_base::lock::{self, Lock, Locked};
 use bolide_base::slow::{Timed, Together, is_slow, is_very_slow};
 use bolide_base::steady::{self, version_at_rest};
 use bolide_base::{Source, Version};
+use bolide_far::FarFile;
 
 use crate::change::{Changes, Hand};
 use crate::cursor::{Cursor, Sizes, is_right};
@@ -18,7 +19,7 @@ use crate::door::{Door, Held};
 use crate::error::{Error, Result, damaged, unsupported};
 use crate::hash::{Map, Set};
 use crate::look::{self, Again, Eye, Look, Within};
-use crate::near::{Fetched, Parts, part_of};
+use crate::near::{Coming, Part, Parts, part_of};
 use crate::read::Kept as Chunks;
 use crate::sure::{read_again, same_twice};
 
@@ -38,23 +39,26 @@ const EXPECTED: u64 = 16 << 20;
 /// The same for datasets that somebody reads together.
 const BROUGHT: u64 = 64 << 20;
 
-/// A source where every read costs a wait, such as a server. Many reads at the same time cost one wait.
-pub trait Remote: Source {
-    fn read_many(&self, ranges: &[Range<u64>]) -> Result<Vec<Vec<u8>>>;
-}
-
 /// Where the bytes of a file are.
 #[derive(Clone)]
 pub enum Place {
     Near(Arc<dyn Source>),
-    Far(Arc<dyn Remote>),
+    /// On a server, for example: every read costs a wait, and many at the same time cost one. Whoever can get the bytes
+    /// is a [`bolide_far::Store`].
+    Far(Arc<FarFile>),
 }
 
-impl Place {
+/// The same for a store.
+pub enum Origin {
+    Near(Arc<dyn Source>),
+    Far(Seen),
+}
+
+impl Origin {
     fn source(&self) -> &dyn Source {
         match self {
-            Place::Near(source) => source,
-            Place::Far(source) => &**source,
+            Origin::Near(source) => source,
+            Origin::Far(file) => file,
         }
     }
 }
@@ -192,13 +196,32 @@ struct Here {
     parts: Lock<Arc<Parts>>,
 }
 
-/// A source that is far away, and what has come from it already. Small datasets often come together with the structures.
-struct Seen {
-    source: Arc<dyn Remote>,
+/// A file that is far away, and what has come from it already. Small datasets often come together with the structures.
+pub struct Seen {
+    file: Arc<FarFile>,
     here: Arc<Here>,
 }
 
 impl Seen {
+    /// Asks for those of the ranges that are not here, and waits for none of them.
+    pub fn ask(&self, ranges: &[Range<u64>]) -> Result<Vec<Part>> {
+        let known: Vec<Option<Vec<u8>>> = ranges.iter().map(|range| self.known(range)).collect();
+        let missing = ranges.iter().zip(&known).filter(|(_, known)| known.is_none()).map(|(range, _)| range.clone());
+        let mut asked = self.file.ask(&missing.collect::<Vec<_>>())?.into_iter();
+        let part = |known: Option<Vec<u8>>| match known {
+            Some(bytes) => Some(Part::Here(Arc::new(bytes))),
+            None => asked.next().map(Part::Asked),
+        };
+        let parts: Option<Vec<Part>> = known.into_iter().map(part).collect();
+        parts.ok_or_else(|| Error::Internal("a question has no answer".into()))
+    }
+
+    /// Whether [`known`](Self::known) has these bytes.
+    fn is_known(&self, range: &Range<u64>) -> bool {
+        let blocks = self.here.blocks.lock();
+        (range.start / REMOTE_BLOCK..range.end.div_ceil(REMOTE_BLOCK)).all(|number| blocks.map.contains_key(&number))
+    }
+
     /// The bytes of a range, if all of them are here.
     fn known(&self, range: &Range<u64>) -> Option<Vec<u8>> {
         let parts = self.here.parts.lock().clone();
@@ -221,31 +244,15 @@ impl Seen {
 
 impl Source for Seen {
     fn size(&self) -> u64 {
-        self.source.size()
+        self.file.size()
     }
 
     fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
-        match self.known(&(at..at + out.len() as u64)) {
-            Some(bytes) => out.copy_from_slice(&bytes),
-            None => self.source.read_at(out, at)?,
+        // The file would keep what it reads, and a store does so itself.
+        for part in self.ask(std::slice::from_ref(&(at..at + out.len() as u64)))? {
+            out.copy_from_slice((*part.wait()?).as_ref());
         }
         Ok(())
-    }
-}
-
-impl Remote for Seen {
-    fn read_many(&self, ranges: &[Range<u64>]) -> Result<Vec<Vec<u8>>> {
-        let mut parts: Vec<Option<Vec<u8>>> = ranges.iter().map(|range| self.known(range)).collect();
-        let missing: Vec<Range<u64>> =
-            ranges.iter().zip(&parts).filter(|(_, part)| part.is_none()).map(|(range, _)| range.clone()).collect();
-        if !missing.is_empty() {
-            let come = self.source.read_many(&missing)?;
-            if come.len() != missing.len() {
-                return Err(Error::File("the source has sent fewer bytes than it should".into()));
-            }
-            parts.iter_mut().filter(|part| part.is_none()).zip(come).for_each(|(part, bytes)| *part = Some(bytes));
-        }
-        Ok(parts.into_iter().flatten().collect())
     }
 }
 
@@ -300,7 +307,7 @@ pub enum Needs {
 pub struct Store {
     /// No other store of this process has or had this number.
     pub number: u64,
-    pub place: Place,
+    pub place: Origin,
     /// The same file, if the system has it.
     disk: Option<Arc<Door>>,
     /// Somebody has closed it.
@@ -341,8 +348,8 @@ impl Store {
     pub fn open(place: Place, disk: Option<Arc<Door>>, seen: Option<Version>) -> Result<Self> {
         let here: Arc<Here> = Arc::default();
         let place = match place {
-            Place::Near(source) => Place::Near(Arc::new(Timed(source))),
-            Place::Far(source) => Place::Far(Arc::new(Seen { source, here: here.clone() })),
+            Place::Near(source) => Origin::Near(Arc::new(Timed(source))),
+            Place::Far(file) => Origin::Far(Seen { file, here: here.clone() }),
         };
         let len = place.source().size();
         let mut store = Store {
@@ -368,8 +375,8 @@ impl Store {
             changes_of_ours: None,
         };
         // Structures lead from one to the next, and many of them are where a file begins or ends.
-        if let Place::Far(_) = store.place {
-            store.expect([(0, 1), (len.saturating_sub(1), 1)]);
+        if let Origin::Far(_) = store.place {
+            store.expect([(0, 1), (len.saturating_sub(1), 1)])?;
         }
         store.ask_for_ends();
         let (head, is_open_elsewhere) = store.look(|| {
@@ -908,7 +915,7 @@ impl Store {
 
     /// Whether every read costs a wait at the moment, so that many threads should wait at the same time.
     pub fn is_waiting(&self) -> bool {
-        matches!(self.place, Place::Far(_)) || is_very_slow()
+        matches!(self.place, Origin::Far(_)) || is_very_slow()
     }
 
     /// Another number whenever the file is seen to have changed.
@@ -958,7 +965,7 @@ impl Store {
     fn raw(&self, start: u64, len: u64) -> Result<Bytes> {
         let again = self.again();
         let again = again.as_deref();
-        let size = if let Place::Far(_) = self.place { REMOTE_BLOCK } else { BLOCK };
+        let size = if let Origin::Far(_) = self.place { REMOTE_BLOCK } else { BLOCK };
         let (first, last) = (start / size, (start + len.max(1) - 1) / size);
         // Another program can have cut off the file since somebody asked how long it is.
         let gone = || Error::File(format!("{len} bytes at {} lie behind the end of the file now", start - self.base));
@@ -1016,7 +1023,7 @@ impl Store {
 
     /// Asks for the parts of `REMOTE_BLOCK` bytes in which this range is, if nobody has done so before.
     fn ask(&self, range: Range<u64>) {
-        let Place::Near(source) = &self.place else { return };
+        let Origin::Near(source) = &self.place else { return };
         let parts = range.start / REMOTE_BLOCK..range.end.min(self.size()).div_ceil(REMOTE_BLOCK);
         let mut asked = self.asked.lock();
         let new: Vec<u64> = parts.filter(|&part| asked.insert(part)).collect();
@@ -1028,70 +1035,75 @@ impl Store {
     }
 
     /// Says that structures are needed soon, by address and length. Where every read costs a wait, they come at once.
-    /// The lengths may be guesses.
-    pub fn expect(&self, structures: impl IntoIterator<Item = (u64, u64)>) {
+    /// The lengths may be guesses, and an error is one of the server.
+    pub fn expect(&self, structures: impl IntoIterator<Item = (u64, u64)>) -> Result<()> {
         let size = match self.place {
-            Place::Near(_) if !is_slow() => return,
-            Place::Near(_) => BLOCK,
-            Place::Far(_) => REMOTE_BLOCK,
+            Origin::Near(_) if !is_slow() => return Ok(()),
+            Origin::Near(_) => BLOCK,
+            Origin::Far(_) => REMOTE_BLOCK,
         };
         let most = (EXPECTED / size) as usize;
+        // Many structures can be in one block, and many blocks can be here.
+        let find_new = |numbers: &mut Vec<u64>| {
+            numbers.sort_unstable();
+            numbers.dedup();
+            let blocks = self.here.blocks.lock();
+            numbers.retain(|number| !blocks.map.contains_key(number));
+        };
         let mut numbers = vec![];
         for (address, len) in structures {
             let start = self.base.saturating_add(address);
             let end = start.saturating_add(len).min(self.size());
             if start < end {
-                numbers.extend((start / size..end.div_ceil(size)).take(most));
+                numbers.extend((start / size..end.div_ceil(size)).take(4 * most));
             }
             if numbers.len() >= 4 * most {
-                break;
+                find_new(&mut numbers);
+                if numbers.len() >= most {
+                    break;
+                }
             }
         }
-        numbers.sort_unstable();
-        numbers.dedup();
-        let blocks = self.here.blocks.lock();
-        numbers.retain(|number| !blocks.map.contains_key(number));
-        drop(blocks);
+        find_new(&mut numbers);
         numbers.truncate(most);
         // One block comes as fast when somebody reads it.
         if numbers.len() < 2 {
-            return;
+            return Ok(());
         }
         let range = |blocks: &[u64]| blocks[0] * size..self.size().min((blocks[blocks.len() - 1] + 1) * size);
         let runs: Vec<&[u64]> = numbers.chunk_by(|one, next| one + 1 == *next).collect();
         let ranges: Vec<Range<u64>> = runs.iter().map(|run| range(run)).collect();
         match &self.place {
-            Place::Near(source) => ranges.into_iter().for_each(|range| source.prepare(range)),
-            Place::Far(source) => {
-                // Who needs a structure that did not come reads it again, and gets the error.
-                let Ok(parts) = source.read_many(&ranges) else { return };
-                for ((run, range), bytes) in runs.iter().zip(&ranges).zip(parts) {
-                    if bytes.len() as u64 != range.end - range.start {
-                        continue;
-                    }
-                    for (number, block) in run.iter().zip(bytes.chunks(size as usize)) {
+            Origin::Near(source) => ranges.into_iter().for_each(|range| source.prepare(range)),
+            Origin::Far(file) => {
+                for (run, part) in runs.iter().zip(file.ask(&ranges)?) {
+                    let bytes = part.wait()?;
+                    for (number, block) in run.iter().zip((*bytes).as_ref().chunks(size as usize)) {
                         let gone = self.here.blocks.lock().keep(*number, block.into(), size);
                         drop(gone);
                     }
                 }
             }
         }
+        Ok(())
     }
 
     /// Brings ranges of a file that is far away with one question, for somebody who then reads each of them. They stay until
     /// the next call.
-    pub fn bring(&self, mut ranges: Vec<Range<u64>>) {
-        let Place::Far(source) = &self.place else { return };
+    pub fn bring(&self, mut ranges: Vec<Range<u64>>) -> Result<()> {
+        let Origin::Far(file) = &self.place else { return Ok(()) };
         ranges.sort_unstable_by_key(|range| range.start);
         let mut bytes = 0;
         ranges.retain(|range| {
-            bytes += range.end - range.start;
-            bytes <= BROUGHT
+            // Some have come together with structures.
+            let is_wanted = !file.is_known(range);
+            bytes += if is_wanted { range.end - range.start } else { 0 };
+            is_wanted && bytes <= BROUGHT
         });
-        // Who needs something that did not come reads it again, and gets the error.
-        let parts = if ranges.len() < 2 { None } else { Fetched::new(&**source, ranges).ok() };
-        let old = std::mem::replace(&mut *self.here.parts.lock(), Arc::new(parts.map_or_else(Vec::new, |it| it.parts)));
+        let parts = if ranges.len() > 1 { Coming::new(file, ranges)?.wait()?.parts } else { vec![] };
+        let old = std::mem::replace(&mut *self.here.parts.lock(), Arc::new(parts));
         drop(old);
+        Ok(())
     }
 
     /// The same as `bytes` for long structures without a checksum, which are needed again and again.

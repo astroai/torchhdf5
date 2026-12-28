@@ -28,7 +28,7 @@ use crate::read::{Elements, Race, Storage, Where, first, print, read};
 use crate::request::{Axis, Request, apart};
 use crate::seal::Seals;
 use crate::space::Space;
-use crate::store::{Needs, Place, Store};
+use crate::store::{Needs, Origin, Store};
 use crate::values::{self, Part};
 use crate::virtuals::{Mapping, Selection, are_apart};
 use crate::write::Type;
@@ -647,7 +647,7 @@ impl Dataset {
             (_, Layout::Contiguous(Some(address))) => {
                 let bytes = about.space.count() * about.datatype.size as u64;
                 let place = match (&store.place, store.disk()) {
-                    (Place::Far(remote), _) => Where::Far(&**remote),
+                    (Origin::Far(file), _) => Where::Far(file),
                     (_, Some(disk)) => Where::Disk(disk, store.is_near()),
                     _ => Where::Anywhere,
                 };

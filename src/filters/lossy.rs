@@ -1,6 +1,6 @@
 //! Filters that mostly lose something of the numbers, for which the parameters say how much.
 
-use torchhdf5_codecs::zfp::{Kind, VERSION, Zfp};
+use bolide_codecs::zfp::{Kind, VERSION, Zfp};
 
 use crate::error::{Result, damaged, unsupported};
 

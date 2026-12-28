@@ -363,7 +363,7 @@ impl FixedArray {
             let count = self.page.min(self.count - page * self.page);
             if page >= self.expected {
                 let ahead = BLOCKS_AHEAD.min(self.count.div_ceil(self.page) - page);
-                store.expect([(self.start + page * size(self.page), ahead * size(self.page))]);
+                store.expect([(self.start + page * size(self.page), ahead * size(self.page))])?;
                 self.expected = page + ahead;
             }
             let bytes = store.checked(self.start + page * size(self.page), size(count), None)?;
@@ -481,7 +481,7 @@ impl ExtensibleArray {
             let len = all.saturating_add(owner as u64 + 4);
             let at = |number: u64| address_at(head, entries + (before + number) as usize * sizes.offset);
             if i >= self.expected {
-                store.expect((number..blocks).filter_map(|number| Some((at(number).ok()??, len))));
+                store.expect((number..blocks).filter_map(|number| Some((at(number).ok()??, len))))?;
                 self.expected = first + (blocks - number) * size;
             }
             let Some(address) = at(number)? else { return Ok(Err(first + size)) };
@@ -501,7 +501,7 @@ impl ExtensibleArray {
         if i >= self.expected {
             let ahead = BLOCKS_AHEAD.min(blocks - number);
             let len = all.saturating_add(owner as u64 + 4 + 4 * pages);
-            store.expect((number..number + ahead).filter_map(|number| Some((at(number).ok()??, len))));
+            store.expect((number..number + ahead).filter_map(|number| Some((at(number).ok()??, len))))?;
             self.expected = first + ahead * size;
         }
         let Some(address) = at(number)? else { return Ok(Err(first + size)) };
@@ -579,8 +579,9 @@ impl<W: Wanted> OldTree<'_, W> {
             let near = (0..count).filter(|&i| self.cells.are_in(first(i)..=first(i + 1)));
             // Nodes have the same size, but maybe not all of them are full.
             let len = (head_len + count.max(MOST_CHILDREN) * step + key_len) as u64;
-            self.store
-                .expect(near.filter_map(|i| Some((Cursor::new(&node[i * step + key_len..]).place(sizes).ok()?, len))));
+            self.store.expect(
+                near.filter_map(|i| Some((Cursor::new(&node[i * step + key_len..]).place(sizes).ok()?, len))),
+            )?;
         }
         let mut i = 0;
         while !self.is_done && i < count {

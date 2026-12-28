@@ -20,7 +20,10 @@ pub type Held<'a> = Cow<'a, Arc<fs::File>>;
 pub struct Door(Arc<fs::File>);
 
 #[cfg(windows)]
-pub struct Door(RwLock<Option<(Arc<fs::File>, Arc<dyn Source>)>>);
+pub struct Door(RwLock<Option<Open>>);
+
+#[cfg(windows)]
+type Open = (Arc<fs::File>, Arc<dyn Source>);
 
 #[cfg(not(windows))]
 impl Door {

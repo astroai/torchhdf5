@@ -1,11 +1,13 @@
 [workspace]
-members = ["codecs", "module"]
+members = ["module"]
 
 # What torchhdf5 shares with the other readers. A program that uses several of them needs the same commit in all.
 [workspace.dependencies]
-bolide-base = { git = "https://github.com/astroai/bolide", rev = "a0fd6706e680ba0e1ccbc5c350c38721e562f9f5" }
-bolide-map = { git = "https://github.com/astroai/bolide", rev = "a0fd6706e680ba0e1ccbc5c350c38721e562f9f5" }
-bolide-pack = { git = "https://github.com/astroai/bolide", rev = "a0fd6706e680ba0e1ccbc5c350c38721e562f9f5" }
+bolide-base = { git = "https://github.com/astroai/bolide", rev = "673940746d1c0276ffbc7c089ae534c5de3d8c53" }
+bolide-codecs = { git = "https://github.com/astroai/bolide", rev = "673940746d1c0276ffbc7c089ae534c5de3d8c53" }
+bolide-far = { git = "https://github.com/astroai/bolide", rev = "673940746d1c0276ffbc7c089ae534c5de3d8c53" }
+bolide-map = { git = "https://github.com/astroai/bolide", rev = "673940746d1c0276ffbc7c089ae534c5de3d8c53" }
+bolide-pack = { git = "https://github.com/astroai/bolide", rev = "673940746d1c0276ffbc7c089ae534c5de3d8c53" }
 
 [package]
 name = "torchhdf5"
@@ -18,14 +20,16 @@ include = ["/src", "/README.md", "/docs/rust.md", "/LICENSE"]
 
 [features]
 # The classes for Python, and `python::register()`, which adds them to any extension module.
-python = ["dep:pyo3", "bolide-base/python"]
+python = ["dep:pyo3", "bolide-base/python", "bolide-far/python"]
 
 [dependencies]
 bolide-base = { workspace = true }
+bolide-codecs = { workspace = true }
+bolide-far = { workspace = true }
 bolide-map = { workspace = true }
+bolide-pack = { workspace = true }
 libc = "0.2"
 pyo3 = { version = "0.30.1", features = ["abi3-py311"], optional = true }
-torchhdf5-codecs = { path = "codecs" }
 
 [lints]
 workspace = true

@@ -553,7 +553,10 @@ def test_files_that_python_reads(path):
         io.BytesIO(path.read_bytes()),
         path.open("rb"),
         "memory://far/file.h5",
+        fsspec.open("memory://far/file.h5"),
         fsspec.open("memory://far/file.h5").open(),
+        path.as_uri(),
+        memoryview(path.read_bytes()),
     ]
     for source in sources:
         file = h5.File(source)
@@ -566,16 +569,25 @@ def test_files_that_python_reads(path):
         same(everything["images"], truth["images"][...])
     again = pickle.loads(pickle.dumps(h5.File("memory://far/file.h5")["flat"]))
     same(again[...], truth["flat"][...])
+    pieces = h5.join(["memory://far/file.h5", path, path.as_uri()], "flat")
+    same(pieces[...], np.concatenate([truth["flat"][...]] * 3))
+    with pytest.raises(FileNotFoundError):
+        h5.File("memory://far/nothing.h5")
+    with pytest.raises(TypeError, match="open for reading"):
+        h5.File(3)
+    with path.open() as text, pytest.raises(TypeError, match="mode 'rb'"):
+        h5.File(text)
 
 
 class Server:
     """Bytes that are far away. It counts the questions, and can lose a part of each answer."""
 
     def __init__(self, data, lost=0):
-        self.data, self.size, self.lost, self.count = data, len(data), lost, 0
+        self.data, self.size, self.lost, self.count, self.sent = data, len(data), lost, 0, 0
 
     def read_many(self, ranges):
         self.count += 1
+        self.sent += sum(stop - start for start, stop in ranges)
         return [self.data[start:stop] for start, stop in ranges][: len(ranges) - self.lost]
 
 
@@ -610,6 +622,35 @@ def test_questions_to_a_server(tmp_path, path):
     assert server.count - before <= 6 and len(arrays) == 100
     for i in range(100):
         same(arrays[f"{i:02}"], np.full(10_000, i))
+
+
+def test_a_server_sends_what_is_needed(tmp_path):
+    data = np.random.default_rng(0).integers(0, 9, (300, 40_000), "i4")
+    with h5py.File(tmp_path / "file.h5", "w") as file:
+        file["plain"], file["line"] = data, data.ravel()
+        file.create_dataset("chunks", data=data, chunks=(100, 40_000))
+        file.create_dataset("gzip", data=data, chunks=(10, 10_000), compression="gzip", compression_opts=1)
+    server = Server((tmp_path / "file.h5").read_bytes())
+    file = h5.File(server, cache=False)
+    for name, key, most in [
+        # Elements that are far from each other come alone, also those of a slice with steps,
+        ("plain", np.s_[:, 7], 300 * 4),
+        ("chunks", np.s_[:, 7], 300 * 4),
+        ("line", np.s_[5::30_000], 400 * 4),
+        ("plain", np.s_[[200, 3, 7], 100:200], 3 * 400),
+        # and those that are not, together with what is between them.
+        ("line", np.s_[1000:2000:3], 4000),
+        ("chunks", np.s_[7, ::2], 40_000 * 4),
+        ("gzip", np.s_[20:30, 5:7], 40_000),
+        ("gzip", np.s_[...], len(server.data)),
+        ("plain", np.s_[...], data.nbytes),
+    ]:
+        expected = data.ravel()[key] if name == "line" else data[key]
+        file[name]
+        server.sent = 0
+        same(file[name][key], expected)
+        # An index of the chunks can come first.
+        assert server.sent <= most + (0 if name in ("plain", "line") else 1 << 20), (name, key, server.sent)
 
 
 def test_wrong_files(tmp_path, path):

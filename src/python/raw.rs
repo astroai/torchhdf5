@@ -28,7 +28,7 @@ impl PyRaw {
 #[pyfunction]
 pub fn _type_of<'py>(py: Python<'py>, dataset: &Bound<'py, PyDataset>) -> PyResult<Bound<'py, PyBytes>> {
     let dataset = dataset.get().now();
-    Ok(PyBytes::new(py, &py.detach(|| dataset.kind())?.message()))
+    Ok(PyBytes::new(py, &away(py, || dataset.kind())?.message()))
 }
 
 /// The type with a name that a dataset has, or its attribute with this name. It is None if their type has no name.
@@ -37,7 +37,7 @@ pub fn _type_of<'py>(py: Python<'py>, dataset: &Bound<'py, PyDataset>) -> PyResu
 pub fn _named_type(py: Python<'_>, attributes: &Bound<'_, PyAttributes>, name: Option<&str>) -> PyResult<Py<PyAny>> {
     let own = attributes.get();
     let (home, file) = (own.home.clone(), &own.attributes.file);
-    let found = py.detach(|| {
+    let found = away(py, || {
         let address = own.attributes.named_type(name)?;
         address.map(|address| Ok::<_, Error>((address, file.at(address)?))).transpose()
     })?;
@@ -57,7 +57,7 @@ pub fn _elements<'py>(
     let now = own.now();
     let Selection { requests, shape, .. } = select(key, now.about.shape())?;
     let count = shape.iter().product();
-    let raw = py.detach(|| now.load_raw(&requests, count, threads))?;
+    let raw = away(py, || now.load_raw(&requests, count, threads))?;
     let refer = |pointer| Reference::new(&own.home, &now.file, pointer);
     let (bytes, heaps) = give_raw(py, raw, &refer)?;
     Ok((shape, bytes, heaps))
@@ -72,7 +72,7 @@ pub fn _fill_of<'py>(
     let own = dataset.get();
     let now = own.now();
     let refer = |pointer| Reference::new(&own.home, &now.file, pointer);
-    py.detach(|| now.fill_raw())?.map(|raw| give_raw(py, raw, &refer)).transpose()
+    away(py, || now.fill_raw())?.map(|raw| give_raw(py, raw, &refer)).transpose()
 }
 
 /// A reference to some elements of a dataset. None stands for no element.
@@ -91,7 +91,7 @@ pub fn _region(dataset: &Bound<'_, PyDataset>, key: &Bound<'_, PyAny>) -> PyResu
 #[pyfunction]
 pub fn _forget_name(py: Python<'_>, group: &Bound<'_, PyGroup>, name: &str) -> PyResult<Py<PyAny>> {
     let own = group.get();
-    let object = py.detach(|| own.group.forget_name(name))?;
+    let object = away(py, || own.group.forget_name(name))?;
     let address = match &object {
         Object::Group(group) => group.address,
         Object::Dataset(dataset) => dataset.about.address,
@@ -127,7 +127,7 @@ pub fn _look_in(
     let own = dataset.get();
     let dataset = &own.dataset;
     let folders = super::how::folders_of(raw, virtuals);
-    let object = py.detach(|| {
+    let object = away(py, || {
         let address = dataset.now()?.about.address;
         dataset.file.look_in(address, &folders);
         dataset.file.at(address)
@@ -144,7 +144,7 @@ pub fn _stored<'py>(
     dataset: &Bound<'py, PyDataset>,
 ) -> PyResult<Vec<(Bound<'py, PyTuple>, u32, u64, u64)>> {
     let now = dataset.get().now();
-    let all = py.detach(|| now.stored())?;
+    let all = away(py, || now.stored())?;
     all.into_iter().map(|one| Ok((PyTuple::new(py, one.start)?, one.mask, one.at, one.len))).collect()
 }
 
@@ -152,7 +152,7 @@ pub fn _stored<'py>(
 #[pyfunction]
 pub fn _name_type(py: Python<'_>, group: &Bound<'_, PyGroup>, name: &str, message: &[u8]) -> PyResult<()> {
     let (group, kind) = (&group.get().group, kind_of_message(message)?);
-    py.detach(|| group.make_type(name, &kind, Order { links: false, attributes: false }))?;
+    away(py, || group.make_type(name, &kind, Order { links: false, attributes: false }))?;
     Ok(())
 }
 
@@ -160,7 +160,7 @@ pub fn _name_type(py: Python<'_>, group: &Bound<'_, PyGroup>, name: &str, messag
 #[pyfunction]
 pub fn _have_order(py: Python<'_>, attributes: &Bound<'_, PyAttributes>) -> PyResult<bool> {
     let attributes = &attributes.get().attributes;
-    Ok(py.detach(|| attributes.have_order())?)
+    away(py, || attributes.have_order())
 }
 
 /// An attribute: the message about its type, its shape or None, its bytes, and what the heaps of the file have for them.
@@ -172,7 +172,7 @@ pub fn _attribute<'py>(
     name: &str,
 ) -> PyResult<Option<(Bound<'py, PyBytes>, Option<Vec<u64>>, Bound<'py, PyAny>, Bound<'py, PyList>)>> {
     let own = attributes.get();
-    let Some(raw) = py.detach(|| own.attributes.raw(name))? else { return Ok(None) };
+    let Some(raw) = away(py, || own.attributes.raw(name))? else { return Ok(None) };
     let refer = |pointer| Reference::new(&own.home, &own.attributes.file, pointer);
     let (bytes, heaps) = give_raw(py, raw.elements, &refer)?;
     Ok(Some((PyBytes::new(py, &raw.kind), raw.shape, bytes, heaps)))
@@ -195,7 +195,7 @@ pub fn _describe<'py>(
     address: u64,
 ) -> PyResult<(u32, Option<u32>, Vec<(u16, u8, Bound<'py, PyBytes>)>)> {
     let file = &group.get().group.file;
-    let found = py.detach(|| file.describe(address))?;
+    let found = away(py, || file.describe(address))?;
     let message = |(kind, flags, data): (u16, u8, Vec<u8>)| (kind, flags, PyBytes::new(py, &data));
     Ok((found.names, found.time, found.messages.into_iter().map(message).collect()))
 }
@@ -211,7 +211,7 @@ pub fn _to_heap<'py>(
 ) -> PyResult<Bound<'py, PyBytes>> {
     let lists: Vec<&[u8]> = lists.iter().map(|list| list.as_bytes()).collect();
     let file = &group.get().group.file;
-    let slots = py.detach(|| file.put_lists(&lists, size))?;
+    let slots = away(py, || file.put_lists(&lists, size))?;
     Ok(PyBytes::new(py, &slots))
 }
 

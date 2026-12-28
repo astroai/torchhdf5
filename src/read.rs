@@ -7,16 +7,17 @@ mod shown;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fs;
 use std::ops::Range;
 use std::sync::Arc;
 
 use bolide_base::direct::seems_cached;
 use bolide_base::recent::{self, Recent};
-use bolide_base::slow::{Ranges, Soon, Together};
+use bolide_base::slow::{Ranges, Soon};
 use bolide_base::{Source, pool, steady};
-use torchhdf5_codecs::Buffer;
-use torchhdf5_codecs::streams;
+use bolide_codecs::Buffer;
+use bolide_pack::deflate;
 
 use crate::canvas::{Canvas, Stride};
 use crate::columns::Want;
@@ -24,10 +25,10 @@ use crate::error::{Result, argument, damaged};
 use crate::filters::{Gzip, Pipeline, Room};
 use crate::index::{Cells, Place, find};
 use crate::layout::Chunks;
-use crate::near::{Ahead, Fetched};
+use crate::near::{Ahead, Coming, FAR_GAP, Fetched};
 use crate::patch::{Grid, Patch, Pieces, Row};
 use crate::request::{Request, apart};
-use crate::store::{Place as From, Remote, Store};
+use crate::store::{Origin, Seen, Store};
 use gzip::Plan;
 pub use gzip::Race;
 
@@ -37,17 +38,20 @@ const PIECE: u64 = 2 << 20;
 /// for the next one, and threads that share it in small pieces get in each other's way.
 const FROM_DISK: u64 = 64 << 20;
 /// Rows with so many bytes between them are read at once, because one read more takes as long as that.
-const GAP: u64 = 8 << 10;
+pub const GAP: u64 = 8 << 10;
 /// Rows are read at once up to so many bytes, which still fit into a cache.
-pub const AT_ONCE: u64 = 512 << 10;
+const AT_ONCE: u64 = 512 << 10;
 /// Rows with fewer elements than this are converted together.
 const FEW: usize = 64;
 /// Rows of so many bytes go right into the tensor.
 const LONG: usize = 16 << 10;
 /// A thread is worth waking for so many bytes of the tensor.
 const FOR_A_THREAD: usize = 128 << 10;
-/// So many bytes come from far away at once, and are in memory until they are decoded.
-const FAR_BATCH: u64 = 64 << 20;
+/// So many bytes come from far away together, or more if there is not enough to do for all threads. They are in memory
+/// until they are decoded.
+const FAR_BATCH: u64 = 8 << 20;
+/// So many bytes are on their way at the same time.
+const FAR_AHEAD: u64 = 64 << 20;
 /// Smaller chunks that follow each other are read together,
 const SMALL: u64 = 16 << 10;
 /// up to so many bytes.
@@ -86,7 +90,7 @@ pub enum Where<'a> {
     /// It is this file, and whether that is on a disk of this machine.
     Disk(&'a Arc<fs::File>, bool),
     /// This is the same source, which is far away.
-    Far(&'a dyn Remote),
+    Far(&'a Seen),
 }
 
 /// All about the elements that has to be known to read them.
@@ -109,8 +113,8 @@ struct Desk {
     gather: Vec<u8>,
     converted: Buffer,
     /// For several chunks at the same time.
-    rooms: [Buffer; streams::AT_ONCE],
-    unpacker: streams::Unpacker,
+    rooms: [Buffer; deflate::AT_ONCE],
+    unpacker: deflate::Unpacker,
 }
 
 /// The part of it that takes elements out of their chunk.
@@ -344,10 +348,13 @@ impl Job<'_> {
     /// Calls `work` with the places of a box in data without filters that begins at `base`, for [`Soon`].
     fn places(&self, base: u64, patch: &Patch<'_>, work: &mut dyn FnMut(Range<u64>)) {
         let size = self.size() as u64;
+        if let Some(whole) = self.dense(base, patch) {
+            return work(whole);
+        }
         let all = patch.rows(&mut |row| {
             let start = base + row.from as u64 * size;
             let step = row.step as u64 * size;
-            if step > AT_ONCE {
+            if step > GAP + size {
                 (0..row.count as u64).for_each(|i| work(start + i * step..start + i * step + size));
             } else {
                 work(start..start + (row.count as u64 - 1) * step + size);
@@ -430,12 +437,12 @@ impl Job<'_> {
             let (patch, start) = piece(number);
             self.places(start, &patch, work);
         };
-        if let Where::Far(remote) = place {
+        if let Where::Far(file) = place {
             let task = |near: &Fetched<'_>, number: usize, desk: &mut Desk| {
                 let (patch, start) = piece(number);
                 self.plain(near, start, &patch, desk)
             };
-            return self.fetch(remote, count, &ranges, &task);
+            return self.fetch(file, count, &ranges, &task);
         }
         let soon = Soon::of_copies(source, count, elements as u64 * self.size() as u64, &ranges);
         pool::try_run(count.div_ceil(at_once), threads, |batch| {
@@ -487,21 +494,17 @@ impl Job<'_> {
         {
             return Ok(());
         }
-        let size = self.size() as u64;
         if let Some(row) = patch.only_row()
             && self.is_direct(&row)
         {
             return self.direct(source, base, &row);
         }
         let Desk { packed, gather, converted, .. } = desk;
-        let (count, last) = patch.extent();
-        let span = (last + 1 - patch.from) as u64 * size;
-        if span <= AT_ONCE && count as u64 * size >= span / 2 && patch.row() * self.size() < LONG {
-            let range = base + patch.from as u64 * size..base + (last + 1) as u64 * size;
+        if let Some(range) = self.dense(base, patch) {
             let bytes = match source.view(range.clone()) {
                 Some(bytes) => bytes,
                 None => {
-                    let packed = packed.sized(span as usize)?;
+                    let packed = packed.sized((range.end - range.start) as usize)?;
                     source.read_at(packed, range.start)?;
                     packed
                 }
@@ -509,6 +512,15 @@ impl Job<'_> {
             return self.unpack(bytes, patch.from, patch, &mut Unpack { gather, converted });
         }
         self.rows(source, base, &mut |work| patch.rows(work), desk)
+    }
+
+    /// The bytes from the first element of a box to its last one, if it has so many of them that one read brings all.
+    fn dense(&self, base: u64, patch: &Patch<'_>) -> Option<Range<u64>> {
+        let size = self.size() as u64;
+        let (count, last) = patch.extent();
+        let span = (last + 1 - patch.from) as u64 * size;
+        let is_dense = span <= AT_ONCE && count as u64 * size >= span / 2 && patch.row() * self.size() < LONG;
+        is_dense.then(|| base + patch.from as u64 * size..base + (last + 1) as u64 * size)
     }
 
     /// Whether a row can go right into the tensor.
@@ -549,7 +561,8 @@ impl Job<'_> {
         let mut end = 0;
         all(&mut |row| {
             // A long row with gaps can have more bytes than fit into memory at once.
-            let at_most = (AT_ONCE / (row.step as u64 * size)).max(1) as usize;
+            let step = row.step as u64 * size;
+            let at_most = if step > GAP + size { 1 } else { (AT_ONCE / step).max(1) as usize };
             for part in 0..row.count.div_ceil(at_most) {
                 let done = part * at_most;
                 let row = Row {
@@ -580,30 +593,48 @@ impl Job<'_> {
         flush(&mut rows, end)
     }
 
-    /// Does tasks with bytes from far away. First all bytes of some tasks come at once, and then threads work on them.
+    /// Does tasks with bytes from far away. While threads work on some, the bytes of the next ones are on their way.
     fn fetch(
         &self,
-        remote: &dyn Remote,
+        file: &Seen,
         count: usize,
         ranges: &Ranges<'_>,
         task: &(dyn Fn(&Fetched<'_>, usize, &mut Desk) -> Result<()> + Sync),
     ) -> Result<()> {
-        let mut next = 0;
-        while next < count {
-            let (first, mut bytes, mut wanted) = (next, 0, vec![]);
-            while next < count && bytes < FAR_BATCH {
-                let mut together = Together::new(|range: Range<u64>| {
-                    bytes += range.end - range.start;
-                    wanted.push(range);
+        // Those of the next tasks, and how many bytes they have with what comes between them.
+        let batch = |first: usize| {
+            let (mut next, mut bytes, mut wanted) = (first, 0, Vec::<Range<u64>>::new());
+            while next < count && (bytes < FAR_BATCH || next - first < self.threads && bytes < FAR_AHEAD) {
+                ranges(next, &mut |range| match wanted.last_mut() {
+                    Some(last) if (last.start..=last.end.saturating_add(FAR_GAP)).contains(&range.start) => {
+                        bytes += range.end.saturating_sub(last.end);
+                        last.end = last.end.max(range.end);
+                    }
+                    _ => {
+                        bytes += range.end - range.start;
+                        wanted.push(range);
+                    }
                 });
-                ranges(next, &mut |range| together.add(range));
-                together.finish();
                 next += 1;
             }
-            let near = Fetched::new(remote, wanted)?;
-            pool::try_run(next - first, self.threads, |i| with_desk(|desk| task(&near, first + i, desk)))?;
+            (first..next, bytes, wanted)
+        };
+        let (mut coming, mut here) = (VecDeque::new(), None);
+        let (mut next, mut on_their_way) = (0, 0);
+        loop {
+            while next < count && on_their_way < FAR_AHEAD {
+                let (numbers, bytes, wanted) = batch(next);
+                (next, on_their_way) = (numbers.end, on_their_way + bytes);
+                coming.push_back((numbers, bytes, Coming::new(file, wanted)?));
+            }
+            if let Some((numbers, near)) = here.take() {
+                let Range { start, end } = numbers;
+                pool::try_run(end - start, self.threads, |i| with_desk(|desk| task(&near, start + i, desk)))?;
+            }
+            let Some((numbers, bytes, some)) = coming.pop_front() else { return Ok(()) };
+            here = Some((numbers, some.wait()?));
+            on_their_way -= bytes;
         }
-        Ok(())
     }
 
     fn chunked(
@@ -686,8 +717,8 @@ impl Job<'_> {
         let work = if is_known { wanted } else { unpacked };
         let threads = self.threads.min(work.div_ceil(FOR_A_THREAD)).max(1);
         let ranges = |i: usize, work: &mut dyn FnMut(Range<u64>)| decoder.places(store, &tasks[i], work);
-        if let From::Far(remote) = &store.place {
-            return self.fetch(&**remote, tasks.len(), &ranges, &|near, i, desk| {
+        if let Origin::Far(file) = &store.place {
+            return self.fetch(file, tasks.len(), &ranges, &|near, i, desk| {
                 let known = decoder.known(&tasks[i]);
                 decoder.task(store, near, &tasks[i], known.as_deref().map_or(Have::Nothing, Have::Numbers), desk)
             });
@@ -700,7 +731,7 @@ impl Job<'_> {
         });
         let mut at_once = tasks.len().div_ceil(threads * 16).clamp(1, 256);
         if gzip.is_some() {
-            at_once = at_once.next_multiple_of(streams::AT_ONCE);
+            at_once = at_once.next_multiple_of(deflate::AT_ONCE);
         }
         if let Some(disk) = store.disk()
             && direct::chunked(&decoder, disk, store, &tasks, gzip.as_ref(), (at_once, threads), bytes)?

@@ -293,7 +293,7 @@ impl<'a> Table<'a> {
             }
         };
         let child = |i: usize| Cursor::new(&node[i * step + sizes.length..]).place(sizes);
-        self.store.expect(children.clone().filter_map(|i| Some((child(i).ok()?, LIST))));
+        self.store.expect(children.clone().filter_map(|i| Some((child(i).ok()?, LIST))))?;
         for i in children {
             let child = child(i)?;
             if here > 0 {

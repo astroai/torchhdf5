@@ -13,7 +13,7 @@ pub struct PyAttributes {
 impl PyAttributes {
     /// The names of all of them.
     fn keys(&self, py: Python<'_>) -> PyResult<Vec<String>> {
-        Ok(py.detach(|| self.attributes.names())?)
+        away(py, || self.attributes.names())
     }
 
     /// The values of all of them.
@@ -23,7 +23,7 @@ impl PyAttributes {
 
     /// The names, each with its value.
     fn items(&self, py: Python<'_>) -> PyResult<Vec<(String, Py<PyAny>)>> {
-        let all = py.detach(|| self.attributes.load())?;
+        let all = away(py, || self.attributes.load())?;
         all.into_iter().map(|(name, parts)| Ok((name, self.value(py, parts)?))).collect()
     }
 
@@ -57,7 +57,7 @@ impl PyAttributes {
         value.check_home(Some(&self.attributes.file))?;
         let shape = shape.map(axes).transpose()?.unwrap_or_else(|| value.shape().to_vec());
         let set = || value.with(|data, _| self.attributes.set(name, &data, &shape, kind.as_ref()));
-        Ok(data.py().detach(set)?)
+        away(data.py(), set)
     }
 
     /// The same as `attrs[name] = value`.
@@ -74,7 +74,7 @@ impl PyAttributes {
         if !self.__contains__(py, name)? {
             return Err(PyKeyError::new_err(name.to_string()));
         }
-        Ok(py.detach(|| self.attributes.remove(name))?)
+        away(py, || self.attributes.remove(name))
     }
 
     /// Removes an attribute, and the answer is its value.
@@ -111,7 +111,7 @@ impl PyAttributes {
 
 impl PyAttributes {
     fn find(&self, py: Python<'_>, name: &str) -> PyResult<Option<Py<PyAny>>> {
-        let found = py.detach(|| self.attributes.get(name))?;
+        let found = away(py, || self.attributes.get(name))?;
         found.map(|parts| self.value(py, parts)).transpose()
     }
 
@@ -142,7 +142,7 @@ impl Reference {
 impl Reference {
     /// The object to which it leads.
     pub fn open(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let object = py.detach(|| self.file.at(self.file.address_now(self.address(), None, self.version)?))?;
+        let object = away(py, || self.file.at(self.file.address_now(self.address(), None, self.version)?))?;
         wrap(py, self.home.clone(), object, Way::at(&self.file, self.address()))
     }
 

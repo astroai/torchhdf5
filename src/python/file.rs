@@ -58,7 +58,7 @@ impl PyFile {
         let (others, locks, folders) = (others_of(other_files)?, more.locks, more.folders.clone());
         let options = Options { cache, others, fill_missing, while_written, locks, folders };
         let file = if mode == Mode::Read {
-            open_file(&source, &options)?
+            open_file(source.py(), Given::of(&source)?, &options)?
         } else {
             mode.open(&source, &more, &options, threads)?
         };
@@ -88,21 +88,21 @@ impl PyFile {
     /// Writes what is in memory to the file, so that other programs see it.
     fn flush(slf: &Bound<'_, Self>) -> PyResult<()> {
         let file = slf.as_super().get().group.file.clone();
-        Ok(slf.py().detach(|| file.flush())?)
+        away(slf.py(), || file.flush())
     }
 
     /// Lets other programs read the file while it changes (SWMR), also those with the HDF5 library. They see what was written
     /// before the last `flush`. The file has to be made with `libver="latest"`.
     fn share(slf: &Bound<'_, Self>) -> PyResult<()> {
         let file = slf.as_super().get().group.file.clone();
-        Ok(slf.py().detach(|| file.share())?)
+        away(slf.py(), || file.share())
     }
 
     /// Writes what is in memory to the file, and closes it. After that, neither it nor its datasets can be used, and other
     /// programs can change it. Tensors that it has given out stay as they are.
     fn close(slf: &Bound<'_, Self>) -> PyResult<()> {
         let file = slf.as_super().get().group.file.clone();
-        Ok(slf.py().detach(|| file.close())?)
+        away(slf.py(), || file.close())
     }
 
     /// Whether it can be used, which it cannot after `close`.

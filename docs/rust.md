@@ -101,4 +101,54 @@ file.finish()?;
 # }
 ```
 
-`codecs/` is a crate of its own with the encoders and decoders, for other formats that use the same ones, such as Zarr.
+A file can also be on a server. Then something that can get its bytes is a `far::Store`. It gets many questions at once,
+and does not wait for any answer:
+
+```rust
+use std::sync::Arc;
+use torchhdf5::far::{Answer, FarFile, Part, Store, Wanted};
+use torchhdf5::{Data, DType, File, Object, Options, Packing, Place, Result, Shared, Writer};
+
+/// This one has the bytes in memory.
+struct Memory(Vec<u8>);
+
+struct Ready(Vec<u8>);
+
+impl Store for Memory {
+    fn ask(&self, wanted: &[Wanted]) -> Result<Vec<Box<dyn Answer>>> {
+        let bytes = |part| match part {
+            Part::Between(start, end) => &self.0[start as usize..end as usize],
+            Part::Last(count) => &self.0[self.0.len() - count as usize..],
+            Part::Whole(_) => &self.0[..],
+        };
+        Ok(wanted.iter().map(|wanted| Box::new(Ready(bytes(wanted.part).to_vec())) as Box<dyn Answer>).collect())
+    }
+
+    fn size(&self) -> Result<u64> {
+        Ok(self.0.len() as u64)
+    }
+}
+
+impl Answer for Ready {
+    fn wait(self: Box<Self>) -> Result<Option<Shared>> {
+        Ok(Some(Arc::new(self.0)))
+    }
+}
+
+# fn main() -> Result<()> {
+# let path = std::env::temp_dir().join(format!("far-{}.h5", std::process::id()));
+# let mut file = Writer::create(&path, false, None)?;
+# file.write("numbers", Data::Numbers(DType::UInt8, &[1, 2, 3, 4]), &[4], &Packing::default())?;
+# file.finish()?;
+# let bytes = std::fs::read(&path).unwrap();
+# std::fs::remove_file(path).unwrap();
+let place = Place::Far(Arc::new(FarFile::open(Arc::new(Memory(bytes)))?));
+let file = File::new(place, None, Options::default())?;
+let Some(Object::Dataset(numbers)) = file.root().get("numbers")? else { panic!("it is not there") };
+assert_eq!(numbers.about.shape(), [4]);
+# Ok(())
+# }
+```
+
+The encoders and decoders are in the crate `bolide-codecs`, for other formats that use the same ones, such as Zarr.
+What reads files on servers is `bolide-far`.

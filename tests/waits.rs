@@ -7,8 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bolide_base::array::Shared;
 use bolide_base::{DType, Result, Source};
-use torchhdf5::{Data, File, Options, Packing, Place, Remote, Split, Writer, load_many, whole};
+use torchhdf5::far::{Answer, FarFile, Part, Store, Wanted};
+use torchhdf5::{Data, File, Options, Packing, Place, Split, Writer, load_many, whole};
 
 /// A file on a disk that takes 10 milliseconds to answer, in pages, as the memory of the system has them.
 struct Distant {
@@ -29,22 +31,12 @@ impl Distant {
     }
 
     /// The answer is when the last page is here, and whether somebody asked for all of them before.
-    fn ask(&self, range: &Range<u64>) -> (Option<Instant>, bool) {
+    fn look(&self, range: &Range<u64>) -> (Option<Instant>, bool) {
         let soon = Instant::now() + Duration::from_millis(10);
         let mut pages = self.pages.lock().unwrap();
         let pages = &mut pages[range.start as usize / PAGE..(range.end as usize).div_ceil(PAGE)];
         let was_asked = pages.iter().all(Option::is_some);
         (pages.iter_mut().map(|page| *page.get_or_insert(soon)).max(), was_asked)
-    }
-
-    fn read(&self, ranges: &[Range<u64>]) {
-        let answers: Vec<_> = ranges.iter().map(|range| self.ask(range)).collect();
-        if answers.iter().any(|answer| !answer.1) {
-            self.surprises.fetch_add(1, Ordering::Relaxed);
-        }
-        if let Some(until) = answers.iter().filter_map(|answer| answer.0).max() {
-            thread::sleep(until.saturating_duration_since(Instant::now()));
-        }
     }
 }
 
@@ -54,22 +46,53 @@ impl Source for Distant {
     }
 
     fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
-        let range = at..at + out.len() as u64;
-        self.read(std::slice::from_ref(&range));
+        let (until, was_asked) = self.look(&(at..at + out.len() as u64));
+        if !was_asked {
+            self.surprises.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(until) = until {
+            thread::sleep(until.saturating_duration_since(Instant::now()));
+        }
         out.copy_from_slice(&self.bytes[at as usize..][..out.len()]);
         Ok(())
     }
 
     fn prepare(&self, range: Range<u64>) {
         assert!(range.end <= self.size(), "{range:?} of {}", self.size());
-        self.ask(&range);
+        self.look(&range);
     }
 }
 
-impl Remote for Distant {
-    fn read_many(&self, ranges: &[Range<u64>]) -> Result<Vec<Vec<u8>>> {
-        self.read(ranges);
-        Ok(ranges.iter().map(|range| self.bytes[range.start as usize..range.end as usize].to_vec()).collect())
+/// The same file on a server. Here each round of questions is a wait: those that somebody asks after an answer to one of
+/// the round before.
+struct Server(Arc<Distant>);
+
+struct Late {
+    file: Arc<Distant>,
+    range: Range<usize>,
+    round: usize,
+}
+
+impl Store for Server {
+    fn ask(&self, wanted: &[Wanted]) -> Result<Vec<Box<dyn Answer>>> {
+        let round = self.0.surprises.load(Ordering::SeqCst);
+        let answer = |wanted: &Wanted| {
+            let Part::Between(start, end) = wanted.part else { panic!("{wanted:?}") };
+            Box::new(Late { file: self.0.clone(), range: start as usize..end as usize, round }) as Box<dyn Answer>
+        };
+        Ok(wanted.iter().map(answer).collect())
+    }
+
+    fn size(&self) -> Result<u64> {
+        Ok(self.0.size())
+    }
+}
+
+impl Answer for Late {
+    fn wait(self: Box<Self>) -> Result<Option<Shared>> {
+        // Only the first one of a round waits.
+        let _ = self.file.surprises.compare_exchange(self.round, self.round + 1, Ordering::SeqCst, Ordering::SeqCst);
+        Ok(Some(Arc::new(self.file.bytes[self.range].to_vec())))
     }
 }
 
@@ -107,7 +130,11 @@ fn many_questions_are_one_wait() {
     for is_far in [false, true] {
         let check_most = |most: usize, work: &dyn Fn(&Arc<File>)| {
             let source = Distant::new(&path);
-            let place = if is_far { Place::Far(source.clone()) } else { Place::Near(source.clone()) };
+            let place = if is_far {
+                Place::Far(Arc::new(FarFile::open(Arc::new(Server(source.clone()))).unwrap()))
+            } else {
+                Place::Near(source.clone())
+            };
             let file = File::new(place, None, Options::default()).unwrap();
             work(&file);
             let waits = source.surprises.load(Ordering::Relaxed);

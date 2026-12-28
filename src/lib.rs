@@ -46,7 +46,10 @@ mod values;
 mod virtuals;
 mod write;
 
+pub use bolide_base::array::Shared;
 pub use bolide_base::{Array, DType, Error, Result, Source};
+/// Files on servers. Whoever can get their bytes is a [`far::Store`].
+pub use bolide_far as far;
 pub use change::{Copying, NewFile, Order};
 pub use columns::{Column, Item};
 pub use dataset::{About, Ask, Dataset, whole};
@@ -61,7 +64,7 @@ pub use raw::{Described, InHeap, Raw, RawAttribute};
 pub use request::{Axis, List, Request};
 pub use space::Space;
 pub use sparse::spread;
-pub use store::{Place, Remote};
+pub use store::Place;
 pub use stored::Stored;
 pub use values::{Part, Pointer, Texts, Values, load_many, load_many_into};
 pub use virtuals::boxes;

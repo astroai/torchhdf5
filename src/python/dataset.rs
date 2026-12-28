@@ -150,7 +150,7 @@ impl PyDataset {
     #[getter]
     fn fillvalue(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let dataset = self.now();
-        let parts = py.detach(|| dataset.fill_value())?;
+        let parts = away(py, || dataset.fill_value())?;
         let refer = |pointer| Reference::new(&self.home, &dataset.file, pointer);
         Ok(plain(py, parts, &refer)?.unbind())
     }
@@ -237,14 +237,14 @@ impl PyDataset {
 
     /// Looks at the file again. If another program has made the dataset longer meanwhile, `shape` says so from now on.
     fn refresh(&self, py: Python<'_>) -> PyResult<()> {
-        let new = py.detach(|| self.now().refreshed())?;
+        let new = away(py, || self.now().refreshed())?;
         *self.newer.lock() = Some(new);
         Ok(())
     }
 
     /// Writes what is in memory to the file, so that other programs see it.
     fn flush(&self, py: Python<'_>) -> PyResult<()> {
-        Ok(py.detach(|| self.dataset.file.flush())?)
+        away(py, || self.dataset.file.flush())
     }
 
     /// Changes elements: `dataset[10:20] = tensor`. A single value counts for all of them, and otherwise the shapes have to
@@ -273,7 +273,7 @@ impl PyDataset {
                 shape
             }
         };
-        Ok(py.detach(|| now.resize(&shape))?)
+        away(py, || now.resize(&shape))
     }
 
     /// The chunk that begins at `offset`, packed as it is in the file, and a number with a bit for each filter that it was
@@ -284,7 +284,7 @@ impl PyDataset {
         offset: &Bound<'_, PyAny>,
     ) -> PyResult<(u32, Bound<'py, PyBytes>)> {
         let (now, start) = (self.now(), axes::<u64>(offset)?);
-        match py.detach(|| now.packed(&start))? {
+        match away(py, || now.packed(&start))? {
             Some((mask, bytes)) => Ok((mask, PyBytes::new(py, &bytes))),
             None => Err(PyKeyError::new_err(format!("nobody has written the chunk that begins at {start:?}"))),
         }
@@ -306,7 +306,7 @@ impl PyDataset {
             Err(_) => PyMemoryView::from(data)?.call_method0("tobytes")?.cast_into()?,
         };
         let bytes = data.as_bytes();
-        Ok(py.detach(|| now.put_packed(&start, filter_mask, bytes))?)
+        away(py, || now.put_packed(&start, filter_mask, bytes))
     }
 
     /// Adds rows at the end of the first axis.
@@ -315,7 +315,7 @@ impl PyDataset {
         let is_list = matches!(&now.about.columns[..], [column] if matches!(column.item, Item::List(_)));
         let value = if is_list { Value::like(data, &change::a_list())? } else { Value::of(data)? };
         value.check_home(Some(&now.file))?;
-        Ok(data.py().detach(|| value.with(|data, shape| now.append(&data, shape)))?)
+        away(data.py(), || value.with(|data, shape| now.append(&data, shape)))
     }
 
     /// Writes an array or a tensor. `source_sel` is an index for `source`, and `dest_sel` one for the dataset.
@@ -358,25 +358,25 @@ impl PyDataset {
     /// Makes this dataset one that says what is where along an axis of others, such as times or wavelengths.
     #[pyo3(signature = (name=""))]
     fn make_scale(&self, py: Python<'_>, name: &str) -> PyResult<()> {
-        Ok(py.detach(|| self.now().make_scale(Some(name)))?)
+        away(py, || self.now().make_scale(Some(name)))
     }
 
     /// Whether it is such a dataset.
     #[getter]
     fn is_scale(&self, py: Python<'_>) -> PyResult<bool> {
-        Ok(py.detach(|| self.now().is_scale())?)
+        away(py, || self.now().is_scale())
     }
 
     fn _set_label(&self, py: Python<'_>, axis: usize, label: &str) -> PyResult<()> {
-        Ok(py.detach(|| self.now().set_label(axis, label))?)
+        away(py, || self.now().set_label(axis, label))
     }
 
     fn _attach_scale(&self, py: Python<'_>, axis: usize, scale: &PyDataset) -> PyResult<()> {
-        Ok(py.detach(|| self.now().attach_scale(axis, &scale.now()))?)
+        away(py, || self.now().attach_scale(axis, &scale.now()))
     }
 
     fn _detach_scale(&self, py: Python<'_>, axis: usize, scale: &PyDataset) -> PyResult<()> {
-        Ok(py.detach(|| self.now().detach_scale(axis, &scale.now()))?)
+        away(py, || self.now().detach_scale(axis, &scale.now()))
     }
 
     /// The place of this dataset, which can be an element or an attribute somewhere else in the file.
@@ -525,7 +525,7 @@ impl PyDataset {
                 _ => damaged("a sparse matrix has something that is no number"),
             }
         };
-        let rows = py.detach(|| {
+        let rows = away(py, || {
             let (values, places) = (numbers(&dataset, dtype)?, numbers(&places, Some(DType::Int64))?);
             let kept = kept.as_ref().map(|(new, width)| (&new[..], *width));
             sparse::spread(&values, &places, &offsets, columns, kept, threads)
@@ -543,7 +543,7 @@ impl PyDataset {
     /// has made the dataset of others, that is one entry for each of them.
     fn _sealed<'py>(&self, py: Python<'py>, names: Vec<String>) -> PyResult<(PyDataset, Vec<Noted<'py>>)> {
         let (dataset, names) = (self.now(), Arc::from(names));
-        let (sealed, notes) = py.detach(|| dataset.sealed(&names))?;
+        let (sealed, notes) = away(py, || dataset.sealed(&names))?;
         let refer = |pointer| Reference::new(&self.home, &dataset.file, pointer);
         let values = |notes: Notes| {
             let attributes = PyDict::new(py);
@@ -600,7 +600,7 @@ impl PyDataset {
         };
         let bytes = selection.shape.iter().fold(dtype.size(), |all, &length| all.saturating_mul(length));
         let threads = give::is_worker(py, bytes).then_some(1);
-        let found = py.detach(|| {
+        let found = away(py, || {
             let ask = Ask { column: 0, dtype: None };
             let found = dataset.load(&selection.requests, &selection.shape, &[ask], threads)?;
             let Some(Values::Numbers(raw)) = found.into_iter().next().map(|part| part.values) else {
@@ -768,14 +768,14 @@ impl PyDataset {
         }
         let to = self.home.goal.begin(py);
         let found = if let Some(dtype) = complex {
-            to.give(py.detach(|| dataset.load_pairs(&requests, &shape, dtype, threads))?)?
+            to.give(away(py, || dataset.load_pairs(&requests, &shape, dtype, threads))?)?
         } else if let [ask] = asks[..]
             && about.columns[ask.column].names.len() == depth
             && let Some(there) = to.bring(dataset, &requests, &shape, &asks, threads)?
         {
             there
         } else {
-            let mut parts = py.detach(|| dataset.load(&requests, &shape, &asks, threads))?;
+            let mut parts = away(py, || dataset.load(&requests, &shape, &asks, threads))?;
             parts.iter_mut().for_each(|part| drop(part.names.drain(..depth)));
             let refer = |pointer| Reference::new(&self.home, &dataset.file, pointer);
             give(&to, parts, shape.is_empty(), &refer)?
@@ -813,7 +813,7 @@ impl PyDataset {
             return Err(PyValueError::new_err(format!("out has numbers of another type: {}", view.dtype().name())));
         }
         let dtype = view.dtype();
-        py.detach(|| match asks {
+        away(py, || match asks {
             [ask] => dataset.load_into(view.bytes_mut()?, requests, Ask { dtype: Some(dtype), ..*ask }, threads),
             _ => dataset.load_pairs_into(view.bytes_mut()?, requests, dtype, threads),
         })?;

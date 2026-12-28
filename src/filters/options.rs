@@ -1,6 +1,6 @@
 //! What a new dataset says about its filters.
 
-use torchhdf5_codecs::{Blosc, BloscCodec, Sort};
+use bolide_codecs::{Blosc, BloscCodec, Sort};
 
 use super::{Filter, id, own};
 use crate::datatype::{Class, Datatype};

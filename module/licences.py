@@ -47,7 +47,7 @@ def cargo(*args: str) -> str:
     return subprocess.run(["cargo", *args, "--locked"], cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True).stdout
 
 
-def packages_of_others() -> list[dict]:
+def packages() -> list[dict]:
     """What the module needs when it runs, on any platform."""
     tree = cargo(
         *("tree", "--package=torchhdf5-module", "--edges=normal,no-proc-macro", "--target=all"),
@@ -55,13 +55,14 @@ def packages_of_others() -> list[dict]:
     )
     linked = {tuple(line.split()[:2]) for line in tree.splitlines() if line}
     packages = json.loads(cargo("metadata", "--format-version=1"))["packages"]
-    from_registry = (p for p in packages if (p["source"] or "").startswith("registry+"))
-    return sorted((p for p in from_registry if (p["name"], f"v{p['version']}") in linked), key=lambda p: p["name"])
+    return sorted((p for p in packages if (p["name"], f"v{p['version']}") in linked), key=lambda p: p["name"])
 
 
 def notices() -> str:
-    text = ABOUT
-    for package in packages_of_others():
+    text, needed = ABOUT, packages()
+    for package in needed:
+        if not (package["source"] or "").startswith("registry+"):
+            continue
         name, licence = package["name"], package["license"]
         files = MORE.get(name) or FILES.get(licence)
         if files is None:
@@ -70,9 +71,10 @@ def notices() -> str:
         text += f"\n{'=' * 78}\n{name} {package['version']} ({licence})\n{package['repository']}\n"
         for file in files:
             text += f"{'-' * 78}\n\n{(folder / file).read_text(encoding='utf-8').strip()}\n\n"
+    codecs = next(Path(p["manifest_path"]).parent for p in needed if p["name"] == "bolide-codecs")
     for name, address in MODELS.items():
-        text += f"\n{'=' * 78}\n{name}, whose format codecs/src reads with code of its own\n{address}\n"
-        text += f"{'-' * 78}\n\n{(ROOT / 'codecs/licences' / name).with_suffix('.txt').read_text(encoding='utf-8').strip()}\n\n"
+        text += f"\n{'=' * 78}\n{name}, whose format bolide-codecs reads with code of its own\n{address}\n"
+        text += f"{'-' * 78}\n\n{(codecs / 'licences' / f'{name}.txt').read_text(encoding='utf-8').strip()}\n\n"
     return text
 
 

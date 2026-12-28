@@ -6,8 +6,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bolide_base::Source;
+use bolide_base::array::Shared;
 use libfuzzer_sys::fuzz_target;
-use torchhdf5::{Ask, Axis, Dataset, File, Object, Options, Others, Place, Remote, Request, load_many};
+use torchhdf5::far::{Answer, FarFile, Part, Store, Wanted};
+use torchhdf5::{Ask, Axis, Dataset, File, Object, Options, Others, Place, Request, load_many};
 
 struct Memory(Vec<u8>);
 
@@ -29,19 +31,25 @@ impl Source for Memory {
 /// The same as something that is far away, so that all that is read ahead of time is read too.
 struct Distant(Memory);
 
-impl Source for Distant {
-    fn size(&self) -> u64 {
-        self.0.size()
+struct Ready(Vec<u8>);
+
+impl Store for Distant {
+    fn ask(&self, wanted: &[Wanted]) -> torchhdf5::Result<Vec<Box<dyn Answer>>> {
+        let answer = |wanted: &Wanted| {
+            let Part::Between(start, end) = wanted.part else { panic!("{wanted:?}") };
+            Ok(Box::new(Ready(self.0.read_range(start..end)?)) as Box<dyn Answer>)
+        };
+        wanted.iter().map(answer).collect()
     }
 
-    fn read_at(&self, out: &mut [u8], at: u64) -> torchhdf5::Result<()> {
-        self.0.read_at(out, at)
+    fn size(&self) -> torchhdf5::Result<u64> {
+        Ok(self.0.size())
     }
 }
 
-impl Remote for Distant {
-    fn read_many(&self, ranges: &[Range<u64>]) -> torchhdf5::Result<Vec<Vec<u8>>> {
-        ranges.iter().map(|range| self.0.read_range(range.clone())).collect()
+impl Answer for Ready {
+    fn wait(self: Box<Self>) -> torchhdf5::Result<Option<Shared>> {
+        Ok(Some(Arc::new(self.0)))
     }
 }
 
@@ -77,7 +85,12 @@ fuzz_target!(|data: &[u8]| {
     let options = Options { others: Others::Never, fill_missing: true, while_written: true, ..Options::default() };
     let memory = Memory(data.to_vec());
     let is_far = data.len() % 2 == 1;
-    let place = if is_far { Place::Far(Arc::new(Distant(memory))) } else { Place::Near(Arc::new(memory)) };
+    let place = if is_far {
+        let Ok(file) = FarFile::open(Arc::new(Distant(memory))) else { return };
+        Place::Far(Arc::new(file))
+    } else {
+        Place::Near(Arc::new(memory))
+    };
     let Ok(file) = File::new(place, None, options) else { return };
     if is_far && let Ok(objects) = file.root().walk() {
         let datasets = objects.into_iter().filter_map(|(_, object)| match object {

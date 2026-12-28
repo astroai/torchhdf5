@@ -147,8 +147,9 @@ kept in a file: see [Writing](writing.md#virtual-datasets).
 ## Files somewhere else
 
 `h5.File("s3://bucket/data.h5")` and `h5.File("https://…/data.h5")` read files from afar with
-[fsspec](https://filesystem-spec.readthedocs.io), which you install with what it needs for that kind of address. It asks
-for all parts of a request at once. An object that is open for reading works as well, and so do the bytes of a file:
+[fsspec](https://filesystem-spec.readthedocs.io), which you install with what it needs for that kind of address. Many
+parts are on their way at the same time, and the next ones come while threads unpack the first. An object that is open for
+reading works as well, and so do the bytes of a file:
 
 ```python
 from pathlib import Path

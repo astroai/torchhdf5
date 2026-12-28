@@ -1,6 +1,6 @@
 //! Filters that cut a chunk into blocks and pack each of them.
 
-use torchhdf5_codecs::{Buffer, Decoder, Encoder, shuffle_bits_into};
+use bolide_codecs::{Buffer, Decoder, Encoder, shuffle_bits_into};
 
 use super::Filter;
 use crate::error::{Result, damaged, unsupported};
@@ -20,7 +20,7 @@ pub fn lz4(packed: &[u8], out: &mut [u8]) -> Result<usize> {
         packed = rest;
         if part.len() == out.len() {
             out.copy_from_slice(part);
-        } else if torchhdf5_codecs::lz4(part, out)? != out.len() {
+        } else if bolide_codecs::lz4(part, out)? != out.len() {
             return damaged("a block of lz4 has another size");
         }
     }
@@ -59,7 +59,7 @@ pub fn bitshuffle(filter: &Filter, packed: &[u8], out: &mut [u8], decoder: &mut 
             let part = next(&mut packed, u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize)?;
             let sorted = &mut sorted[..out.len()];
             let n = match codec {
-                2 => torchhdf5_codecs::lz4(part, sorted)?,
+                2 => bolide_codecs::lz4(part, sorted)?,
                 3 => decoder.zstd(part, sorted)?,
                 _ => return unsupported(format!("bitshuffle with the codec {codec} is not known")),
             };

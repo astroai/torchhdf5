@@ -11,7 +11,7 @@ checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 [[package]]
 name = "bolide-base"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=a0fd6706e680ba0e1ccbc5c350c38721e562f9f5#a0fd6706e680ba0e1ccbc5c350c38721e562f9f5"
+source = "git+https://github.com/astroai/bolide?rev=673940746d1c0276ffbc7c089ae534c5de3d8c53#673940746d1c0276ffbc7c089ae534c5de3d8c53"
 dependencies = [
  "bolide-map",
  "libc",
@@ -19,9 +19,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "bolide-codecs"
+version = "0.1.0"
+source = "git+https://github.com/astroai/bolide?rev=673940746d1c0276ffbc7c089ae534c5de3d8c53#673940746d1c0276ffbc7c089ae534c5de3d8c53"
+dependencies = [
+ "bolide-base",
+ "bolide-pack",
+ "bzip2",
+ "libdeflater",
+ "lz4_flex",
+ "snap",
+ "zstd-safe",
+]
+
+[[package]]
+name = "bolide-far"
+version = "0.1.0"
+source = "git+https://github.com/astroai/bolide?rev=673940746d1c0276ffbc7c089ae534c5de3d8c53#673940746d1c0276ffbc7c089ae534c5de3d8c53"
+dependencies = [
+ "bolide-base",
+]
+
+[[package]]
 name = "bolide-map"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=a0fd6706e680ba0e1ccbc5c350c38721e562f9f5#a0fd6706e680ba0e1ccbc5c350c38721e562f9f5"
+source = "git+https://github.com/astroai/bolide?rev=673940746d1c0276ffbc7c089ae534c5de3d8c53#673940746d1c0276ffbc7c089ae534c5de3d8c53"
 dependencies = [
  "libc",
 ]
@@ -29,7 +51,7 @@ dependencies = [
 [[package]]
 name = "bolide-pack"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=a0fd6706e680ba0e1ccbc5c350c38721e562f9f5#a0fd6706e680ba0e1ccbc5c350c38721e562f9f5"
+source = "git+https://github.com/astroai/bolide?rev=673940746d1c0276ffbc7c089ae534c5de3d8c53#673940746d1c0276ffbc7c089ae534c5de3d8c53"
 dependencies = [
  "bzip2",
  "crc32fast",
@@ -173,22 +195,11 @@ name = "torchhdf5"
 version = "0.1.0"
 dependencies = [
  "bolide-base",
+ "bolide-codecs",
+ "bolide-far",
  "bolide-map",
- "libc",
- "torchhdf5-codecs",
-]
-
-[[package]]
-name = "torchhdf5-codecs"
-version = "0.1.0"
-dependencies = [
- "bolide-base",
  "bolide-pack",
- "bzip2",
- "libdeflater",
- "lz4_flex",
- "snap",
- "zstd-safe",
+ "libc",
 ]
 
 [[package]]
@@ -198,7 +209,6 @@ dependencies = [
  "bolide-base",
  "libfuzzer-sys",
  "torchhdf5",
- "torchhdf5-codecs",
 ]
 
 [[package]]

@@ -32,6 +32,8 @@ use bolide_base::DType;
 use bolide_base::lock::Lock;
 use bolide_base::python::{Library, View};
 use bolide_base::{recent, steady};
+use bolide_far::FarFile;
+use bolide_far::python::{Given, away};
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyFileExistsError, PyKeyError, PyOSError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -45,7 +47,7 @@ use crate::file::{Again, Found};
 use crate::filters::Filter;
 use crate::join::{Piece, for_files};
 use crate::look;
-use crate::store::{Place, Remote, Store};
+use crate::store::{Place, Store};
 use crate::values::{Part, Pointer, load_many_into};
 use crate::virtuals::boxes;
 use crate::{
@@ -127,7 +129,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 /// Writes what is in memory to all files that are open to be changed.
 #[pyfunction]
 fn _flush_all(py: Python<'_>) -> PyResult<()> {
-    Ok(py.detach(File::flush_all)?)
+    away(py, File::flush_all)
 }
 
 /// How a file was opened, so that another process can open it again.
@@ -198,7 +200,7 @@ impl Way {
     fn name(&self, py: Python<'_>) -> PyResult<Option<Cow<'_, str>>> {
         Ok(match self {
             Way::Name(name) => Some(name.into()),
-            Way::Trail(trail) => py.detach(|| trail.name())?.map(Cow::Owned),
+            Way::Trail(trail) => away(py, || trail.name())?.map(Cow::Owned),
             Way::Joined(_) => None,
         })
     }
@@ -225,81 +227,18 @@ impl Way {
     }
 }
 
-/// Bytes that come from an object of Python, which knows its `size` and has a function `read_many`.
-struct PyRemote {
-    object: Py<PyAny>,
-    size: u64,
-}
-
-fn python_error(error: PyErr) -> Error {
-    Error::File(format!("reading from afar failed: {error}"))
-}
-
-impl bolide_base::Source for PyRemote {
-    fn size(&self) -> u64 {
-        self.size
-    }
-
-    fn read_at(&self, out: &mut [u8], at: u64) -> crate::Result<()> {
-        let bytes = self.read_many(std::slice::from_ref(&(at..at + out.len() as u64)))?;
-        match bytes.first() {
-            Some(bytes) if bytes.len() == out.len() => {
-                out.copy_from_slice(bytes);
-                Ok(())
-            }
-            _ => Err(Error::File("the source has sent fewer bytes than it should".into())),
+/// Opens a file that somebody can only read.
+fn open_file(py: Python<'_>, source: Given, options: &Options) -> PyResult<Arc<File>> {
+    match source {
+        Given::Path(path) => py.detach(|| File::open(&path, options.clone())).map_err(|error| of_system(&path, error)),
+        Given::Bytes(bytes) => {
+            away(py, || File::new(Place::Near(Arc::new(bolide_base::file::Bytes(bytes))), None, options.clone()))
         }
+        Given::Store(store, name) => away(py, || {
+            let open = || File::new(Place::Far(Arc::new(FarFile::open(store)?)), None, options.clone());
+            open().map_err(|error| error.at(name))
+        }),
     }
-}
-
-impl Remote for PyRemote {
-    fn read_many(&self, ranges: &[std::ops::Range<u64>]) -> crate::Result<Vec<Vec<u8>>> {
-        let ranges: Vec<(u64, u64)> = ranges.iter().map(|range| (range.start, range.end)).collect();
-        Python::attach(|py| {
-            let answer = self.object.bind(py).call_method1("read_many", (ranges,))?;
-            let parts = answer.try_iter()?.map(|part| {
-                let part = part?;
-                match part.cast::<PyBytes>() {
-                    Ok(bytes) => Ok(bytes.as_bytes().to_vec()),
-                    Err(_) => Ok(View::of(&part)?.bytes()?.to_vec()),
-                }
-            });
-            parts.collect::<PyResult<_>>()
-        })
-        .map_err(python_error)
-    }
-}
-
-/// The bytes of an object of Python, for as long as it exists.
-struct Kept(View);
-
-impl AsRef<[u8]> for Kept {
-    fn as_ref(&self) -> &[u8] {
-        self.0.bytes().unwrap_or(&[])
-    }
-}
-
-fn open_file(source: &Bound<'_, PyAny>, options: &Options) -> PyResult<Arc<File>> {
-    let py = source.py();
-    if let Ok(path) = source.extract::<PathBuf>()
-        && !path.to_string_lossy().contains("://")
-    {
-        return py.detach(|| File::open(&path, options.clone())).map_err(|error| of_system(&path, error));
-    }
-    let place = if source.hasattr("read_many")? {
-        let size = source.getattr("size")?.extract()?;
-        Place::Far(Arc::new(PyRemote { object: source.clone().unbind(), size }))
-    } else if source.is_instance_of::<PyString>() || source.hasattr("read")? {
-        let far = py.import("torchhdf5._remote")?.call_method1("far", (source,))?;
-        return open_file(&far, options);
-    } else {
-        let view = View::of(source).map_err(|_| {
-            PyTypeError::new_err("a file is a path, an address, bytes, or an object that is open for reading")
-        })?;
-        view.bytes()?;
-        Place::Near(Arc::new(bolide_base::file::Bytes(Arc::new(Kept(view)))))
-    };
-    Ok(py.detach(|| File::new(place, None, options.clone()))?)
 }
 
 /// What went wrong with a file, as Python says it: if the system has a number for it, the error has it too.
@@ -393,7 +332,7 @@ fn _steadily(py: Python<'_>, sources: Vec<Bound<'_, PyAny>>, work: Py<PyAny>) ->
         let made = made.as_ref().ok();
         made.and_then(|made| Python::attach(|py| print_of(made.bind(py)))).unwrap_or(*heard)
     };
-    py.detach(|| Store::look_at_all(&stores, work, print))?.0
+    away(py, || Store::look_at_all(&stores, work, print))?.0
 }
 
 /// A number for some values that two different ones hardly ever share. None for all that is not in memory, or that is more
@@ -444,14 +383,14 @@ fn _open(source: Bound<'_, PyAny>, aim: Aim<'_>, options: Choices, way: Steps) -
     let py = source.py();
     let goal = Goal::new(aim.0, aim.1)?;
     let options = options_of(options);
-    let file = open_file(&source, &options)?;
+    let file = open_file(py, Given::of(&source)?, &options)?;
     let home = Arc::new(Home { source: source.unbind(), goal, options, file });
     let (start, path) = way;
     if start.is_none() && path == "/" {
         return Ok(home.open(py, &Way::Name("/".into()))?.into_any());
     }
     let trail = Trail { file: home.file.clone(), start, path };
-    let object = py.detach(|| trail.open())?.ok_or_else(|| PyKeyError::new_err(trail.path.clone()))?;
+    let object = away(py, || trail.open())?.ok_or_else(|| PyKeyError::new_err(trail.path.clone()))?;
     let way = if start.is_none() { Way::Name(trail.path) } else { Way::Trail(Arc::new(trail)) };
     wrap(py, home, object, way)
 }
@@ -470,7 +409,7 @@ fn reduce<'py>(py: Python<'py>, home: &Home, file: &Arc<File>, way: &Way) -> PyR
     let mut choices = choices(&home.options);
     // If this process changes the file, it still does so while the other one reads it.
     choices.3 |= file.can_change();
-    py.detach(|| file.flush())?;
+    away(py, || file.flush())?;
     let steps: Steps = match way {
         Way::Joined(sources) => {
             let (sources, name) = &**sources;
@@ -509,7 +448,7 @@ fn parent(py: Python<'_>, home: &Arc<Home>, way: &Way) -> PyResult<Py<PyAny>> {
         None | Some(("", _)) => return Ok(home.open(py, way)?.into_any()),
         Some((path, _)) => path,
     };
-    let object = py.detach(|| file.root().get(path))?.ok_or_else(|| PyKeyError::new_err(path.to_string()))?;
+    let object = away(py, || file.root().get(path))?.ok_or_else(|| PyKeyError::new_err(path.to_string()))?;
     wrap(py, home.clone(), object, Way::from_root(home, file, path))
 }
 

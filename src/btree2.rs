@@ -150,7 +150,7 @@ impl<'a> Tree<'a> {
             self.store.expect(near.filter_map(|i| {
                 let mut cursor = Cursor::new(&pointers[i * step..]);
                 Some((cursor.place(sizes).ok()?, 10 + cursor.uint(own).ok()? * self.record as u64))
-            }));
+            }))?;
         }
         let mut cursor = Cursor::new(pointers);
         for i in 0..=count {

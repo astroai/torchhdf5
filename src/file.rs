@@ -22,7 +22,7 @@ use crate::link::{self, Link, Target};
 use crate::look::share;
 use crate::object::{Header, kind};
 use crate::raw::RawAttribute;
-use crate::store::{Needs, Place, Store};
+use crate::store::{Needs, Origin, Place, Store};
 use crate::values::Part;
 
 /// Which other files a file can lead to, by a link or by a dataset whose data is elsewhere.
@@ -618,8 +618,8 @@ impl Group {
     pub fn names(&self) -> Result<Vec<String>> {
         let links = self.links()?;
         // Who asks for the names mostly opens what is behind them. A server would really send all of it.
-        if let Place::Near(_) = self.file.store.place {
-            self.expect(links.iter());
+        if let Origin::Near(_) = self.file.store.place {
+            self.expect(links.iter())?;
         }
         Ok(links.into_iter().map(|link| crate::cursor::text(&link.name)).collect())
     }
@@ -639,11 +639,11 @@ impl Group {
     }
 
     /// Says that the objects behind these links are needed soon.
-    fn expect<'a>(&self, links: impl Iterator<Item = &'a Link>) {
+    fn expect<'a>(&self, links: impl Iterator<Item = &'a Link>) -> Result<()> {
         self.file.store.expect(links.filter_map(|link| match link.target {
             Target::Object(address) => Some((address, HEADER)),
             _ => None,
-        }));
+        }))
     }
 
     /// All objects below this group with their paths, and those closer to it first. Links to other places are not
@@ -678,7 +678,7 @@ impl Group {
         let mut level = vec![(String::new(), self.file.group(start))];
         while !level.is_empty() {
             let links = self.file.each(level.len(), |i| level[i].1.links())?;
-            self.expect(links.iter().flatten());
+            self.expect(links.iter().flatten())?;
             let mut paths = vec![];
             for ((group, _), links) in level.iter().zip(links) {
                 for link in links {

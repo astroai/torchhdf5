@@ -44,7 +44,7 @@ impl PyGroup {
 
     /// The names of what is in it: in the order in which they were given, if the file knows it, and otherwise sorted.
     fn keys(&self, py: Python<'_>) -> PyResult<Vec<String>> {
-        Ok(py.detach(|| self.group.names())?)
+        away(py, || self.group.names())
     }
 
     /// What is in it. A link that leads nowhere is None.
@@ -60,7 +60,7 @@ impl PyGroup {
             let object = wrap(py, self.home.clone(), object, self.join(&name))?;
             Ok((name, object))
         };
-        py.detach(|| self.group.entries())?.into_iter().map(item).collect()
+        away(py, || self.group.entries())?.into_iter().map(item).collect()
     }
 
     /// The group or the dataset at a path, or what a reference leads to.
@@ -91,7 +91,7 @@ impl PyGroup {
     }
 
     fn __contains__(&self, py: Python<'_>, path: &str) -> PyResult<bool> {
-        Ok(py.detach(|| self.group.get(path))?.is_some())
+        Ok(away(py, || self.group.get(path))?.is_some())
     }
 
     fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
@@ -134,7 +134,7 @@ impl PyGroup {
     /// Where the links that lead elsewhere lead: a path for each of their names, or a file and a path in it.
     fn links<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let links = PyDict::new(py);
-        for link in py.detach(|| self.group.links())? {
+        for link in away(py, || self.group.links())? {
             let name = crate::cursor::text(&link.name);
             match link.target {
                 Target::Path(path) => links.set_item(name, path)?,
@@ -150,7 +150,7 @@ impl PyGroup {
     /// dataset.
     #[pyo3(signature = (*, all_names=false))]
     fn walk(&self, py: Python<'_>, all_names: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
-        let (mut found, others) = py.detach(|| self.group.walk_all())?;
+        let (mut found, others) = away(py, || self.group.walk_all())?;
         if all_names && !others.is_empty() {
             let datasets = found.iter().filter_map(|(_, object)| match object {
                 Object::Dataset(dataset) => Some((dataset.about.address, dataset.clone())),
@@ -206,7 +206,7 @@ impl PyGroup {
     /// false, it does not know that of its attributes either.
     #[pyo3(signature = (name, track_order=None))]
     fn create_group(&self, py: Python<'_>, name: &str, track_order: Option<bool>) -> PyResult<Py<PyAny>> {
-        py.detach(|| self.group.make_group(name, order_of(track_order)))?;
+        away(py, || self.group.make_group(name, order_of(track_order)))?;
         self.item(py, name)
     }
 
@@ -392,10 +392,10 @@ impl PyGroup {
 
     /// Removes a name. Once a dataset or a group has no name any more, other ones can have its room in the file.
     fn __delitem__(&self, py: Python<'_>, name: &str) -> PyResult<()> {
-        if py.detach(|| self.group.target(name))?.is_none() {
+        if away(py, || self.group.target(name))?.is_none() {
             return Err(PyKeyError::new_err(name.to_string()));
         }
-        Ok(py.detach(|| self.group.remove(name))?)
+        away(py, || self.group.remove(name))
     }
 
     /// Does `group[name] = value` for all of them.
@@ -411,10 +411,10 @@ impl PyGroup {
     /// Gives something another name, which can be in another group.
     #[pyo3(name = "move")]
     fn rename(&self, py: Python<'_>, source: &str, dest: &str) -> PyResult<()> {
-        if py.detach(|| self.group.target(source))?.is_none() {
+        if away(py, || self.group.target(source))?.is_none() {
             return Err(PyKeyError::new_err(source.to_string()));
         }
-        Ok(py.detach(|| self.group.rename(source, dest))?)
+        away(py, || self.group.rename(source, dest))
     }
 
     /// Copies a dataset or a group with everything in it. `source` is a path in this group, or something in any file. `dest`
@@ -466,12 +466,12 @@ impl PyGroup {
             Err(_) => (self.group.clone(), dest.extract::<String>()?),
         };
         match (object, &path) {
-            (Some(object), _) => py.detach(|| group.copy(&object, &name, how))?,
+            (Some(object), _) => away(py, || group.copy(&object, &name, how))?,
             (None, Some(path)) => {
-                if py.detach(|| self.group.target(path))?.is_none() {
+                if away(py, || self.group.target(path))?.is_none() {
                     return Err(PyKeyError::new_err(path.clone()));
                 }
-                py.detach(|| group.copy_path(&self.group, path, &name, how))?;
+                away(py, || group.copy_path(&self.group, path, &name, how))?;
             }
             (None, None) => return Err(PyTypeError::new_err("only a dataset, a group or its path can be copied")),
         }
@@ -526,7 +526,7 @@ impl PyGroup {
             (None, None) => how.put(self, name, py.None().bind(py), None)?,
         }
         let Some(attrs) = attrs else { return Ok(()) };
-        let attributes = match py.detach(|| self.group.get(name))? {
+        let attributes = match away(py, || self.group.get(name))? {
             Some(Object::Dataset(dataset)) => dataset.attributes(),
             Some(Object::Group(group)) => group.attributes(),
             Some(Object::Datatype(named)) => named.attributes(),
@@ -537,7 +537,7 @@ impl PyGroup {
 
     /// What is below this group: each group before what is in it, and otherwise by name.
     fn in_order(&self, py: Python<'_>) -> PyResult<Vec<(String, Object)>> {
-        let (mut found, others) = py.detach(|| self.group.walk_all())?;
+        let (mut found, others) = away(py, || self.group.walk_all())?;
         // A dataset with several names comes with the first one of them in this order.
         let mut first: HashMap<u64, String> = HashMap::new();
         for Again { path, address, .. } in others {
@@ -567,7 +567,7 @@ impl PyGroup {
     fn objects(&self, py: Python<'_>, paths: &[String]) -> PyResult<Vec<Object>> {
         let file = &self.group.file;
         let find = || file.each(paths.len(), |i| self.group.get(&paths[i]));
-        let found = py.detach(|| file.store.look(find))?;
+        let found = away(py, || file.store.look(find))?;
         let object = |(object, path): (Option<Object>, &String)| match object {
             Some(Object::Datatype(_)) => Err(PyTypeError::new_err(format!("{path} is no dataset and no group"))),
             Some(object) => Ok(object),
@@ -606,7 +606,7 @@ impl PyGroup {
             places.push((view.bytes_mut().map_err(|error| at(error.to_string()))?, ask));
         }
         let threads = threads_for(py, &datasets, threads);
-        py.detach(|| load_many_into(&datasets, places, threads))?;
+        away(py, || load_many_into(&datasets, places, threads))?;
         Ok(out)
     }
 
@@ -615,13 +615,13 @@ impl PyGroup {
     }
 
     fn find<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
-        let object = py.detach(|| self.group.get(path))?;
+        let object = away(py, || self.group.get(path))?;
         object.map(|object| Ok(wrap(py, self.home.clone(), object, self.join(path))?.into_bound(py))).transpose()
     }
 
     /// The link with this path. The names in front of the last one lead to its group.
     fn link<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
-        match py.detach(|| self.group.target(path))? {
+        match away(py, || self.group.target(path))? {
             None => Ok(None),
             Some(Target::Object(_)) => Ok(Some(Bound::new(py, HardLink)?.into_any())),
             Some(Target::Unknown(kind)) => {
