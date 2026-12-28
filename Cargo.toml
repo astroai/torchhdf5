@@ -3,11 +3,11 @@ members = ["module"]
 
 # What torchhdf5 shares with the other readers. A program that uses several of them needs the same commit in all.
 [workspace.dependencies]
-bolide-base = { git = "https://github.com/astroai/bolide", rev = "9a905bcbe709cad2388751d7547a922628622724" }
-bolide-codecs = { git = "https://github.com/astroai/bolide", rev = "9a905bcbe709cad2388751d7547a922628622724" }
-bolide-far = { git = "https://github.com/astroai/bolide", rev = "9a905bcbe709cad2388751d7547a922628622724" }
-bolide-map = { git = "https://github.com/astroai/bolide", rev = "9a905bcbe709cad2388751d7547a922628622724" }
-bolide-pack = { git = "https://github.com/astroai/bolide", rev = "9a905bcbe709cad2388751d7547a922628622724" }
+bolide-base = { git = "https://github.com/astroai/bolide", rev = "8983c4bdd4722bb80947142a97f5ceb53e170dd0" }
+bolide-codecs = { git = "https://github.com/astroai/bolide", rev = "8983c4bdd4722bb80947142a97f5ceb53e170dd0" }
+bolide-far = { git = "https://github.com/astroai/bolide", rev = "8983c4bdd4722bb80947142a97f5ceb53e170dd0" }
+bolide-map = { git = "https://github.com/astroai/bolide", rev = "8983c4bdd4722bb80947142a97f5ceb53e170dd0" }
+bolide-pack = { git = "https://github.com/astroai/bolide", rev = "8983c4bdd4722bb80947142a97f5ceb53e170dd0" }
 
 [package]
 name = "torchhdf5"
