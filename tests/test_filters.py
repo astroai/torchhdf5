@@ -102,6 +102,25 @@ def test_blosc2(tmp_path, seed):
     assert back.tobytes() == array.tobytes()
 
 
+def test_szip_and_numbers_of_three_bytes(tmp_path):
+    """The library reads them as if they had four. What is left at the end of a chunk then is no number."""
+    kind = h5py.h5t.STD_U32LE.copy()
+    kind.set_precision(24)
+    kind.set_size(3)
+    with h5py.File(tmp_path / "x.h5", "w") as file:
+        for count in 100, 101:
+            plan = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+            plan.set_chunk((count,))
+            plan.set_szip(h5py.h5z.SZIP_NN_OPTION_MASK, 8)
+            space = h5py.h5s.create_simple((count,))
+            dataset = h5py.h5d.create(file.id, str(count).encode(), kind, space, plan)
+            dataset.write(h5py.h5s.ALL, h5py.h5s.ALL, np.zeros(3 * count, "u1"), mtype=kind)
+    with torchhdf5.File(tmp_path / "x.h5") as file:
+        assert not file["100"][()].any()
+        with pytest.raises(OSError, match="a part of a number"):
+            file["101"][()]
+
+
 @pytest.mark.parametrize("dtype", ["f4", "f8", "i4"])
 @pytest.mark.parametrize(
     "packed",

@@ -60,6 +60,9 @@ struct Code {
 
 impl Code {
     fn undo<const SIZE: usize>(&self, data: &[u8], out: &mut [u8], is_big: bool) -> Result<()> {
+        if !out.len().is_multiple_of(SIZE) {
+            return damaged("szip has a part of a number");
+        }
         let mut input = Bits::new(data);
         let blocks = self.line.div_ceil(self.block);
         let mut segment = vec![0; blocks * self.block];
