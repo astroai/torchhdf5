@@ -264,12 +264,12 @@ def test_copies(folder):
 def test_errors(folder):
     source = h5.VirtualSource("part_0.h5", "data", (4, 6), maxshape=(None, 6))
     layout = h5.VirtualLayout((4, 6), "f8")
-    for key, part in {
-        (0,): source,
-        (slice(0, 3),): source,
-        (slice(0, h5.UNLIMITED),): source,
-        (slice(None), 0): source[0],
-    }.items():
+    for key, part in [
+        (0, source),
+        (slice(0, 3), source),
+        (slice(0, h5.UNLIMITED), source),
+        ((slice(None), 0), source[0]),
+    ]:
         with pytest.raises(ValueError, match="do not fit"):
             layout[key] = part
     with pytest.raises(IndexError):

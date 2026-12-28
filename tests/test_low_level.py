@@ -1,5 +1,6 @@
 """What few programs use directly, and libraries such as h5netcdf, AnnData and hdf5plugin do."""
 
+import platform
 import subprocess
 import sys
 
@@ -43,8 +44,15 @@ def test_scaleoffset(tmp_path, seed):
     with h5py.File(theirs) as right, h5py.File(ours) as file:
         about, wanted = file["x"].id.get_create_plist(), right["x"].id.get_create_plist()
         assert about.get_filter(0) == wanted.get_filter(0)
-        # No whole number gets lost, not even where h5py gets fewer bits than it needs.
-        assert np.array_equal(file["x"][()], array if array.dtype.kind != "f" else right["x"][()])
+        found = file["x"][()]
+        if array.dtype.kind != "f":
+            # No whole number gets lost, not even where h5py gets fewer bits than it needs.
+            assert np.array_equal(found, array)
+        elif platform.machine() in ("x86_64", "AMD64"):
+            assert np.array_equal(found, right["x"][()])
+        else:
+            # On ARM, h5py multiplies and adds in one step, so its last digit can be another one.
+            assert (abs(found - right["x"][()]) <= np.maximum(np.spacing(abs(array)), 10.0**-scale)).all()
         with torchhdf5.File(ours, library="numpy") as again:
             assert np.array_equal(again["x"][()], file["x"][()])
 
