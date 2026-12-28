@@ -312,6 +312,12 @@ pub fn of_system(path: &Path, error: Error) -> PyErr {
     if let Some((text, number)) = number
         && let Ok(number) = number.parse()
     {
+        // Windows has numbers of its own, for which Python finds the usual ones. A file that is in use has one from here.
+        #[cfg(windows)]
+        if number != libc::EAGAIN {
+            let text = text.rsplit_once(": ").map_or(text, |(_, text)| text).to_string();
+            return PyOSError::new_err((0, text, path.as_os_str().to_os_string(), number));
+        }
         return raised(number, text.rsplit_once(": ").map_or(text, |(_, text)| text));
     }
     error.into()

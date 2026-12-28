@@ -10,10 +10,10 @@ use std::sync::{Arc, Weak};
 
 use bolide_base::lock::Lock;
 use bolide_base::slow::Timed;
+use bolide_base::system::FileExt;
 use bolide_base::{Error, Source, steady};
 
 use crate::change::data::Flat;
-use crate::change::{read_all_at, write_all_at};
 use crate::cursor::{Cursor, text};
 use crate::error::{Result, argument, damaged, unsupported};
 use crate::file::File;
@@ -306,11 +306,11 @@ impl Flat for Writer<'_> {
         out.fill(0);
         self.each(at, out.len(), |raw, start, piece| {
             let has = raw.metadata()?.len().saturating_sub(start).min(piece.len() as u64) as usize;
-            read_all_at(raw, &mut out[piece][..has], start)
+            raw.read_exact_at(&mut out[piece][..has], start)
         })
     }
 
     fn put(&mut self, bytes: &[u8], at: u64) -> Result<()> {
-        self.each(at, bytes.len(), |raw, start, piece| write_all_at(raw, &bytes[piece], start))
+        self.each(at, bytes.len(), |raw, start, piece| raw.write_all_at(&bytes[piece], start))
     }
 }

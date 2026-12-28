@@ -20,11 +20,11 @@ pub use object::{NewFile, Order};
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use bolide_base::system::FileExt;
 use bolide_base::{Source, pool};
 
 use claim::Claim;
@@ -162,42 +162,12 @@ impl Source for Live {
     }
 
     fn read_at(&self, out: &mut [u8], at: u64) -> bolide_base::Result<()> {
-        read_all_at(&self.0, out, at).map_err(|error| Error::File(format!("the file cannot be read: {error}")))
+        self.0.read_exact_at(out, at).map_err(|error| Error::File(format!("the file cannot be read: {error}")))
     }
 
     fn is_far(&self) -> bool {
         false
     }
-}
-
-#[cfg(unix)]
-pub fn read_all_at(file: &fs::File, out: &mut [u8], at: u64) -> io::Result<()> {
-    std::os::unix::fs::FileExt::read_exact_at(file, out, at)
-}
-
-#[cfg(unix)]
-pub fn write_all_at(file: &fs::File, bytes: &[u8], at: u64) -> io::Result<()> {
-    std::os::unix::fs::FileExt::write_all_at(file, bytes, at)
-}
-
-#[cfg(windows)]
-pub fn read_all_at(file: &fs::File, mut out: &mut [u8], mut at: u64) -> io::Result<()> {
-    while !out.is_empty() {
-        match std::os::windows::fs::FileExt::seek_read(file, out, at)? {
-            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
-            n => (out, at) = (&mut out[n..], at + n as u64),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-pub fn write_all_at(file: &fs::File, mut bytes: &[u8], mut at: u64) -> io::Result<()> {
-    while !bytes.is_empty() {
-        let n = std::os::windows::fs::FileExt::seek_write(file, bytes, at)?;
-        (bytes, at) = (&bytes[n..], at + n as u64);
-    }
-    Ok(())
 }
 
 /// Opens a file to read and write, and keeps others from doing the same. `how` says whether it can be a new one.
@@ -273,7 +243,7 @@ pub struct Hand<'a> {
 impl Hand<'_> {
     fn write_to(&self, bytes: &[u8], address: u64) -> Result<()> {
         let at = self.state.front.base + address;
-        write_all_at(&self.state.claim.disk, bytes, at).map_err(|error| Error::io(&self.state.path, &error))?;
+        self.state.claim.disk.write_all_at(bytes, at).map_err(|error| Error::io(&self.state.path, &error))?;
         self.store.wrote(at..at + bytes.len() as u64);
         Ok(())
     }

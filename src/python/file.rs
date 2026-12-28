@@ -98,8 +98,8 @@ impl PyFile {
         Ok(slf.py().detach(|| file.share())?)
     }
 
-    /// Writes what is in memory to the file. After that, neither it nor its datasets can be used, and other programs can
-    /// change it. It does nothing for a file that is open to be read, which closes when nobody uses it any more.
+    /// Writes what is in memory to the file, and closes it. After that, neither it nor its datasets can be used, and other
+    /// programs can change it. Tensors that it has given out stay as they are.
     fn close(slf: &Bound<'_, Self>) -> PyResult<()> {
         let file = slf.as_super().get().group.file.clone();
         Ok(slf.py().detach(|| file.close())?)
@@ -107,8 +107,7 @@ impl PyFile {
 
     /// Whether it can be used, which it cannot after `close`.
     fn __bool__(slf: &Bound<'_, Self>) -> bool {
-        let file = slf.as_super().get().group.file.clone();
-        slf.py().detach(|| !file.is_closed())
+        !slf.as_super().get().group.file.is_closed()
     }
 
     fn __enter__(slf: Py<Self>) -> Py<Self> {

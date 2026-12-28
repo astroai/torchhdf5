@@ -10,6 +10,7 @@ mod convert;
 mod cursor;
 mod dataset;
 mod datatype;
+mod door;
 mod error;
 mod file;
 mod filters;

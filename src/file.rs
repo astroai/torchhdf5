@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::ffi::OsStr;
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use bolide_base::{Error, Version, steady};
 use crate::attribute::{self, Attribute, Pieces};
 use crate::change::claim;
 use crate::dataset::{About, Dataset};
+use crate::door::Door;
 use crate::error::{Result, damaged, unsupported};
 use crate::hash::{Map, Set};
 use crate::link::{self, Link, Target};
@@ -186,8 +188,9 @@ impl File {
         if !options.while_written {
             claim::check(source.file(), path, options.locks)?;
         }
-        let disk = (source.file().clone(), (!source.is_young()).then(|| source.opened()));
-        let file = Self::of(Place::Near(Arc::new(source)), Some(disk), Some(path.to_path_buf()), options);
+        let seen = (!source.is_young()).then(|| source.opened());
+        let (door, source) = Door::new(source.file().clone(), Arc::new(source));
+        let file = Self::of(Place::Near(source), Some((door, seen)), Some(path.to_path_buf()), options);
         file.map_err(|error| error.at(path.display()))
     }
 
@@ -198,7 +201,7 @@ impl File {
 
     fn of(
         place: Place,
-        disk: Option<(Arc<std::fs::File>, Option<Version>)>,
+        disk: Option<(Arc<Door>, Option<Version>)>,
         path: Option<PathBuf>,
         options: Options,
     ) -> Result<Arc<File>> {
@@ -237,6 +240,14 @@ impl File {
         let whole_path = path.as_ref().and_then(|path| std::path::absolute(path).ok());
         let (others, known, folders) = Default::default();
         Ok(Arc::new(File { store, path, whole_path, options, others, known, folders }))
+    }
+
+    /// Closes the file for good, and forgets everything about it.
+    pub(crate) fn leave(&self) {
+        self.store.close();
+        let others = std::mem::take(&mut *self.others.lock());
+        let known = std::mem::take(&mut *self.known.lock());
+        drop((others, known));
     }
 
     /// The path with which it was opened.
@@ -457,7 +468,10 @@ impl File {
         let mut tries: Vec<PathBuf> = folders.iter().map(|folder| folder.join(name)).collect();
         tries.push(PathBuf::from(name));
         let named = tries.len();
-        if let Some(base) = Path::new(name).file_name() {
+        // One from Windows has other lines between the folders.
+        let is_from_windows = name.starts_with(r"\\") || name.get(1..3) == Some(r":\");
+        let base = if is_from_windows { name.rsplit(['/', '\\']).next() } else { None };
+        if let Some(base) = base.map(OsStr::new).or_else(|| Path::new(name).file_name()) {
             tries.extend(folders.iter().map(|folder| folder.join(base)));
         }
         Ok((tries, named))

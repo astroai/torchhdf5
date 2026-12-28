@@ -4,7 +4,7 @@ use std::fs;
 use std::hash::Hash;
 use std::ops::{Deref, Range};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 
 use bolide_base::lock::{self, Lock, Locked};
 use bolide_base::slow::{Timed, Together, is_slow, is_very_slow};
@@ -13,6 +13,7 @@ use bolide_base::{Source, Version};
 
 use crate::change::{Changes, Hand};
 use crate::cursor::{Cursor, Sizes, is_right};
+use crate::door::{Door, Held};
 use crate::error::{Error, Result, damaged, unsupported};
 use crate::hash::{Map, Set};
 use crate::look::{self, Again, Eye, Look, Within};
@@ -266,7 +267,9 @@ pub enum Needs {
 pub struct Store {
     pub place: Place,
     /// The same file, if the system has it.
-    disk: Option<Arc<fs::File>>,
+    disk: Option<Arc<Door>>,
+    /// Somebody has closed it.
+    is_closed: AtomicBool,
     /// Whether it is on a device of this machine. That can be late as well when it has much to do, but there each byte that
     /// nobody needs makes it later, while a network takes as long for a megabyte as for a few bytes.
     is_near: bool,
@@ -298,7 +301,7 @@ pub struct Store {
 
 impl Store {
     /// `disk` is the same file, if the system has it, and `seen` its version, see [`version_at_rest`].
-    pub fn open(place: Place, disk: Option<Arc<fs::File>>, seen: Option<Version>) -> Result<Self> {
+    pub fn open(place: Place, disk: Option<Arc<Door>>, seen: Option<Version>) -> Result<Self> {
         let here: Arc<Here> = Arc::default();
         let place = match place {
             Place::Near(source) => Place::Near(Arc::new(Timed(source))),
@@ -307,8 +310,9 @@ impl Store {
         let len = place.source().size();
         let mut store = Store {
             place,
-            is_near: disk.as_deref().is_some_and(has_device),
+            is_near: disk.as_ref().and_then(|disk| disk.file()).is_some_and(|disk| has_device(disk)),
             disk,
+            is_closed: AtomicBool::new(false),
             size: AtomicU64::new(len),
             base: 0,
             sizes: Head::default().sizes,
@@ -461,12 +465,33 @@ impl Store {
 
     /// The file for the ways to read it that go past the source. Nobody takes them while the file changes.
     pub fn disk(&self) -> Option<&Arc<fs::File>> {
-        self.disk.as_ref().filter(|_| self.careful.load(SeqCst) == 0)
+        self.disk.as_ref().filter(|_| self.careful.load(SeqCst) == 0)?.file()
     }
 
     /// The file, if other programs can change it.
-    fn disk_of_others(&self) -> Option<&Arc<fs::File>> {
-        self.disk.as_ref().filter(|_| !self.can_change())
+    fn disk_of_others(&self) -> Option<Held<'_>> {
+        self.disk.as_ref().filter(|_| !self.can_change())?.hold()
+    }
+
+    /// Closes the file. Whoever reads something at this moment gets it, or an error.
+    pub fn close(&self) {
+        self.is_closed.store(true, SeqCst);
+        if let Some(disk) = &self.disk {
+            disk.shut();
+        }
+        self.forget();
+        let blocks = std::mem::take(&mut *self.here.blocks.lock());
+        let structures = std::mem::take(&mut *self.structures.lock());
+        drop((blocks, structures));
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.is_closed.load(SeqCst)
+    }
+
+    /// It is an error if somebody has closed the file.
+    pub fn check_open(&self) -> Result<()> {
+        if self.is_closed() { Err(Error::Argument("this file is closed".into())) } else { Ok(()) }
     }
 
     /// Decoded chunks for a request that begins now. If the file changes, others take their place, and what the request
@@ -484,14 +509,14 @@ impl Store {
     /// change may look like none, nothing of it stays in memory.
     fn is_unchanged(&self) -> bool {
         let Some(disk) = self.disk_of_others() else { return true };
-        let now = Version::now(disk).ok();
+        let now = Version::now(&disk).ok();
         let mut seen = self.seen.lock();
         if seen.is_some() && *seen == now {
             return true;
         }
         // Whoever reads next should not see half of what somebody writes now.
-        *seen = version_at_rest(disk);
-        self.measure(disk, &seen);
+        *seen = version_at_rest(&disk);
+        self.measure(&disk, &seen);
         // Whoever read something before the first of these does not keep it, and whoever got something out of memory
         // before the second one reads it again.
         self.changes.fetch_add(1, SeqCst);
@@ -539,6 +564,7 @@ impl Store {
         mut work: impl FnMut() -> Result<T>,
         print: impl Fn(&T) -> u64,
     ) -> Result<T> {
+        self.check_open()?;
         if self.disk.is_none() || look::at(self.name()).is_some() {
             return work();
         }
@@ -547,12 +573,16 @@ impl Store {
 
     /// The same for everything in several files at once.
     pub fn look_at_all<T>(stores: &[&Store], work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> u64) -> Result<T> {
+        stores.iter().try_for_each(|store| store.check_open())?;
         Self::look_at(&Self::new_ones(stores), Needs::Everything, work, print)
     }
 
     /// The same, but if a program writes to one of the files meanwhile, the answer is None.
     #[cfg_attr(not(feature = "python"), expect(dead_code, reason = "only Python has a GPU"))]
     pub fn look_once<T>(stores: &[&Store], work: impl FnMut() -> Result<T>) -> Option<Result<T>> {
+        if let Err(error) = stores.iter().try_for_each(|store| store.check_open()) {
+            return Some(Err(error));
+        }
         let stores = Self::new_ones(stores);
         Self::alone(&stores, Needs::Everything, |others| Self::at_first(others, work).transpose()).transpose()
     }
@@ -578,8 +608,8 @@ impl Store {
     }
 
     /// Lets this program change the file, which is on this `disk`.
-    pub fn allow_changes(&mut self, changes: Changes, disk: Arc<fs::File>) {
-        self.is_near = has_device(&disk);
+    pub fn allow_changes(&mut self, changes: Changes, disk: Arc<Door>) {
+        self.is_near = disk.file().is_some_and(|disk| has_device(disk));
         self.disk = Some(disk);
         let ours = Ours {
             process: lock::process(),
@@ -777,7 +807,8 @@ impl Store {
 
     fn look_again<T>(stores: &[&Store], mut work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> u64) -> Result<T> {
         let _careful: Vec<_> = stores.iter().map(|store| Careful::new(&store.careful)).collect();
-        let files: Vec<&fs::File> = stores.iter().filter_map(|store| store.disk.as_deref()).collect();
+        let files: Vec<Held<'_>> = stores.iter().filter_map(|store| store.disk.as_ref()?.hold()).collect();
+        let files: Vec<&fs::File> = files.iter().map(|file| &***file).collect();
         let work = || {
             // The file may be longer now, and nothing of its old version should stay in memory.
             stores.iter().for_each(|store| _ = store.is_unchanged());
@@ -820,7 +851,14 @@ impl Store {
         let read = self.unless_changed(|| source.read_at(out, at));
         // The look finds out as well that the file has changed.
         let is_part = read.is_none() && look::at(self.name()).is_some();
-        let again = || if is_part { Ok(()) } else { read_again(self.disk.as_deref().as_slice(), source, out, at) };
+        let again = || {
+            if is_part {
+                return Ok(());
+            }
+            let disk = self.disk.as_ref().and_then(|disk| disk.hold());
+            let disk: Option<&fs::File> = disk.as_ref().map(|disk| &***disk);
+            read_again(disk.as_slice(), source, out, at)
+        };
         read.unwrap_or_else(again)
     }
 
@@ -848,7 +886,7 @@ impl Store {
         if end > self.size()
             && let Some(disk) = self.disk_of_others()
         {
-            self.measure(disk, &self.seen.lock());
+            self.measure(&disk, &self.seen.lock());
         }
         end <= self.size()
     }

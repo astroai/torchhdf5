@@ -203,9 +203,9 @@ impl PyDataset {
         self.__len__()
     }
 
-    /// A dataset is something, also if it has no elements.
+    /// A dataset is something as long as its file is open, also if it has no elements.
     fn __bool__(&self) -> bool {
-        true
+        !self.now().file.is_closed()
     }
 
     /// The same dataset, but its tensors have this type. `read` says what happens to the numbers.

@@ -2,11 +2,10 @@
 //! share the bytes of all of them, so it does not matter how large each one is.
 
 use std::ops::Range;
-use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 
 use bolide_base::direct::{Direct, seems_cached, shows_quickly};
-use bolide_base::{pool, stores};
+use bolide_base::{Version, pool, stores};
 use bolide_map::Map;
 
 use crate::columns::Want;
@@ -99,7 +98,7 @@ pub fn load(store: &Store, way: Way, parts: &mut [Plain<'_>], threads: usize) ->
     let is_shown = is_worth_it
         && disk.is_some_and(|disk| {
             // One thread alone is always quicker like this. Several wait for each other on older systems.
-            threads == 1 || disk.metadata().is_ok_and(|about| shows_quickly(disk, about.dev(), &place))
+            threads == 1 || Version::now(disk).is_ok_and(|now| shows_quickly(disk, now.device, &place))
         });
     pool::run_each(cut(parts, most), threads, |mut job: Vec<Piece<'_>>| {
         if disk.is_some_and(|disk| is_shown && shown(disk, &mut job) || long::read(disk, &mut job)) {

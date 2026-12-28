@@ -40,7 +40,8 @@ datasets, however deep they are:
 # ['images', 'labels', 'info/names', 'info/table', 'info/lists']
 ```
 
-A file is closed when nobody uses it any more. `with h5.File(...) as file:` closes it at the end of the block.
+A file closes when nobody uses it or something in it any more. `file.close()` closes it at once, and so does the end of
+`with h5.File(...) as file:`. After that, its datasets cannot be read any more, while tensors stay as they are.
 
 ## Tensors of which library
 

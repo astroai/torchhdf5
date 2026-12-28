@@ -102,9 +102,9 @@ impl PyGroup {
         PyList::new(py, self.keys(py)?)?.try_iter()
     }
 
-    /// A group is something, also if there is nothing in it.
+    /// A group is something as long as its file is open, also if there is nothing in it.
     fn __bool__(&self) -> bool {
-        true
+        !self.group.file.is_closed()
     }
 
     /// Calls a function with the path of everything below this group, until it returns something else than None, which is
@@ -493,10 +493,14 @@ impl PyGroup {
         let this = slf.get();
         let file = this.home.file.path().map_or("in memory".into(), |path| path.display().to_string());
         let class = slf.get_type().name()?;
-        let count = this.__len__(slf.py())?;
+        let about = if this.group.file.is_closed() {
+            "closed".to_string()
+        } else {
+            format!("{} names", this.__len__(slf.py())?)
+        };
         Ok(match this.way.name(slf.py())?.as_deref() {
-            Some("/") => format!("<{class} {file}: {count} names>"),
-            name => format!("<{class} {}: {count} names>", name.unwrap_or("without a name")),
+            Some("/") => format!("<{class} {file}: {about}>"),
+            name => format!("<{class} {}: {about}>", name.unwrap_or("without a name")),
         })
     }
 }

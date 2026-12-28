@@ -3,11 +3,10 @@
 
 use std::fs::File;
 use std::ops::Range;
-use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 
 use bolide_base::direct::{seems_cached, shows_quickly};
-use bolide_base::{Source, pool, stores};
+use bolide_base::{Source, Version, pool, stores};
 use bolide_map::Map;
 
 use super::Job;
@@ -50,7 +49,7 @@ pub fn flat(job: &Job<'_>, source: &dyn Source, disk: &Arc<File>, base: u64, req
         return Ok(false);
     }
     // One thread alone is always quicker with this. Several wait for each other on older systems.
-    if job.threads > 1 && !disk.metadata().is_ok_and(|about| shows_quickly(disk, about.dev(), &all)) {
+    if job.threads > 1 && !Version::now(disk).is_ok_and(|now| shows_quickly(disk, now.device, &all)) {
         return Ok(false);
     }
     // An element of an array type can be larger than all of this.

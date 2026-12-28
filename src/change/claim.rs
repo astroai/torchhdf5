@@ -5,7 +5,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bolide_base::Version;
 use bolide_base::lock::{self, Lock};
+use bolide_base::system::{share_lock, try_lock, unlock};
 
 use crate::error::{Error, Result};
 
@@ -48,7 +50,7 @@ impl Claim {
     /// Lets others read the file, while they still cannot change it.
     pub fn share(&self) {
         // If this was locked, it still is afterwards.
-        _ = self.disk.try_lock_shared();
+        _ = share_lock(&self.disk);
     }
 }
 
@@ -57,7 +59,7 @@ impl Drop for Claim {
         // A child has a copy of what its parent has, and the lock is that of the parent.
         if self.own.0 == lock::process() {
             // Without locks, there is none.
-            _ = self.disk.unlock();
+            _ = unlock(&self.disk);
             CLAIMS.lock().retain(|claim| *claim != self.own);
         }
     }
@@ -66,7 +68,7 @@ impl Drop for Claim {
 fn is_locked(disk: &File) -> bool {
     for _ in 0..5 {
         // There are other errors, from file systems without locks.
-        if !matches!(disk.try_lock(), Err(TryLockError::WouldBlock)) {
+        if !matches!(try_lock(disk, false), Err(TryLockError::WouldBlock)) {
             return false;
         }
         // Somebody may only be looking, as in `is_claimed`.
@@ -86,7 +88,7 @@ pub fn keep(path: &Path) -> Result<Option<File>> {
     if is_claimed(&disk, path, true) {
         return Err(busy(path));
     }
-    Ok(disk.try_lock_shared().is_ok().then_some(disk))
+    Ok(try_lock(&disk, true).is_ok().then_some(disk))
 }
 
 fn busy(path: &Path) -> Error {
@@ -113,27 +115,16 @@ fn is_claimed(disk: &File, path: &Path, with_lock: bool) -> bool {
     if !has_locks(with_lock) {
         return false;
     }
-    if matches!(disk.try_lock_shared(), Err(TryLockError::WouldBlock)) {
+    if matches!(try_lock(disk, true), Err(TryLockError::WouldBlock)) {
         return !identity(disk, path).is_ok_and(|own| CLAIMS.lock().iter().any(|(_, file)| *file == own));
     }
-    _ = disk.unlock();
+    _ = unlock(disk);
     false
 }
 
-#[cfg(unix)]
 fn identity(disk: &File, path: &Path) -> Result<Identity> {
-    use std::os::unix::fs::MetadataExt;
-    let about = disk.metadata().map_err(|error| Error::io(path, &error))?;
-    Ok((about.dev(), about.ino()))
-}
-
-/// The standard library does not tell the numbers here, so this is one for the path.
-#[cfg(not(unix))]
-fn identity(_: &File, path: &Path) -> Result<Identity> {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    path.canonicalize().map_err(|error| Error::io(path, &error))?.hash(&mut hasher);
-    Ok((hasher.finish(), 0))
+    let version = Version::now(disk).map_err(|error| Error::io(path, &error))?;
+    Ok((version.device, version.inode))
 }
 
 #[cfg(test)]
@@ -155,17 +146,17 @@ mod tests {
         }
         // As if another program did.
         let other = open();
-        other.try_lock().unwrap();
+        try_lock(&other, false).unwrap();
         assert!(is_claimed(&open(), &path, true) && !is_claimed(&open(), &path, false));
         assert!(Claim::new(open(), &path, true).is_err() && keep(&path).is_err());
-        other.unlock().unwrap();
+        unlock(&other).unwrap();
         // While somebody else reads it, nobody changes it, and more can read it.
         let kept = keep(&path).unwrap();
         assert!(Claim::new(open(), &path, true).is_err() && !is_claimed(&open(), &path, true));
         drop(kept);
         let one = Claim::new(open(), &path, true).unwrap();
         one.share();
-        assert!(matches!(open().try_lock(), Err(TryLockError::WouldBlock)) && open().try_lock_shared().is_ok());
+        assert!(matches!(try_lock(&open(), false), Err(TryLockError::WouldBlock)) && try_lock(&open(), true).is_ok());
         drop(one);
         std::fs::remove_file(&path).unwrap();
     }

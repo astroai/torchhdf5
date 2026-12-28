@@ -4,10 +4,13 @@ import os
 import pickle
 import subprocess
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import h5py
 import numpy as np
 import pytest
+import torch
 from h5py._hl.filters import guess_chunk
 
 import torchhdf5 as h5
@@ -125,6 +128,70 @@ def errors(module, path, indexes):
                 except Exception as error:
                     found.append((name, index, error))
     return found
+
+
+@pytest.mark.parametrize("mode", ["r", "r+", "in memory"])
+def test_a_closed_file(tmp_path, mode):
+    path = tmp_path / "file.h5"
+    with h5py.File(path, "w") as file:
+        file["x"] = np.arange(6)
+        file["x"].attrs["unit"] = "m"
+        file.create_dataset("chunks", data=np.arange(1000), chunks=(10,), compression="gzip")
+        file["group/one"], file["none"] = 1, np.zeros(0)
+    source, modes = (path.read_bytes(), ()) if mode == "in memory" else (path, (mode,))
+    with h5.File(source, *modes) as file:
+        x, group, chunks = file["x"], file["group"], file["chunks"]
+        attrs, samples = x.attrs, h5.Samples(x=x, window=2)
+        assert file and x and group
+        whole, some, part = x[:], chunks[:15], x[2:4]
+    assert not (file or x or group)
+    file.close()
+    # Tensors stay, and what is known without the file too.
+    assert whole.tolist() == [*range(6)] and part.tolist() == [2, 3] and some.tolist() == [*range(15)]
+    assert (x.name, x.shape, chunks.compression) == ("/x", (6,), "gzip")
+    assert repr(file).endswith(": closed>") and repr(group) == "<Group /group: closed>"
+    ways = [file.keys, file.load, file.flush, file.walk, group.keys, x.read, attrs.keys, lambda: file["x"], lambda: x[2]]
+    ways += [lambda: chunks[:], lambda: chunks[[3, 500]], lambda: file["none"][:], lambda: attrs["unit"], lambda: len(file)]
+    ways += [lambda: samples[1], lambda: samples[[0, 1]], lambda: "x" in file, lambda: pickle.dumps(x)]
+    ways += [lambda: h5.join([x, x])[:]]
+    if mode == "r+":
+        ways += [lambda: file.create_dataset("new", data=1), lambda: x.resize(3)]
+    for way in ways:
+        with pytest.raises(ValueError, match="closed"):
+            way()
+    # Now others can do with it what they want, which Windows does not allow with an open file.
+    os.replace(path, tmp_path / "other.h5")
+    with h5.File(tmp_path / "other.h5", "r+") as file:
+        file["new"] = 3
+    os.remove(tmp_path / "other.h5")
+    assert not os.path.exists(tmp_path / "other.h5")
+
+
+def test_a_file_that_closes_while_threads_read_it(tmp_path):
+    path = tmp_path / "file.h5"
+    right = np.random.default_rng(1).integers(0, 50, (300, 40))
+    with h5py.File(path, "w") as file:
+        file.create_dataset("x", data=right, chunks=(7, 11), compression="gzip")
+    right = torch.from_numpy(right)
+
+    def read(file):
+        count = 0
+        try:
+            while True:
+                assert torch.equal(file["x"][:], right)
+                count += 1
+        except ValueError as error:
+            assert "closed" in str(error)
+        return count
+
+    for wait in 0, 0.001, 0.02:
+        file = h5.File(path)
+        with ThreadPoolExecutor(3) as pool:
+            work = [pool.submit(read, file) for _ in range(3)]
+            time.sleep(wait)
+            file.close()
+            counts = [one.result() for one in work]
+    assert all(counts)
 
 
 def test_texts_of_errors(tmp_path):

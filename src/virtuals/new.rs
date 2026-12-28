@@ -41,12 +41,18 @@ impl SourceFile {
             return Ok(".".into());
         }
         let name = match (self, &other, folder) {
-            (SourceFile::Named(name), ..) => Path::new(name),
-            (SourceFile::Known(_), Some(other), Some(folder)) => other.strip_prefix(folder).unwrap_or(other),
-            (SourceFile::Known(path), ..) => path,
+            (SourceFile::Named(name), ..) => Some(name.clone()),
+            (SourceFile::Known(_), Some(other), Some(folder)) => match other.strip_prefix(folder) {
+                // Every system understands this, and Windows writes it in another way.
+                Ok(inside) => {
+                    inside.iter().map(|part| part.to_str()).collect::<Option<Vec<_>>>().map(|parts| parts.join("/"))
+                }
+                Err(_) => other.to_str().map(usual),
+            },
+            (SourceFile::Known(path), ..) => path.to_str().map(String::from),
         };
-        match name.to_str() {
-            Some(name) if !name.is_empty() && !name.contains('\0') => Ok(self.escaped(name)),
+        match name {
+            Some(name) if !name.is_empty() && !name.contains('\0') => Ok(self.escaped(&name)),
             _ => argument("the name of a file with parts of a virtual dataset is empty, or no text"),
         }
     }
@@ -61,6 +67,14 @@ impl SourceFile {
             SourceFile::Named(_) => name.split("%%").map(part).collect::<Vec<_>>().join("%%"),
             SourceFile::Known(_) => part(name),
         }
+    }
+}
+
+/// A path of Windows as most programs know it. The system itself begins it with `\\?\`.
+fn usual(path: &str) -> String {
+    match path.strip_prefix(r"\\?\") {
+        Some(path) => path.strip_prefix(r"UNC\").map_or(path.into(), |path| format!(r"\\{path}")),
+        None => path.into(),
     }
 }
 
@@ -406,7 +420,10 @@ mod tests {
         let name = |file: SourceFile, own: &str| file.name(Some(Path::new(own))).unwrap();
         assert_eq!(name(SourceFile::Known("/a/b/c.h5".into()), "/a/b/x.h5"), "c.h5");
         assert_eq!(name(SourceFile::Known("/a/b/50%.h5".into()), "/a/x.h5"), "b/50%%.h5");
-        assert_eq!(name(SourceFile::Known("/a/b/c.h5".into()), "/a/b/c/x.h5"), "/a/b/c.h5");
+        let far = name(SourceFile::Known("/a/b/c.h5".into()), "/a/b/c/x.h5");
+        // Windows puts the letter of a disk in front.
+        assert!(if cfg!(windows) { far.ends_with(r":\a\b\c.h5") } else { far == "/a/b/c.h5" });
+        assert_eq!([r"\\?\D:\a.h5", r"\\?\UNC\b\a.h5", "/a"].map(usual), [r"D:\a.h5", r"\\b\a.h5", "/a"]);
         assert_eq!(name(SourceFile::Known("/a/b/c.h5".into()), "/a/b/c.h5"), ".");
         assert_eq!(name(SourceFile::Named("c.h5".into()), "/a/b/c.h5"), ".");
         assert_eq!(name(SourceFile::Named("other/c.h5".into()), "/a/b/c.h5"), "other/c.h5");

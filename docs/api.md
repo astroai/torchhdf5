@@ -57,7 +57,7 @@ such as `rdcc_nbytes`, change nothing here.
 - **`share() -> None`**  
   Lets other programs read the file while it changes (SWMR), also those with the HDF5 library. They see what was written before the last `flush`. The file has to be made with `libver="latest"`.
 - **`close() -> None`**  
-  Writes what is in memory to the file. After that, neither it nor its datasets can be used, and other programs can change it. It does nothing for a file that is open to be read, which closes when nobody uses it any more.
+  Writes what is in memory to the file, and closes it. After that, neither it nor its datasets can be used, and other programs can change it. Tensors that it has given out stay as they are.
 
 ### `h5.Group`
 

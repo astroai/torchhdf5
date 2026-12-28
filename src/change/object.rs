@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use bolide_base::lock::Lock;
+use bolide_base::system::FileExt;
 
 use super::data::Elements;
 use super::header::{Draft, Line};
@@ -14,6 +15,7 @@ use crate::attribute::{self, InHeap};
 use crate::columns::Column;
 use crate::dataset::{About, Dataset};
 use crate::datatype::Datatype;
+use crate::door::Door;
 use crate::error::{Error, Result, argument, damaged};
 use crate::file::{Attributes, File, Folders, Group, NamedType, Object, Options};
 use crate::link::{self, Target};
@@ -80,7 +82,7 @@ impl NewFile {
     /// Makes an HDF5 file without anything in it.
     fn start(&self, disk: &fs::File, path: &Path) -> Result<()> {
         let bytes = [vec![0; self.user_block as usize], self.empty()].concat();
-        let done = disk.set_len(0).and_then(|()| super::write_all_at(disk, &bytes, 0));
+        let done = disk.set_len(0).and_then(|()| disk.write_all_at(&bytes, 0));
         done.map_err(|error| Error::io(path, &error))
     }
 
@@ -138,9 +140,9 @@ impl File {
     }
 
     fn change(claim: super::Claim, path: &Path, options: Options, threads: Option<usize>) -> Result<Arc<File>> {
-        let place = Place::Near(Arc::new(Live(claim.disk.clone())));
+        let (disk, live) = Door::new(claim.disk.clone(), Arc::new(Live(claim.disk.clone())));
+        let place = Place::Near(live);
         let change = |store: &mut Store| {
-            let disk = claim.disk.clone();
             let changes = Changes::open(store, claim, path.to_path_buf(), threads)?;
             store.allow_changes(changes, disk);
             Ok(())
@@ -165,14 +167,14 @@ impl File {
         self.store.can_change()
     }
 
-    /// Only a file that could be changed can be closed.
     pub fn is_closed(&self) -> bool {
-        self.can_change() && self.store.change_all(|changes| Ok(changes.is_closed())).unwrap_or(false)
+        self.store.is_closed()
     }
 
     /// Writes what is in memory to the file.
     pub fn flush(&self) -> Result<()> {
-        if self.store.can_change() { self.store.change(|hand| hand.flush()) } else { Ok(()) }
+        self.store.check_open()?;
+        if self.can_change() { self.store.change(|hand| hand.flush()) } else { Ok(()) }
     }
 
     /// Lets other programs read the file while this one changes it (SWMR).
@@ -189,9 +191,12 @@ impl File {
         self.store.change(|hand| elements::heap(hand, lists.iter().map(|list| (list.len() / size, *list))))
     }
 
-    /// Writes what is in memory to the file, and lets other programs change it. After that, this one cannot.
+    /// Writes what is in memory to the file, and lets other programs change it. After that, nobody can use what this one
+    /// has of it any more.
     pub fn close(&self) -> Result<()> {
-        if self.store.can_change() { self.store.change_all(|changes| changes.close(&self.store)) } else { Ok(()) }
+        let done = if self.can_change() { self.store.change_all(|changes| changes.close(&self.store)) } else { Ok(()) };
+        self.leave();
+        done
     }
 }
 

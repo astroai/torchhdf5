@@ -273,9 +273,12 @@ mod tests {
                 Request::new(vec![Axis::of(&[5, 3, 900, 3]), even(0, 1, across)]),
                 Request::new(vec![even(0, 1, 0), even(0, 1, across)]),
             ];
-            // Rows that follow each other come right from the file, and all others by way of a buffer.
-            assert_eq!(check(&dataset("flat"), &all, 1000), Some(600));
-            assert_eq!(check(&dataset("flat"), &boxes[0], 4096), Some(132));
+            // Rows that follow each other come right from the file, and all others by way of a buffer. Only Linux tells what
+            // is in memory.
+            if cfg!(target_os = "linux") || file.path().is_none() {
+                assert_eq!(check(&dataset("flat"), &all, 1000), Some(600));
+                assert_eq!(check(&dataset("flat"), &boxes[0], 4096), Some(132));
+            }
             assert_eq!(check(&dataset("flat"), &boxes[2], 1000), None);
             for name in ["chunks", "gzip"] {
                 assert!(check(&dataset(name), &all, 5000).unwrap() >= 120, "{name}");

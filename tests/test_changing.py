@@ -237,11 +237,12 @@ def test_a_file_that_grows_all_the_time(tmp_path, is_swmr, stays_open):
                 batch = h5.Samples(one=rows, other=rows, window=3)[[900, 5, 40]]
                 assert all(found[:, 0, 0].tolist() == [900, 5, 40] for found in batch.values())
                 log = file["log"].load()
+                # Numbers in place of the names, and 0 for one that is not there yet, as `rows` have it.
+                there = [name for name in log["names"] if name or is_swmr]
+                assert log["names"] == [*map(str, range(len(there))), *[""] * (len(log["names"]) - len(there))]
+                late += len(there) < len(log.pop("names"))
                 for name, found in log.items():
-                    if name == "names":
-                        assert found == [str(i) for i in range(len(found))]
-                    else:
-                        assert is_right(found), name
+                    assert is_right(found), name
                 lengths.append(len(log["steps"]))
         finally:
             writer.kill()
