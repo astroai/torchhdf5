@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -186,10 +187,15 @@ def weights_of(path):
     return list(model.state_dict().values())
 
 
+def beside(file):
+    return Path(file.filename).with_name("1.h5")
+
+
 STEPS = {
     "decoded": lambda file: h5.Decoded(file["temperature"]),
     "joined": lambda file: h5.Decoded(h5.join([file["temperature"], file["pressure"]])),
-    "joined by name": lambda file: h5.Decoded(h5.join([file.filename] * 2, "temperature")),
+    # Only the first one changes. Two files are never of the same version.
+    "joined by name": lambda file: h5.Decoded(h5.join([file.filename, beside(file)], "temperature")),
     "samples": lambda file: h5.Samples(a=h5.Decoded(file["temperature"]), b=h5.Decoded(file["pressure"])),
     "sparse": lambda file: h5.SparseRows(file["cells/X"]),
     "sparse samples": lambda file: h5.Samples(cells=h5.SparseRows(file["cells/X"])),
