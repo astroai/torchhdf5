@@ -44,6 +44,8 @@ pub struct Missing {
     wanted: Vec<u64>,
     /// Places of numbers.
     pub ranges: Vec<Range<u64>>,
+    /// These are only the first ones of many, which nobody keeps until all have come.
+    pub is_long: bool,
 }
 
 impl Missing {
@@ -128,6 +130,11 @@ pub fn miss_numbers(store: usize, ranges: impl Iterator<Item = Range<u64>>) -> R
     if with(store, note) == Some(true) { waits() } else { Ok(()) }
 }
 
+/// Notes that somebody needs numbers in so many parts that they come alone.
+pub fn note_long(store: usize) {
+    with(store, |glance| glance.missing.is_long = true);
+}
+
 /// Ends a glance, because something has to come now that is not kept. Nobody should ask for it twice. If something was
 /// missing before, there will be another glance, and this one is over with an error.
 pub fn end(store: usize) -> Result<()> {
@@ -146,9 +153,9 @@ pub fn waits<T>() -> Result<T> {
 }
 
 /// Whether something is missing in this glance, and how many blocks.
-fn missing() -> usize {
-    let count = |glance: &Glance| glance.missing.blocks.len() + glance.missing.ranges.len();
-    GLANCE.with_borrow(|glance| glance.as_ref().map_or(0, count))
+fn missing() -> (bool, usize) {
+    let count = |glance: &Glance| (!glance.missing.is_empty(), glance.missing.blocks.len());
+    GLANCE.with_borrow(|glance| glance.as_ref().map_or((false, 0), count))
 }
 
 /// For somebody who has other things to look at: None if this one has to wait. At the end, [`all`] has to say whether
@@ -157,12 +164,12 @@ pub fn go_on<T>(made: Result<T>) -> Result<Option<T>> {
     match made {
         Ok(made) => Ok(Some(made)),
         // Any error can come from what is missing.
-        Err(_) if (1..MOST).contains(&missing()) => Ok(None),
+        Err(_) if matches!(missing(), (true, ..MOST)) => Ok(None),
         Err(error) => Err(error),
     }
 }
 
 /// An error if something was missing in this glance.
 pub fn all() -> Result<()> {
-    if missing() > 0 { waits() } else { Ok(()) }
+    if missing().0 { waits() } else { Ok(()) }
 }

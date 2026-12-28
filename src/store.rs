@@ -22,6 +22,7 @@ use crate::glance::{self, Kind as Glance};
 use crate::hash::{Map, Set};
 use crate::look::{self, Again, Eye, Look, Within};
 use crate::near::{Coming, Part, Parts, part_of};
+use crate::queue;
 use crate::read::{Kept as Chunks, Whole};
 use crate::sure::{read_again, same_twice};
 
@@ -234,12 +235,18 @@ impl Seen {
             glance::miss_numbers(self.name(), missing.clone())?;
             glance::end(self.name())?;
         }
+        let known: Vec<Option<Part>> = ranges
+            .iter()
+            .zip(known)
+            .map(|(range, known)| match known {
+                Some(bytes) => Some(Part::Here(Arc::new(bytes))),
+                None => queue::take(self.name(), range),
+            })
+            .collect();
+        let missing = ranges.iter().zip(&known).filter(|(_, known)| known.is_none()).map(|(range, _)| range.clone());
         let mut asked = self.file.ask(&missing.collect::<Vec<_>>())?.into_iter();
-        let part = |known: Option<Vec<u8>>| match known {
-            Some(bytes) => Some(Part::Here(Arc::new(bytes))),
-            None => asked.next().map(Part::Asked),
-        };
-        let parts: Option<Vec<Part>> = known.into_iter().map(part).collect();
+        let parts: Option<Vec<Part>> =
+            known.into_iter().map(|known| known.or_else(|| asked.next().map(Part::Asked))).collect();
         parts.ok_or_else(|| Error::Internal("a question has no answer".into()))
     }
 
@@ -692,8 +699,12 @@ impl Store {
             return Ok(());
         };
         glance::end(file.name())?;
+        let gathers = gathers && things.len() > 1;
+        // Those with too many numbers to be here at once are read one after the other when all others are done.
+        let (mut long, mut count) = (VecDeque::new(), 0);
+        let _queue = gathers.then(|| queue::Within::new(file.name()));
         let mut brought = 0;
-        while !things.is_empty() {
+        loop {
             let (mut blocks, mut ranges, mut bytes, mut later) = (vec![], vec![], 0, VecDeque::new());
             while let Some((thing, here)) = things.pop_front() {
                 if blocks.len() as u64 * REMOTE_BLOCK >= EXPECTED || bytes >= BROUGHT {
@@ -707,11 +718,27 @@ impl Store {
                     brought = 0;
                     continue;
                 }
-                blocks.append(&mut missing.take_blocks());
+                let needed = missing.take_blocks();
+                if missing.is_long {
+                    let ranges = std::mem::take(&mut missing.ranges);
+                    if needed.is_empty() {
+                        queue::add(file.name(), count, ranges);
+                        long.push_back((count, thing));
+                        count += 1;
+                        continue;
+                    }
+                }
+                blocks.extend(needed);
                 bytes += missing.ranges.iter().map(|range| range.end - range.start).sum::<u64>();
                 let has_ranges = !missing.ranges.is_empty();
                 ranges.append(&mut missing.ranges);
                 later.push_back((thing, here, has_ranges));
+            }
+            if later.is_empty() {
+                let Some((number, thing)) = long.pop_front() else { return Ok(()) };
+                let made = queue::read(file.name(), number, || work(&thing));
+                things.extend(keep(thing, made).into_iter().map(|thing| (thing, vec![])));
+                continue;
             }
             if brought >= GLANCED
                 && let Some((thing, ..)) = later.pop_front()
@@ -722,6 +749,7 @@ impl Store {
                 brought = 0;
             }
             let coming = Coming::new(file, ranges)?;
+            queue::ask_more(file, BROUGHT.saturating_sub(bytes));
             if !blocks.is_empty() {
                 brought += self.fetch(file, blocks)?;
             }
@@ -732,7 +760,6 @@ impl Store {
             };
             things = later.into_iter().map(with_parts).collect();
         }
-        Ok(())
     }
 
     /// The same for everything in several files at once.
@@ -1223,10 +1250,12 @@ impl Store {
     /// Asks for these blocks at once, and waits until they are here. Several threads can wait for the same ones. If there are
     /// too many, only the first ones come. The answer is how many bytes that were.
     fn fetch(&self, file: &Seen, mut numbers: Vec<u64>) -> Result<u64> {
-        // Many structures are where a file ends. So that comes along with the first ones that are not at its beginning.
+        // Many structures are where a file ends. So that comes along with the first ones that are not at its beginning. The
+        // last block can be a very short one, and then the one before it comes too.
         if numbers != [0] && !self.here.has_end.swap(true, Relaxed) {
             let count = self.size().div_ceil(REMOTE_BLOCK);
-            numbers.extend(if count <= FEW { 1 } else { count - 1 }..count);
+            let first = self.size().saturating_sub(REMOTE_BLOCK / 2) / REMOTE_BLOCK;
+            numbers.extend(if count <= FEW { 1 } else { first }..count);
         }
         let mut seen = Set::default();
         numbers.retain(|number| seen.insert(*number));

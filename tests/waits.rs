@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use bolide_base::array::Shared;
 use bolide_base::{DType, Result, Source};
 use torchhdf5::far::{Answer, Part, Store, Wanted};
-use torchhdf5::{Data, File, Options, Packing, Place, Selected, Split, Writer, load_many, load_selected_into, whole};
+use torchhdf5::{
+    Data, Field, File, Options, Packing, Place, Selected, Split, Writer, load_many, load_selected_into, whole,
+};
 
 /// A file on a disk that takes 10 milliseconds to answer, in pages, as the memory of the system has them.
 struct Distant {
@@ -19,6 +21,8 @@ struct Distant {
     pages: Mutex<Vec<Option<Instant>>>,
     /// How many reads wanted something that nobody had asked for before. Each of them is a wait of its own.
     surprises: AtomicUsize,
+    /// Bytes that somebody wanted from the server.
+    sent: AtomicUsize,
 }
 
 const PAGE: usize = 4096;
@@ -27,7 +31,7 @@ impl Distant {
     fn new(path: &PathBuf) -> Arc<Self> {
         let bytes = std::fs::read(path).unwrap();
         let pages = Mutex::new(vec![None; bytes.len().div_ceil(PAGE)]);
-        Arc::new(Self { bytes, pages, surprises: AtomicUsize::new(0) })
+        Arc::new(Self { bytes, pages, surprises: AtomicUsize::new(0), sent: AtomicUsize::new(0) })
     }
 
     /// The answer is when the last page is here, and whether somebody asked for all of them before.
@@ -78,6 +82,7 @@ impl Store for Server {
         let round = self.0.surprises.load(Ordering::SeqCst);
         let answer = |wanted: &Wanted| {
             let Part::Between(start, end) = wanted.part else { panic!("{wanted:?}") };
+            self.0.sent.fetch_add((end - start) as usize, Ordering::Relaxed);
             Box::new(Late { file: self.0.clone(), range: start as usize..end as usize, round }) as Box<dyn Answer>
         };
         Ok(wanted.iter().map(answer).collect())
@@ -207,6 +212,84 @@ fn many_questions_are_one_wait() {
             assert!(outs[0] == expected && outs[1] == expected);
             assert!(outs[2..].iter().zip(numbers.chunks(20_000)).all(|(out, expected)| out == expected));
         });
+        // Large ones come in many parts, and those of all are on their way at the same time.
+        check_most(if is_far { 4 } else { 8 }, &|file| {
+            let datasets = ["chunks", "many/7/27", "flat"].map(|name| open(file, name));
+            let requests = datasets.each_ref().map(|dataset| [whole(dataset.about.shape())]);
+            let mut outs = requests.each_ref().map(|request| vec![0; request[0].count()]);
+            let ask = torchhdf5::Ask { column: 0, dtype: None };
+            let selected = datasets.iter().zip(&mut outs).zip(&requests);
+            let selected = selected.map(|((dataset, out), requests)| Selected { dataset, out, requests, ask });
+            load_selected_into(selected.collect(), Some(4)).unwrap();
+            assert!(outs[0] == numbers && outs[2] == numbers && outs[1] == numbers[27 * 20_000..][..20_000]);
+        });
     }
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn pairs_are_complex_numbers() {
+    let path = std::env::temp_dir().join(format!("torchhdf5-pairs-{}.h5", std::process::id()));
+    let mut file = Writer::create(&path, true, None).unwrap();
+    let bytes = |numbers: &[i32]| numbers.iter().flat_map(|number| number.to_ne_bytes()).collect::<Vec<u8>>();
+    let (real, imaginary) = (bytes(&[1, 2, 3]), bytes(&[-4, 5, -6]));
+    let field = |name, bytes| Field { name, shape: &[], data: Data::Numbers(DType::Int32, bytes) };
+    file.write("pairs", Data::Table(&[field("r", &real), field("i", &imaginary)]), &[3], &Packing::default()).unwrap();
+    file.write("numbers", Data::Numbers(DType::Int32, &real), &[3], &Packing::default()).unwrap();
+    file.finish().unwrap();
+    let file = File::open(&path, Options::default()).unwrap();
+    let open = |name: &str| match file.root().get(name).unwrap() {
+        Some(torchhdf5::Object::Dataset(dataset)) => dataset,
+        _ => panic!("there is no {name}"),
+    };
+    let datasets = ["pairs", "numbers"].map(open);
+    let requests = [torchhdf5::Request::new(vec![torchhdf5::Axis::of(&[2, 0])])];
+    let mut outs = [vec![0; 16], vec![0; 8]];
+    let selected = datasets.iter().zip(&mut outs).zip([DType::Complex64, DType::Float32]);
+    let selected = selected.map(|((dataset, out), dtype)| {
+        let ask = torchhdf5::Ask { column: 0, dtype: Some(dtype) };
+        Selected { dataset, out, requests: &requests, ask }
+    });
+    load_selected_into(selected.collect(), None).unwrap();
+    let floats = |numbers: &[f32]| numbers.iter().flat_map(|number| number.to_ne_bytes()).collect::<Vec<u8>>();
+    assert_eq!(outs, [floats(&[3., -6., 1., -4.]), floats(&[3., 1.])]);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn more_than_fits_comes_only_once() {
+    // So much is never on its way at the same time.
+    let path = std::env::temp_dir().join(format!("torchhdf5-more-{}.h5", std::process::id()));
+    let mut file = Writer::create(&path, true, None).unwrap();
+    let numbers: Vec<Vec<u8>> = [40_000_000, 24_000_000, 5_000, 17_000_000, 8_000_000, 9_000_000]
+        .into_iter()
+        .zip(1..)
+        .map(|(len, step)| (0..len).map(|i: usize| (i / 1000 * step) as u8).collect())
+        .collect();
+    for (i, numbers) in numbers.iter().enumerate() {
+        file.write(&i.to_string(), Data::Numbers(DType::UInt8, numbers), &[numbers.len()], &Packing::default())
+            .unwrap();
+    }
+    file.finish().unwrap();
+    let source = Distant::new(&path);
+    std::fs::remove_file(path).unwrap();
+    let place = Place::far(Arc::new(Server(source.clone()))).unwrap();
+    let file = File::new(place, None, Options::default()).unwrap();
+    let datasets: Vec<_> = file.root().entries().unwrap().into_iter().map(|(_, object)| object.unwrap()).collect();
+    let datasets: Vec<_> = datasets
+        .iter()
+        .map(|object| if let torchhdf5::Object::Dataset(dataset) = object { dataset } else { panic!("no dataset") })
+        .collect();
+    let requests: Vec<_> = datasets.iter().map(|dataset| [whole(dataset.about.shape())]).collect();
+    let mut outs: Vec<Vec<u8>> = numbers.iter().map(|numbers| vec![0; numbers.len()]).collect();
+    let ask = torchhdf5::Ask { column: 0, dtype: None };
+    let selected = datasets.iter().zip(&mut outs).zip(&requests);
+    let selected = selected.map(|((dataset, out), requests)| Selected { dataset, out, requests, ask });
+    load_selected_into(selected.collect(), Some(4)).unwrap();
+    assert!(outs == numbers);
+    let (sent, all) = (source.sent.load(Ordering::Relaxed), source.bytes.len());
+    assert!(sent < all + (4 << 20), "{sent} bytes of {all}");
+    // Two to open it. After the first answer, the bytes of others can go on their way with each one more.
+    let waits = source.surprises.load(Ordering::Relaxed);
+    assert!(waits <= 12, "{waits} waits");
 }

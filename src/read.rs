@@ -23,11 +23,12 @@ use crate::canvas::{Canvas, Stride};
 use crate::columns::Want;
 use crate::error::{Result, argument, damaged};
 use crate::filters::{Gzip, Pipeline, Room};
-use crate::glance;
+use crate::glance::{self, go_on};
 use crate::index::{Cells, Place, find};
 use crate::layout::Chunks;
 use crate::near::{Ahead, Coming, FAR_GAP, Fetched};
 use crate::patch::{Grid, Patch, Pieces, Row};
+use crate::queue;
 use crate::request::{Request, apart};
 use crate::store::{Origin, Seen, Store};
 use gzip::Plan;
@@ -638,12 +639,18 @@ impl Job<'_> {
         loop {
             while next < count && on_their_way < FAR_AHEAD {
                 let (numbers, bytes, wanted) = batch(next);
-                if next == 0 && numbers.end < count {
-                    // Nobody does the first tasks again and again until all have come.
-                    glance::end(file.name())?;
+                if numbers.end < count {
+                    glance::note_long(file.name());
                 }
                 (next, on_their_way) = (numbers.end, on_their_way + bytes);
-                coming.push_back((numbers, bytes, Coming::new(file, wanted)?));
+                coming.extend(go_on(Coming::new(file, wanted))?.map(|some| (numbers, bytes, some)));
+            }
+            glance::all()?;
+            if next < count {
+                // Nobody does the first tasks again and again until all have come.
+                glance::end(file.name())?;
+            } else {
+                queue::ask_more(file, FAR_AHEAD.saturating_sub(on_their_way));
             }
             if let Some((numbers, near)) = here.take() {
                 let Range { start, end } = numbers;

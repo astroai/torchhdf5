@@ -33,6 +33,7 @@ mod patch;
 mod places;
 #[cfg(feature = "python")]
 pub mod python;
+mod queue;
 mod raw;
 mod read;
 mod request;

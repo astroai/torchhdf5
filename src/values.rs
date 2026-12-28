@@ -164,7 +164,9 @@ impl Dataset {
 /// Datasets with fewer bytes than this are read at the same time, and larger ones one after the other, each with all
 /// threads.
 const SMALL: u64 = 1 << 20;
-/// The same where every read costs a wait.
+/// Another thread is worth waking for so many bytes of small datasets.
+const FOR_A_THREAD: usize = 64 << 10;
+/// The same as [`SMALL`] where every read costs a wait.
 const SMALL_AND_SLOW: u64 = 4 << 20;
 /// So many of them are asked for at once if their files take a while to answer.
 const MOST_AT_ONCE: usize = 256;
@@ -255,7 +257,8 @@ pub struct Selected<'a> {
 /// Reads some boxes of each of several datasets, for example the same rows of images, labels and weights.
 ///
 /// Those of one file are from the same version of it, also if another program writes to it meanwhile. If it is far away,
-/// the bytes for all datasets are on their way at the same time.
+/// the bytes for all datasets are on their way at the same time. [Pairs](crate::About::is_pair) of whole numbers become
+/// complex numbers for whoever asks for these.
 pub fn load_selected_into(selected: Vec<Selected<'_>>, threads: Option<usize>) -> Result<()> {
     let threads = threads.unwrap_or_else(pool::available).max(1);
     let datasets: Vec<Dataset> = selected.iter().map(|one| one.dataset.clone()).collect();
@@ -264,7 +267,13 @@ pub fn load_selected_into(selected: Vec<Selected<'_>>, threads: Option<usize>) -
         let datasets = now(&datasets)?;
         let read = |&i: &usize, threads| {
             let (out, requests, ask) = &places[i];
-            datasets[i].load_into(&mut out.lock(), requests, *ask, Some(threads))
+            let (dataset, mut out) = (&datasets[i], out.lock());
+            match ask.dtype {
+                Some(dtype @ (DType::Complex64 | DType::Complex128)) if dataset.about.is_pair() => {
+                    dataset.load_pairs_into(&mut out, requests, dtype, Some(threads))
+                }
+                _ => dataset.load_into(&mut out, requests, *ask, Some(threads)),
+            }
         };
         // Those of one file are done together, and different files at the same time if that saves a wait.
         let mut files: Vec<Vec<usize>> = vec![];
@@ -304,6 +313,8 @@ pub fn load_selected_into(selected: Vec<Selected<'_>>, threads: Option<usize>) -
         if small.iter().any(|&i| datasets[i].file.store.is_waiting()) {
             wait_for_all(small.len(), share(|i| read(&small[i], 1))).map(drop)?;
         } else {
+            let work = |&i: &usize| datasets[i].about.work(places[i].0.lock().len());
+            let threads = threads.min(small.iter().map(work).fold(0, usize::saturating_add) / FOR_A_THREAD + 1);
             pool::run_each(small, threads, share(|i| read(&i, 1)))?;
         }
         large.iter().try_for_each(|i| read(i, threads))

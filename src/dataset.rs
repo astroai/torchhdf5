@@ -190,6 +190,18 @@ impl About {
         pairs(&self.datatype).is_some()
     }
 
+    /// How many bytes somebody has to decode or copy, about, who reads some that take so many.
+    pub(crate) fn work(&self, bytes: usize) -> usize {
+        match &self.layout {
+            Layout::Chunked(chunks) if !self.pipeline.is_empty() => {
+                let chunk =
+                    chunks.shape.iter().fold(self.datatype.size as u64, |all, &length| all.saturating_mul(length));
+                bytes.max(chunk.min(self.bytes()) as usize)
+            }
+            _ => bytes,
+        }
+    }
+
     /// How many bytes the elements take in the memory of whoever reads all of them.
     pub fn bytes(&self) -> u64 {
         self.space.count().saturating_mul(self.datatype.size as u64)
