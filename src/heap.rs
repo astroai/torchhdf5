@@ -12,25 +12,62 @@ use crate::filters::Pipeline;
 use crate::store::{Bytes, Store};
 
 /// A heap of old groups, which has the names of the links.
-pub struct LocalHeap(Bytes);
+pub struct LocalHeap<'a> {
+    store: &'a Store,
+    start: u64,
+    len: u64,
+    /// All of it, unless it is long and changes all the time. Then a search only reads the names that it meets.
+    whole: Option<Bytes>,
+}
 
-impl LocalHeap {
-    pub fn open(store: &Store, address: u64) -> Result<Self> {
+/// So many bytes are read to find the end of a name. If they are too few, twice as many are read, and so on.
+const NAME: u64 = 64;
+
+impl<'a> LocalHeap<'a> {
+    pub fn open(store: &'a Store, address: u64) -> Result<Self> {
         let head = store.bytes(address, (8 + 2 * store.sizes.length + store.sizes.offset) as u64)?;
         let mut cursor = Cursor::new(&head);
         cursor.signature(b"HEAP")?;
         cursor.skip(4)?;
         let len = cursor.length(store.sizes)?;
         cursor.length(store.sizes)?;
-        Ok(Self(store.kept(cursor.place(store.sizes)?, len)?))
+        let mut heap = Self { store, start: cursor.place(store.sizes)?, len, whole: None };
+        if store.can_change() {
+            store.position(heap.start, len)?;
+        } else {
+            heap.read_all()?;
+        }
+        Ok(heap)
+    }
+
+    /// Reads everything, for somebody who wants all names.
+    pub fn read_all(&mut self) -> Result<()> {
+        if self.whole.is_none() {
+            self.whole = Some(self.store.kept(self.start, self.len)?);
+        }
+        Ok(())
     }
 
     /// The text that starts here, without the zero at its end.
-    pub fn text(&self, offset: u64) -> Result<&[u8]> {
-        let rest = usize::try_from(offset).ok().and_then(|offset| self.0.get(offset..));
-        match rest.and_then(|rest| Some(&rest[..rest.iter().position(|&byte| byte == 0)?])) {
-            Some(text) => Ok(text),
-            None => damaged("a name is not where it should be"),
+    pub fn text(&self, offset: u64) -> Result<Bytes> {
+        let end = |bytes: &[u8]| bytes.iter().position(|&byte| byte == 0);
+        if let Some(whole) = &self.whole {
+            let mut rest = whole.clone();
+            rest.skip(usize::try_from(offset).unwrap_or(usize::MAX));
+            return match end(&rest) {
+                Some(end) => Ok(rest.first(end)),
+                None => damaged("a name is not where it should be"),
+            };
+        }
+        let rest = self.len.saturating_sub(offset);
+        let mut len = NAME;
+        loop {
+            let bytes = self.store.bytes(self.start + offset.min(self.len), len.min(rest))?;
+            match end(&bytes) {
+                Some(end) => return Ok(bytes.first(end)),
+                None if len < rest => len *= 2,
+                None => return damaged("a name is not where it should be"),
+            }
         }
     }
 }
@@ -245,6 +282,16 @@ impl GlobalHeaps {
     }
 }
 
+/// A block with objects.
+struct Block {
+    address: u64,
+    /// The offset in the heap where it begins.
+    start: u64,
+    size: u64,
+    /// Bytes in the file and a mask, if it went through filters.
+    packed: (u64, u32),
+}
+
 /// A heap that grows by blocks of doubling size. New groups have their links in one, and objects their attributes.
 pub struct FractalHeap<'a> {
     store: &'a Store,
@@ -328,10 +375,16 @@ impl<'a> FractalHeap<'a> {
         match head >> 4 {
             0 => {
                 let (offset, len) = (cursor.uint(self.sizes.0)?, cursor.uint(self.sizes.1)?);
-                let (block, start) = self.block_with(offset)?;
-                let range =
-                    usize::try_from(offset - start).ok().and_then(|from| Some(from..from.checked_add(len as usize)?));
-                match range.and_then(|range| block.get(range)) {
+                let Block { address, start, size, packed } = self.block_with(offset)?;
+                let from = offset - start;
+                if from.checked_add(len).is_none_or(|end| end > size) {
+                    return damaged("an object leaves its heap");
+                }
+                if self.pipeline.is_none() && !self.has_checksums {
+                    // The rest of the block does not matter, which can have some megabytes.
+                    return Ok(self.store.bytes(address + from, len)?.to_vec());
+                }
+                match self.direct(address, size, packed)?.get(from as usize..(from + len) as usize) {
                     Some(bytes) => Ok(bytes.to_vec()),
                     None => damaged("an object leaves its heap"),
                 }
@@ -412,12 +465,12 @@ impl<'a> FractalHeap<'a> {
         self.first.checked_shl(row.saturating_sub(1)).unwrap_or(u64::MAX)
     }
 
-    /// The direct block that has this offset, and the offset where it starts.
-    fn block_with(&self, offset: u64) -> Result<(Rc<Bytes>, u64)> {
+    /// The block that has this offset.
+    fn block_with(&self, offset: u64) -> Result<Block> {
         let sizes = self.store.sizes;
         let Some(mut address) = self.root else { return damaged("an object is in a heap without blocks") };
         if self.root_rows == 0 {
-            return Ok((self.direct(address, self.first.max(1), self.root_packed)?, 0));
+            return Ok(Block { address, start: 0, size: self.first, packed: self.root_packed });
         }
         let direct_rows = self.largest.ilog2() - self.first.ilog2() + 2;
         let packed = if self.pipeline.is_some() { sizes.length + 4 } else { 0 };
@@ -447,7 +500,7 @@ impl<'a> FractalHeap<'a> {
             start += row_start + column * size;
             if number < direct {
                 let packed = if packed > 0 { (cursor.length(sizes)?, cursor.u32()?) } else { (0, 0) };
-                return Ok((self.direct(address, size, packed)?, start));
+                return Ok(Block { address, start, size, packed });
             }
             // This row has blocks that are tables themselves, and smaller than the table that we come from.
             rows = (size / first_row).max(1).ilog2() + 1;

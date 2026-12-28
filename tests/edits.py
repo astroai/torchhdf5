@@ -373,6 +373,13 @@ class Edits:
         if block:
             with open(path, "r+b") as file:
                 file.write(b"MATLAB".ljust(block, b"x"))
+        if many < 0.35:
+            # Such links are in no table, so they go to a heap.
+            with h5.File(path, "r+") as file:
+                group = file.create_group("others", track_order=dice.random() < 0.5)
+                for i in range(dice.choice([10, 70, 200, 900])):
+                    place = h5.ExternalLink("other.h5", f"/{i}") if dice.random() < 0.5 else h5.SoftLink(f"/no/{i}")
+                    group[f"{i}{'x' * dice.choice([0, 0, 5, 1200])}"] = place
 
 
 def make(change, file):

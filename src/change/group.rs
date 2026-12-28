@@ -6,16 +6,15 @@ use crate::btree2::{All, Tree};
 use crate::error::{Result, argument, damaged, unsupported};
 use crate::heap::{FractalHeap, LocalHeap};
 use crate::link::{self, Target};
+use crate::names::Names;
 use crate::object::{Header, kind};
-use crate::store::Store;
+use crate::store::{Bytes, Store};
 use crate::write::out::Out;
 use crate::write::pen::{self, NOWHERE, Pen};
 use crate::write::tree;
 
 /// A group without an order becomes a table when it gets more links than this, because a table is quicker to search.
 const LISTED: usize = 64;
-/// A table with more links than this cannot become a list.
-const MOST_LISTED: usize = 1 << 14;
 /// What the free list of a heap has at its end.
 const NO_MORE: u64 = 1;
 /// Bytes of a link in a table.
@@ -63,11 +62,11 @@ impl Node {
     }
 
     /// The child in which a name is, if it is in one of them.
-    fn child(&self, names: &LocalHeap, name: &[u8]) -> Result<usize> {
+    fn child(&self, names: &LocalHeap<'_>, name: &[u8]) -> Result<usize> {
         let (mut low, mut high) = (0, self.children.len().saturating_sub(1));
         while low < high {
             let middle = (low + high) / 2;
-            if names.text(self.keys[middle + 1])? < name { low = middle + 1 } else { high = middle }
+            if *names.text(self.keys[middle + 1])? < *name { low = middle + 1 } else { high = middle }
         }
         Ok(low)
     }
@@ -89,7 +88,7 @@ fn list(entries: &[[u8; ENTRY]], half: usize) -> Vec<u8> {
     bytes
 }
 
-fn name_of<'a>(names: &'a LocalHeap, entry: &[u8; ENTRY]) -> Result<&'a [u8]> {
+fn name_of(names: &LocalHeap<'_>, entry: &[u8; ENTRY]) -> Result<Bytes> {
     names.text(entry.first_chunk().map_or(0, |at| u64::from_le_bytes(*at)))
 }
 
@@ -120,6 +119,20 @@ fn target(target: &Target) -> Result<pen::Target<'_>> {
     })
 }
 
+/// Whether the message about the links of a group says that they have numbers.
+fn has_order(info: &[u8]) -> bool {
+    info.len() >= 10 && info[1] & 1 != 0
+}
+
+/// The number for another link of a group, if its links have some. The next one gets another number.
+fn next_order(draft: &mut Draft) -> Option<u64> {
+    let info = draft.lines.iter_mut().find(|line| line.kind == kind::LINK_INFO)?;
+    let next = if has_order(&info.data) { info.data[2..].first_chunk_mut()? } else { return None };
+    let number = u64::from_le_bytes(*next);
+    *next = (number + 1).to_le_bytes();
+    Some(number)
+}
+
 impl Hand<'_> {
     /// Makes a group that nobody refers to.
     /// `others` are more messages for it.
@@ -137,6 +150,9 @@ impl Hand<'_> {
         let mut lines = vec![Line::new(kind::LINK_INFO, info), Line::new(kind::GROUP_INFO, vec![0, 0])];
         for (number, (name, to)) in (0..).zip(links) {
             lines.push(Line::new(kind::LINK, pen::link(name, &target(to)?, is_ordered.then_some(number))));
+        }
+        if links.len() > LISTED {
+            self.make_names(&mut lines)?;
         }
         lines.extend(others);
         self.new_header(&lines, order.attributes, None, 160)
@@ -156,22 +172,22 @@ impl Hand<'_> {
                 return self.add_to_table(table, name, to);
             }
             self.list_table(group, &mut draft)?;
-        } else {
-            self.list_heap(&mut draft)?;
+        } else if let Some(mut names) = self.names_of(&draft)? {
+            let order = next_order(&mut draft);
+            let message = pen::link(name, &target(to)?, order);
+            if names.has_room(self.store, &message)? {
+                // If the program ends between these two, no link has the number, which is fine.
+                if order.is_some() {
+                    self.put(draft)?;
+                }
+                return names.add(self, &message);
+            }
+            draft = Draft::read(self.store, group)?;
         }
-        let mut order = None;
-        if let Some(info) = draft.lines.iter_mut().find(|line| line.kind == kind::LINK_INFO)
-            && info.data[1] & 1 != 0
-            && let Some(next) = info.data[2..].first_chunk_mut()
-        {
-            order = Some(u64::from_le_bytes(*next));
-            *next = (u64::from_le_bytes(*next) + 1).to_le_bytes();
-        }
+        self.list_heap(&mut draft)?;
+        let order = next_order(&mut draft);
         draft.lines.push(Line::new(kind::LINK, pen::link(name, &target(to)?, order)));
-        if order.is_none() && draft.lines.iter().filter(|line| line.kind == kind::LINK).count() > LISTED {
-            self.make_table(&mut draft)?;
-        }
-        self.put(draft)
+        self.put_list(draft)
     }
 
     /// Takes a link out of a group.
@@ -179,6 +195,12 @@ impl Hand<'_> {
         let mut draft = Draft::read(self.store, group)?;
         if let Some(line) = draft.find(kind::SYMBOL_TABLE) {
             return self.remove_from_table(Table::of(group, line)?, name);
+        }
+        if let Some(mut names) = self.names_of(&draft)?.filter(|names| names.count() > LISTED as u64 / 2) {
+            return match names.remove(self, name.as_bytes())? {
+                true => Ok(()),
+                false => argument(format!("there is no {name}")),
+            };
         }
         self.list_heap(&mut draft)?;
         let mut kept = vec![];
@@ -188,15 +210,45 @@ impl Hand<'_> {
             }
         }
         draft.lines = kept;
+        self.put_list(draft)
+    }
+
+    /// The heap and the tree of a group, if it has them and we can change them.
+    fn names_of(&self, draft: &Draft) -> Result<Option<Names>> {
+        draft.find(kind::LINK_INFO).map_or(Ok(None), |info| Names::open(self.store, &info.data))
+    }
+
+    /// Writes a group whose links are messages. If there are many, they become a table, or go to a heap.
+    fn put_list(&mut self, mut draft: Draft) -> Result<()> {
+        if draft.lines.iter().filter(|line| line.kind == kind::LINK).count() > LISTED {
+            if !draft.find(kind::LINK_INFO).is_some_and(|info| has_order(&info.data)) {
+                self.make_table(&mut draft)?;
+            }
+            self.make_names(&mut draft.lines)?;
+        }
         self.put(draft)
+    }
+
+    /// Puts links that are messages into a heap, unless one of them is too long.
+    fn make_names(&mut self, lines: &mut Vec<Line>) -> Result<()> {
+        let links = lines.iter().filter(|line| line.kind == kind::LINK).map(|line| &line.data[..]);
+        let links: Vec<_> = links.collect();
+        if links.is_empty() {
+            return Ok(());
+        }
+        let Some(places) = Names::create(self, &links)? else { return Ok(()) };
+        lines.retain(|line| line.kind != kind::LINK);
+        if let Some(info) = lines.iter_mut().find(|line| line.kind == kind::LINK_INFO) {
+            // It has no second tree for the order. The links know their numbers.
+            let next = if has_order(&info.data) { info.data[2..10].to_vec() } else { vec![] };
+            info.data = Pen(vec![0, u8::from(!next.is_empty())]).put(&next).all(&places).0;
+        }
+        Ok(())
     }
 
     /// Makes messages of the links of a table.
     fn list_table(&mut self, group: u64, draft: &mut Draft) -> Result<()> {
         let links = link::links(self.store, &Header::read(self.store, group)?)?;
-        if links.len() > MOST_LISTED {
-            return unsupported("a group with so many links cannot get one to another file");
-        }
         draft.remove(kind::SYMBOL_TABLE);
         draft.set(kind::LINK_INFO, Pen(vec![0, 0]).all(&[NOWHERE; 2]).0);
         draft.set(kind::GROUP_INFO, vec![0, 0]);
@@ -228,7 +280,7 @@ impl Hand<'_> {
             return Ok(());
         }
         let Some(info) = draft.lines.iter_mut().find(|line| line.kind == kind::LINK_INFO) else { return Ok(()) };
-        let start = if info.data.get(1).is_some_and(|flags| flags & 1 != 0) { 10 } else { 2 };
+        let start = if has_order(&info.data) { 10 } else { 2 };
         let Some((pair, _)) = info.data.get_mut(start..).and_then(|rest| rest.split_first_chunk_mut::<16>()) else {
             return damaged("a group has no list of links");
         };
@@ -237,9 +289,11 @@ impl Hand<'_> {
         if heap == NOWHERE || names == NOWHERE {
             return Ok(());
         }
-        // The heap and its trees stay in the file as bytes that nobody uses.
-        info.data[start..].fill(0xff);
         let store = self.store;
+        // What another program has written stays in the file as bytes that nobody uses.
+        let own = Names::open(store, &info.data)?.map(|names| names.places(store)).transpose()?;
+        draft.left.extend(own.into_iter().flatten());
+        info.data[start..].fill(0xff);
         let heap = FractalHeap::open(store, heap)?;
         Tree::open(store, names)?.search(&mut All(|record: &[u8]| {
             draft.lines.push(Line::new(kind::LINK, heap.get(link::heap_id(record)?)?));
@@ -318,7 +372,6 @@ impl Hand<'_> {
         let head = self.store.bytes(heap, 32)?;
         let number = |bytes: &[u8]| bytes.first_chunk().map_or(0, |bytes| u64::from_le_bytes(*bytes));
         let (size, first, start) = (number(&head[8..]), number(&head[16..]), number(&head[24..]));
-        let data = self.store.bytes(start, size)?;
         let bytes = Pen(name.to_vec()).put(&[0]).pad().0;
         let need = bytes.len() as u64;
         // Free pieces say where the next one is, and how long they are.
@@ -327,11 +380,13 @@ impl Hand<'_> {
             if at == NO_MORE {
                 break;
             }
-            let piece = usize::try_from(at).ok().and_then(|at| data.get(at..at + 16));
-            let Some((next, len)) = piece.map(|piece| (number(piece), number(&piece[8..]))) else {
+            let is_inside = |len: u64| at.checked_add(len).is_some_and(|end| end <= size);
+            if !is_inside(16) {
                 return damaged("the heap of a group has an impossible free piece");
-            };
-            if at + len > size {
+            }
+            let piece = self.store.bytes(start + at, 16)?;
+            let (next, len) = (number(&piece), number(&piece[8..]));
+            if !is_inside(len) {
                 return damaged("the heap of a group has an impossible free piece");
             }
             if len >= need {
@@ -352,7 +407,7 @@ impl Hand<'_> {
         }
         let long = (2 * size).max(size + need + 16).next_multiple_of(8);
         let free = size + need;
-        let mut all = Pen(data.to_vec()).put(&bytes).u64(NO_MORE).u64(long - free).0;
+        let mut all = Pen(self.store.bytes(start, size)?.to_vec()).put(&bytes).u64(NO_MORE).u64(long - free).0;
         all.resize(long as usize, 0);
         let first = match before {
             Some(before) => {
@@ -421,7 +476,7 @@ impl Hand<'_> {
         // A name behind all others has to be in the range of the last child.
         for (node, i) in &mut path {
             let last = node.children.len();
-            if *i + 1 == last && names.text(node.keys[last])? < name.as_bytes() {
+            if *i + 1 == last && *names.text(node.keys[last])? < *name.as_bytes() {
                 node.keys[last] = at;
                 self.write_here(&at.to_le_bytes(), node.address + 24 + 16 * last as u64)?;
             }
@@ -429,7 +484,7 @@ impl Hand<'_> {
         let mut entries = read_list(self.store, place, list_half)?;
         let mut i = 0;
         for entry in &entries {
-            i += usize::from(name_of(&names, entry)? < name.as_bytes());
+            i += usize::from(*name_of(&names, entry)? < *name.as_bytes());
         }
         let is_last = i == entries.len();
         entries.insert(i, entry);
@@ -505,7 +560,7 @@ impl Hand<'_> {
             let mut entries = read_list(self.store, child, list_half)?;
             let mut kept = vec![];
             for entry in entries.drain(..) {
-                if name_of(&names, &entry)? != name.as_bytes() {
+                if *name_of(&names, &entry)? != *name.as_bytes() {
                     kept.push(entry);
                 }
             }

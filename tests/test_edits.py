@@ -662,3 +662,72 @@ def same_things(ours, theirs):
     assert list(ours) == list(theirs)
     for name in theirs:
         assert ours[name] == theirs[name], name
+
+
+@pytest.mark.parametrize("start", ["ours", "theirs", "theirs, latest"])
+@pytest.mark.parametrize("kind", ["ordered", "to other files"])
+def test_groups_with_many_links(tmp_path, kind, start):
+    path, dice = tmp_path / "file.h5", np.random.default_rng(1)
+    is_ordered = kind == "ordered"
+    names = [f"n{number}{'x' * long}" for number, long in zip(dice.permutation(9000), dice.integers(0, 90, 9000))]
+    links = {name: h5py.ExternalLink("other.h5", f"/{name}") for name in names}
+    if is_ordered:
+        links = {name: h5py.SoftLink(f"/{name}") if len(name) % 2 else links[name] for name in names}
+
+    def add(library, group, some):
+        for name in some:
+            link = links[name]
+            is_soft = isinstance(link, h5py.SoftLink)
+            group[name] = library.SoftLink(link.path) if is_soft else library.ExternalLink(link.filename, link.path)
+
+    def check(some):
+        for library in (h5py, h5):
+            with library.File(path) as file:
+                group = file["group"]
+                assert list(group) == (some if is_ordered else sorted(some))
+                for name in [*some[:50], *some[-50:]]:
+                    link = group.get(name, getlink=True)
+                    assert type(link).__name__ == type(links[name]).__name__
+                    assert link.path == links[name].path
+                assert "nothing" not in group
+
+    library, options = (h5, {}) if start == "ours" else (h5py, {"libver": "latest" if "latest" in start else None})
+    with library.File(path, "w", **options) as file:
+        add(library, file.create_group("group", track_order=is_ordered), names[:300])
+    check(names[:300])
+    with h5.File(path, "r+") as file:
+        add(h5, file["group"], names[300:8000])
+        with pytest.raises(ValueError, match="already"):
+            file["group"][names[4000]] = 1
+    check(names[:8000])
+    gone = {names[i] for i in dice.permutation(8000)[:3000].tolist()}
+    rest = [name for name in names[:8000] if name not in gone]
+    with h5.File(path, "r+") as file:
+        for name in gone:
+            del file["group"][name]
+        with pytest.raises(KeyError):
+            del file["group"][names[8500]]
+    check(rest)
+    # The HDF5 library goes on, and then we do so.
+    with h5py.File(path, "r+") as file:
+        add(h5py, file["group"], names[8000:8400])
+        for name in rest[:100]:
+            del file["group"][name]
+    rest = [*rest[100:], *names[8000:8400]]
+    check(rest)
+    with h5.File(path, "r+") as file:
+        add(h5, file["group"], names[8400:])
+        file.copy("group", "copy")
+        for name in [*rest, *names[8400:-5]]:
+            del file["group"][name]
+    check(names[-5:])
+    with h5py.File(path) as file:
+        assert len(file["copy"]) == len(rest) + 600
+    # What is gone leaves room for others.
+    size = path.stat().st_size
+    with h5.File(path, "r+") as file:
+        for _ in range(5):
+            add(h5, file["group"], names[:1000])
+            for name in names[:1000]:
+                del file["group"][name]
+    assert path.stat().st_size < size + 200_000

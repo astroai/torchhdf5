@@ -32,7 +32,7 @@ use bolide_base::lock::Lock;
 use bolide_base::python::{Library, View};
 use bolide_base::{recent, steady};
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyFileExistsError, PyKeyError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyFileExistsError, PyKeyError, PyOSError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyBytes, PyDict, PyIterator, PyList, PyMemoryView, PySlice, PyString, PyTuple};
 
@@ -224,7 +224,7 @@ fn open_file(source: &Bound<'_, PyAny>, options: &Options) -> PyResult<Arc<File>
     if let Ok(path) = source.extract::<PathBuf>()
         && !path.to_string_lossy().contains("://")
     {
-        return Ok(py.detach(|| File::open(path, options.clone()))?);
+        return py.detach(|| File::open(&path, options.clone())).map_err(|error| of_system(&path, error));
     }
     let place = if source.hasattr("read_many")? {
         let size = source.getattr("size")?.extract()?;
@@ -240,6 +240,23 @@ fn open_file(source: &Bound<'_, PyAny>, options: &Options) -> PyResult<Arc<File>
         Place::Near(Arc::new(bolide_base::file::Bytes(Arc::new(Kept(view)))))
     };
     Ok(py.detach(|| File::new(place, None, options.clone()))?)
+}
+
+/// What went wrong with a file, as Python says it: if the system has a number for it, the error has it too.
+pub fn of_system(path: &Path, error: Error) -> PyErr {
+    let raised =
+        |number: i32, text: &str| PyOSError::new_err((number, text.to_string(), path.as_os_str().to_os_string()));
+    let text = error.text();
+    if path.is_dir() {
+        return raised(libc::EISDIR, "Is a directory");
+    }
+    let number = text.strip_suffix(')').and_then(|text| text.rsplit_once(" (os error "));
+    if let Some((text, number)) = number
+        && let Ok(number) = number.parse()
+    {
+        return raised(number, text.rsplit_once(": ").map_or(text, |(_, text)| text));
+    }
+    error.into()
 }
 
 fn others_of(name: &str) -> PyResult<Others> {

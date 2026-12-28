@@ -10,7 +10,7 @@ use pyo3::types::PyDict;
 use super::file::check_new;
 use super::how::{How, New, Place, axes, codec};
 use super::value::{Value, kind_of};
-use super::virtuals;
+use super::{of_system, virtuals};
 use crate::Writer;
 
 /// A new HDF5 file. It gets its name when it is closed without an error. Until then, nobody sees anything of it, and a
@@ -41,7 +41,7 @@ impl PyWriter {
         if !replace {
             check_new(&path)?;
         }
-        let writer = Writer::create(&path, replace, threads)?;
+        let writer = Writer::create(&path, replace, threads).map_err(|error| of_system(&path, error))?;
         Ok(Self { path, writer: Lock::new(Some(writer)) })
     }
 

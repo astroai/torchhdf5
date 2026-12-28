@@ -336,7 +336,7 @@ def test_a_file_that_nobody_wants(tmp_path):
     assert h5.File(path)["x"][...] == 2 and os.listdir(tmp_path) == ["file.h5"]
     with pytest.raises(FileNotFoundError):
         h5.Writer(tmp_path / "nowhere" / "file.h5")
-    with pytest.raises(ValueError, match="folder"):
+    with pytest.raises(IsADirectoryError):
         h5.Writer(tmp_path, replace=True)
 
 

@@ -10,6 +10,7 @@ use super::{MOST_BYTES, shape_of};
 use crate::datatype::Datatype;
 use crate::error::{Error, Result, argument};
 use crate::object::kind;
+use crate::space::check_new;
 use crate::virtuals;
 
 /// A dataset whose elements are in the file, as far as there are some, and whose header is not.
@@ -53,6 +54,7 @@ impl New {
         if packing.fill.as_ref().is_some_and(|fill| fill.len() != datatype.size) {
             return argument("the fill value has another type than the dataset");
         }
+        check_new(shape.as_deref().unwrap_or(&[]), datatype.size as u64)?;
         let limits = packing.limits(shape.as_deref().unwrap_or(&[]))?;
         let count = shape.as_ref().map_or(0, |shape| shape.iter().product::<u64>());
         let bytes: Cow<'_, [u8]> = match data {

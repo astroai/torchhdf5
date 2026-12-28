@@ -324,7 +324,7 @@ impl Segments {
         let names = LocalHeap::open(&file.store, cursor.place(sizes)?)?;
         let (mut parts, mut start) = (vec![], 0u64);
         for _ in 0..count {
-            let name = crate::cursor::text(names.text(cursor.length(sizes)?)?);
+            let name = crate::cursor::text(&names.text(cursor.length(sizes)?)?);
             let (offset, mut len) = (cursor.length(sizes)?, cursor.length(sizes)?);
             let Some(path) = file.locate(&name)? else {
                 return Err(Error::Missing(format!("the file {name} with the data is not there")));

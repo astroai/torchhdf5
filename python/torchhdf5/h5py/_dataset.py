@@ -22,6 +22,7 @@ from ._types import (
     check_string_dtype,
     convert,
     is_list,
+    is_opaque,
     raw_of,
 )
 from .h5d import DatasetID
@@ -665,7 +666,9 @@ def _as(array, dtype):
     if array.dtype.names is not None or array.dtype.kind in "OSV" or dtype.kind in "OSV":
         if dtype.names is not None and array.dtype.names is not None:
             return _fields(array, dtype.names).astype(dtype, copy=False)
-        return array.astype(dtype, copy=False)
+        if is_opaque(array.dtype) != is_opaque(dtype):
+            raise OSError("Can't synchronously read data (no appropriate function for conversion path)")
+        return convert(array, dtype) if is_opaque(dtype) else array.astype(dtype, copy=False)
     return convert(array, dtype) if not dtype.shape else array.astype(dtype.base, copy=False)
 
 

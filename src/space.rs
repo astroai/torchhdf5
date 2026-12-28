@@ -1,7 +1,7 @@
 //! Dataspaces: how many elements a dataset has along each axis.
 
 use crate::cursor::{Cursor, Sizes};
-use crate::error::{Result, damaged, unsupported};
+use crate::error::{Result, argument, damaged, unsupported};
 
 /// The format has no more axes than this.
 const MOST_AXES: usize = 32;
@@ -15,6 +15,21 @@ pub struct Space {
     pub most: Vec<Option<u64>>,
     /// Whether it has no elements at all, which is not the same as an axis of length 0.
     pub is_null: bool,
+}
+
+/// Whether a dataset of this shape can be read, if its elements have so many bytes.
+pub fn is_possible(shape: &[u64], size: u64) -> bool {
+    let lengths = shape.iter().filter(|&&length| length > 0);
+    let bytes = lengths.chain([&size]).try_fold(1u64, |all, &length| all.checked_mul(length));
+    bytes.is_some_and(|bytes| bytes <= MOST_BYTES)
+}
+
+/// It is an error to make a dataset of a shape that nobody can read.
+pub fn check_new(shape: &[u64], size: u64) -> Result<()> {
+    if is_possible(shape, size) {
+        return Ok(());
+    }
+    argument(format!("a dataset with the shape {shape:?} would have more than 4 EB, which is the limit"))
 }
 
 impl Space {
@@ -51,12 +66,10 @@ impl Space {
     /// Products of these lengths and the size of an element are taken in many places, so none of them may leave the
     /// range of numbers.
     pub fn check(&self, size: u64) -> Result<()> {
-        let lengths = self.shape.iter().filter(|&&length| length > 0);
-        let bytes = lengths.chain([&size]).try_fold(1u64, |all, &length| all.checked_mul(length));
-        match bytes {
-            Some(..=MOST_BYTES) => Ok(()),
-            _ => damaged("a dataset has an impossible number of elements"),
+        if is_possible(&self.shape, size) {
+            return Ok(());
         }
+        damaged("a dataset has an impossible number of elements")
     }
 
     /// How many elements there are.

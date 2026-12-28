@@ -168,14 +168,14 @@ impl Mode {
                 File::open_or_start(&path, &new, options, threads)
             }
         };
-        Ok(source.py().detach(open)?)
+        source.py().detach(open).map_err(|error| of_system(&path, error))
     }
 }
 
 /// It is an error if there is a file with this name.
 pub fn check_new(path: &Path) -> PyResult<()> {
     if path.exists() {
-        return Err(PyFileExistsError::new_err(format!("{} exists already", path.display())));
+        return Err(PyFileExistsError::new_err((libc::EEXIST, "File exists", path.as_os_str().to_os_string())));
     }
     Ok(())
 }

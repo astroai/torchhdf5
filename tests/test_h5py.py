@@ -174,3 +174,97 @@ def test_programs_write_the_same(tmp_path, program, version):
     right, ours = paths
     assert compare(ours, right, h5py) == []
     assert compare(ours) == []
+
+
+LARGE = {
+    "fixed": None,
+    "with room": (1 << 18, 1 << 18),
+    "first axis": (None, 1 << 17),
+    "last axis": (1 << 17, None),
+    "both axes": (None, None),
+}
+
+
+@pytest.mark.parametrize("version", ["earliest", "v110", "latest"])
+@pytest.mark.parametrize("compression", [None, "gzip"])
+@pytest.mark.parametrize("kind", LARGE)
+def test_chunks_of_a_large_dataset_with_few_of_them(tmp_path, kind, compression, version):
+    shape = (1 << 14, 1 << 14)
+    places = [(0, 0), (0, 5000), (17, 3), (5000, 7000), (9000, 0), (9000, 1), (shape[0] - 1, shape[1] - 1)]
+    corners = sorted({(row // 16 * 16, column // 512 * 512) for row, column in places})
+    with h5py.File(tmp_path / "file.h5", "w", libver=version) as file:
+        options = {"chunks": (16, 512), "maxshape": LARGE[kind], "compression": compression}
+        data = file.create_dataset("large", shape, "f4", **options)
+        for i, place in enumerate(places):
+            data[place] = i + 1
+        chunks = [data.id.get_chunk_info(i) for i in range(data.id.get_num_chunks())]
+        size = data.id.get_storage_size()
+    with ours_h5py.File(tmp_path / "file.h5", "r+") as file:
+        data = file["large"]
+        ours = [data.id.get_chunk_info(i) for i in range(data.id.get_num_chunks())]
+        assert [chunk.chunk_offset for chunk in ours] == corners
+        # The HDF5 library has wrong places in its list if only the last axis has no end.
+        if kind != "last axis" or version == "earliest":
+            assert ours == sorted(chunks, key=lambda chunk: chunk.chunk_offset)
+        assert data.id.get_storage_size() == size
+        assert [data[place] for place in places] == [1, 2, 3, 4, 5, 6, 7]
+        file.copy("large", "copy")
+        file["copy"].resize((16, 512))
+        file["copy"][0, 1] = 8
+    with h5py.File(tmp_path / "file.h5") as file:
+        assert file["large"][9000, 1] == 6
+        assert file["copy"][:].sum() == 9
+
+
+def test_a_shape_that_nobody_can_read(tmp_path):
+    with ours_h5py.File(tmp_path / "file.h5", "w") as file:
+        with pytest.raises(ValueError, match="more than 4 EB"):
+            file.create_dataset("data", (1 << 60,), "f8", chunks=(1024,))
+        assert list(file) == []
+        data = file.create_dataset("data", (3,), "f8", chunks=(1024,), maxshape=(None,))
+        with pytest.raises(ValueError, match="more than 4 EB"):
+            data.resize((1 << 60,))
+        assert data.shape == (3,)
+        # So much is fine. For these questions, the HDF5 library asks for each of 2^48 chunks.
+        data.resize((1 << 58,))
+        assert (data[1 << 57], data.id.get_storage_size(), data.id.get_num_chunks()) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("mode", ["r", "r+", "a", "w", "x"])
+def test_errors_of_the_system_have_its_numbers(tmp_path, mode):
+    for path in tmp_path, tmp_path / "none" / "file.h5":
+        errors = []
+        for module in (h5py, ours_h5py):
+            with pytest.raises(OSError) as error:
+                module.File(path, mode)
+            errors.append((type(error.value), error.value.errno))
+        assert errors[0] == errors[1]
+        assert error.value.filename == str(path)
+
+
+def test_numbers_that_numpy_does_not_know(tmp_path):
+    types = pytest.importorskip("ml_dtypes")
+    numbers = np.arange(12).reshape(3, 4).astype(types.bfloat16)
+    small = np.arange(5).astype(types.float8_e4m3fn)
+
+    def program(file):
+        file["numbers"] = numbers
+        file["numbers"][0] = numbers[2]
+        file.create_dataset("packed", data=small, chunks=(2,), compression="gzip")
+        file.attrs["numbers"] = numbers
+        data = file["numbers"]
+        out = np.zeros((3, 4), numbers.dtype)
+        data.read_direct(out)
+        with pytest.raises(OSError, match="no appropriate function"):
+            data.astype("f4")[:]
+        return [
+            *(data[()], data[1], data[1, 1], file.attrs["numbers"], file["packed"][1:]),
+            *(out, np.asarray(data, dtype=numbers.dtype), data.astype(numbers.dtype)[1:], np.array(data)),
+        ]
+
+    answers = []
+    for module in (h5py, ours_h5py):
+        with module.File(tmp_path / f"{module.__name__}.h5", "w") as file:
+            answers.append(program(file))
+    for right, ours in zip(*answers, strict=True):
+        assert (right.dtype, right.shape, right.tobytes()) == (ours.dtype, ours.shape, ours.tobytes())

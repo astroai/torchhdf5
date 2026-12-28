@@ -44,9 +44,31 @@ pub struct Tree<'a> {
     node: usize,
     record: usize,
     root: Option<(u64, usize)>,
-    /// How many bytes a pointer to a node of this level takes behind its address: for the number of records in the
-    /// node, and for the number of those below it.
-    pointers: Vec<(usize, usize)>,
+    levels: Vec<Level>,
+}
+
+/// What follows from the size of the nodes for a level of a tree. The lowest one comes first.
+pub struct Level {
+    /// How many records fit into a node.
+    pub most: usize,
+    /// How many bytes a pointer to such a node takes behind its address: for the number of records in the node, and for the
+    /// number of those with all below it, which the lowest level does not have.
+    pub own: usize,
+    pub all: usize,
+}
+
+/// The levels of a tree whose nodes and records have so many bytes, with so many levels above the lowest one.
+pub fn levels(node: usize, record: usize, offset: usize, depth: usize) -> Vec<Level> {
+    let leaf = (node - 10) / record;
+    let own = bytes_for(leaf as u64);
+    let (mut levels, mut all) = (vec![Level { most: leaf, own, all: 0 }], leaf as u64);
+    for level in 1..=depth {
+        let pointer = offset + own + levels[level - 1].all;
+        let most = node.saturating_sub(10 + pointer) / (record + pointer);
+        all = (most as u64 + 1).saturating_mul(all).saturating_add(most as u64);
+        levels.push(Level { most, own, all: bytes_for(all) });
+    }
+    levels
 }
 
 impl<'a> Tree<'a> {
@@ -65,17 +87,8 @@ impl<'a> Tree<'a> {
         if record == 0 || node < 10 + record || depth > MOST_LEVELS {
             return damaged("a B-tree has impossible sizes");
         }
-        // The sizes of the pointers follow from how many records fit into a node of each level.
-        let leaf = (node - 10) / record;
-        let own = bytes_for(leaf as u64);
-        let (mut pointers, mut most) = (vec![(own, 0)], leaf as u64);
-        for level in 1..=depth {
-            let pointer = sizes.offset + own + pointers[level - 1].1;
-            let here = (node.saturating_sub(10 + pointer) / (record + pointer)) as u64;
-            most = (here + 1).saturating_mul(most).saturating_add(here);
-            pointers.push((own, bytes_for(most)));
-        }
-        Ok(Self { store, kind, address, node, record, root: root.map(|root| (root, count)), pointers })
+        let levels = levels(node, record, sizes.offset, depth);
+        Ok(Self { store, kind, address, node, record, root: root.map(|root| (root, count)), levels })
     }
 
     /// How many bytes a record has.
@@ -91,7 +104,7 @@ impl<'a> Tree<'a> {
     fn search_all(&self, search: &mut impl Search) -> Result<HashSet<u64>> {
         let mut seen = HashSet::new();
         if let Some(root) = self.root {
-            self.node(root, self.pointers.len() - 1, None, None, search, &mut seen)?;
+            self.node(root, self.levels.len() - 1, None, None, search, &mut seen)?;
         }
         Ok(seen)
     }
@@ -121,7 +134,7 @@ impl<'a> Tree<'a> {
         }
         let sizes = self.store.sizes;
         let records = count * self.record;
-        let (own, below) = if level > 0 { self.pointers[level - 1] } else { (0, 0) };
+        let (own, below) = if level > 0 { (self.levels[level - 1].own, self.levels[level - 1].all) } else { (0, 0) };
         let pointers = if level > 0 { (count + 1) * (sizes.offset + own + below) } else { 0 };
         let signature = if level > 0 { b"BTIN" } else { b"BTLF" };
         let node = self.store.checked(address, (4 + 2 + records + pointers + 4) as u64, Some(signature))?;

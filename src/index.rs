@@ -18,14 +18,67 @@ pub struct Place {
     pub mask: u32,
 }
 
-/// The chunks that somebody wants: on each axis some of them, in order, and all combinations of those.
-pub struct Cells<'a> {
-    pub axes: &'a [Vec<u64>],
+/// The chunks along one axis that somebody wants, in order.
+pub trait Wanted {
+    fn len(&self) -> usize;
+    fn get(&self, i: usize) -> u64;
+    /// How many of them come before `bound`.
+    fn before(&self, bound: u64) -> usize;
 }
 
-impl Cells<'_> {
+impl Wanted for Vec<u64> {
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    fn get(&self, i: usize) -> u64 {
+        self[i]
+    }
+
+    fn before(&self, bound: u64) -> usize {
+        self.partition_point(|&cell| cell < bound)
+    }
+}
+
+impl<W: Wanted> Wanted for &W {
+    fn len(&self) -> usize {
+        W::len(self)
+    }
+
+    fn get(&self, i: usize) -> u64 {
+        W::get(self, i)
+    }
+
+    fn before(&self, bound: u64) -> usize {
+        W::before(self, bound)
+    }
+}
+
+/// All chunks along an axis with so many. That can be far more than the file has, and than memory has room for.
+pub struct Every(pub u64);
+
+impl Wanted for Every {
+    fn len(&self) -> usize {
+        self.0 as usize
+    }
+
+    fn get(&self, i: usize) -> u64 {
+        i as u64
+    }
+
+    fn before(&self, bound: u64) -> usize {
+        self.0.min(bound) as usize
+    }
+}
+
+/// The chunks that somebody wants: on each axis some of them, and all combinations of those.
+pub struct Cells<'a, W> {
+    pub axes: &'a [W],
+}
+
+impl<W: Wanted> Cells<'_, W> {
     pub fn count(&self) -> usize {
-        self.axes.iter().map(Vec::len).product()
+        self.axes.iter().map(W::len).product()
     }
 
     /// Goes to the next one, in the order in which a chunk comes before another one if it does on the first axis where
@@ -53,15 +106,15 @@ impl Cells<'_> {
             let bound = bound(axis);
             // Mostly it is where we are, or the next one.
             let near = at[axis];
-            let found = match (near.checked_sub(1).map(|i| wanted[i]), wanted[near]) {
+            let found = match (near.checked_sub(1).map(|i| wanted.get(i)), wanted.get(near)) {
                 (before, here) if here >= bound && before.is_none_or(|before| before < bound) => near,
-                _ => wanted.partition_point(|&cell| cell < bound),
+                _ => wanted.before(bound),
             };
             if found == wanted.len() {
                 return self.carry(at, axis);
             }
             at[axis] = found;
-            if wanted[found] > bound {
+            if wanted.get(found) > bound {
                 at[axis + 1..].fill(0);
                 return true;
             }
@@ -72,8 +125,8 @@ impl Cells<'_> {
     /// Whether some of them are here on the first axis. This is quick, and right enough to read ahead.
     fn are_in(&self, range: RangeInclusive<u64>) -> bool {
         self.axes.first().is_none_or(|wanted| {
-            let next = wanted.partition_point(|cell| cell < range.start());
-            wanted.get(next).is_some_and(|cell| cell <= range.end())
+            let next = wanted.before(*range.start());
+            next < wanted.len() && wanted.get(next) <= *range.end()
         })
     }
 
@@ -84,41 +137,45 @@ impl Cells<'_> {
 }
 
 /// Calls `found` with the number and the place of each wanted chunk that the file has. The numbers only go up.
-pub fn find(
+pub fn find<W: Wanted>(
     store: &Store,
     chunks: &Chunks,
     bytes: u64,
     is_filtered: bool,
-    cells: &Cells<'_>,
+    cells: &Cells<'_, W>,
     found: &mut dyn FnMut(usize, Place),
 ) -> Result<()> {
-    if cells.count() == 0 {
+    if cells.axes.iter().any(|wanted| wanted.len() == 0) {
         return Ok(());
+    }
+    if cells.axes.iter().try_fold(1usize, |count, wanted| count.checked_mul(wanted.len())).is_none() {
+        return damaged("a dataset has an impossible number of chunks");
     }
     let plain = |address: u64| Place { address, len: bytes, mask: 0 };
     let at = vec![0; cells.axes.len()];
     match chunks.index {
         Index::Nothing => Ok(()),
         Index::Single(address, packed) => {
-            if cells.count() != 1 || cells.axes.iter().any(|wanted| wanted[0] != 0) {
+            if cells.count() != 1 || cells.axes.iter().any(|wanted| wanted.get(0) != 0) {
                 return damaged("a dataset has more than its single chunk");
             }
             found(0, packed.map_or(plain(address), |(len, mask)| Place { address, len, mask }));
             Ok(())
         }
-        Index::Implicit(address) => numbered(chunks, None, cells, |number| {
+        Index::Implicit(address) => numbered(chunks, None, cells, found, |number| {
             let start = number.checked_mul(bytes).and_then(|start| start.checked_add(address));
-            start.map_or_else(|| damaged("a chunk is impossibly far away"), |start| Ok(Some(plain(start))))
-        })
-        .try_for_each(|chunk| chunk.map(|(number, place)| found(number, place))),
+            let Some(start) = start else { return damaged("a chunk is impossibly far away") };
+            // Nothing else says how many there are.
+            store.position(start, bytes)?;
+            Ok(Seen::Chunk(plain(start)))
+        }),
         Index::FixedArray(address) => {
             let mut array = FixedArray::open(store, address)?;
             let entries = Entries { store, bytes, is_filtered, size: array.entry };
-            numbered(chunks, None, cells, |number| match array.get(store, number)? {
-                Some(entry) => entries.parse(entry),
-                None => Ok(None),
+            numbered(chunks, None, cells, found, |number| match array.get(store, number)? {
+                Entry::Here(entry) => Ok(entries.parse(entry)?.map_or(Seen::Nothing, Seen::Chunk)),
+                Entry::MissingBefore(next) => Ok(Seen::NothingBefore(next)),
             })
-            .try_for_each(|chunk| chunk.map(|(number, place)| found(number, place)))
         }
         Index::ExtensibleArray(address) => {
             let Some(long) = chunks.most.iter().position(Option::is_none) else {
@@ -126,11 +183,10 @@ pub fn find(
             };
             let mut array = ExtensibleArray::open(store, address)?;
             let entries = Entries { store, bytes, is_filtered, size: array.entry };
-            numbered(chunks, Some(long), cells, |number| match array.get(store, number)? {
-                Some(entry) => entries.parse(entry),
-                None => Ok(None),
+            numbered(chunks, Some((long, array.end)), cells, found, |number| match array.get(store, number)? {
+                Entry::Here(entry) => Ok(entries.parse(entry)?.map_or(Seen::Nothing, Seen::Chunk)),
+                Entry::MissingBefore(next) => Ok(Seen::NothingBefore(next)),
             })
-            .try_for_each(|chunk| chunk.map(|(number, place)| found(number, place)))
         }
         Index::OldTree(address) => {
             OldTree { store, chunk: &chunks.shape, cells, at, is_done: false, found }.node(address, None, None)
@@ -153,45 +209,71 @@ pub fn find(
     }
 }
 
+/// What an index says about the chunk with a number.
+enum Seen {
+    Chunk(Place),
+    Nothing,
+    /// The file has neither this chunk nor the others up to the one with this number.
+    NothingBefore(u64),
+}
+
 /// Looks up each wanted chunk by its number among all chunks that there can be. If one axis has no end, it counts as
-/// the first one.
-fn numbered<'a>(
+/// the first one, and there are no chunks from the number on that comes with it.
+fn numbered<W: Wanted>(
     chunks: &Chunks,
-    long: Option<usize>,
-    cells: &'a Cells<'_>,
-    mut look_up: impl FnMut(u64) -> Result<Option<Place>> + 'a,
-) -> impl Iterator<Item = Result<(usize, Place)>> + 'a {
+    long: Option<(usize, u64)>,
+    cells: &Cells<'_, W>,
+    found: &mut dyn FnMut(usize, Place),
+    mut look_up: impl FnMut(u64) -> Result<Seen>,
+) -> Result<()> {
     let axes = cells.axes.len();
-    let mut steps = vec![0u64; axes];
-    let mut step = Some(1u64);
-    let order = (0..axes).filter(move |&axis| Some(axis) != long).rev().chain(long);
-    for axis in order {
-        steps[axis] = step.unwrap_or(0);
-        step = step.and_then(|step| step.checked_mul(chunks.most[axis].unwrap_or(1)));
+    let first = long.map(|(axis, _)| axis);
+    let order: Vec<_> = first.into_iter().chain((0..axes).filter(|&axis| Some(axis) != first)).collect();
+    let most: Vec<_> = order.iter().map(|&axis| chunks.most[axis].unwrap_or(u64::MAX).max(1)).collect();
+    let mut steps = vec![1u64; axes];
+    for i in (1..axes).rev() {
+        steps[i - 1] = steps[i].saturating_mul(most[i]);
     }
+    // In the order of the index, which is also the best one to read its blocks.
+    let turned: Vec<_> = order.iter().map(|&axis| &cells.axes[axis]).collect();
+    let turned = Cells { axes: &turned };
+    let is_same = order.is_sorted();
+    let end = long.map_or(u64::MAX, |(_, end)| end);
+    let mut later = vec![];
     let mut at = vec![0; axes];
-    let mut next = Some(0);
-    std::iter::from_fn(move || {
-        loop {
-            let number = next?;
-            let place = at.iter().zip(cells.axes).zip(&steps).try_fold(0u64, |sum, ((&at, wanted), &step)| {
-                wanted[at].checked_mul(step).and_then(|part| sum.checked_add(part))
-            });
-            next = cells.step(&mut at).then_some(number + 1);
-            let answer = match place {
-                Some(place) => look_up(place),
-                None => damaged("a chunk is impossibly far away"),
-            };
-            match answer {
-                Ok(None) => continue,
-                Ok(Some(place)) => return Some(Ok((number, place))),
-                Err(error) => {
-                    next = None;
-                    return Some(Err(error));
-                }
-            }
+    let mut own = vec![0; axes];
+    loop {
+        let number = at.iter().zip(turned.axes).zip(&steps).try_fold(0u64, |sum, ((&at, wanted), &step)| {
+            wanted.get(at).checked_mul(step).and_then(|part| sum.checked_add(part))
+        });
+        let Some(number) = number else { return damaged("a chunk is impossibly far away") };
+        if number >= end {
+            break;
         }
-    })
+        let is_more = match look_up(number)? {
+            Seen::NothingBefore(next) => {
+                // The first axis can be at its end.
+                turned.seek(&mut at, |i| if i == 0 { next / steps[0] } else { next / steps[i] % most[i] })
+            }
+            Seen::Nothing => turned.step(&mut at),
+            Seen::Chunk(place) => {
+                for (&axis, &at) in order.iter().zip(&at) {
+                    own[axis] = at;
+                }
+                match is_same {
+                    true => found(cells.number(&own), place),
+                    false => later.push((cells.number(&own), place)),
+                }
+                turned.step(&mut at)
+            }
+        };
+        if !is_more {
+            break;
+        }
+    }
+    later.sort_unstable_by_key(|(number, _)| *number);
+    later.into_iter().for_each(|(number, place)| found(number, place));
+    Ok(())
 }
 
 /// What an index says about a chunk: its address, and with filters its size and mask.
@@ -217,6 +299,12 @@ impl Entries<'_> {
         }
         Ok(Some(Place { address, len: cursor.uint(len)?, mask: cursor.u32()? }))
     }
+}
+
+/// What an array has at a place, or the first place behind it for which it has room in the file.
+enum Entry<'a> {
+    Here(&'a [u8]),
+    MissingBefore(u64),
 }
 
 /// An index for a dataset that cannot grow.
@@ -258,18 +346,18 @@ impl FixedArray {
         Ok(array)
     }
 
-    fn get(&mut self, store: &Store, i: u64) -> Result<Option<&[u8]>> {
-        let Some(head) = &self.head else { return Ok(None) };
+    fn get(&mut self, store: &Store, i: u64) -> Result<Entry<'_>> {
+        let Some(head) = &self.head else { return Ok(Entry::MissingBefore(self.count)) };
         if i >= self.count {
             return damaged("the index of the chunks is too short");
         }
         if self.count <= self.page {
-            return Ok(Some(&head[i as usize * self.entry..][..self.entry]));
+            return Ok(Entry::Here(&head[i as usize * self.entry..][..self.entry]));
         }
         let (page, i) = (i / self.page, (i % self.page) as usize);
         if self.last.as_ref().is_none_or(|(last, _)| *last != page) {
             if head[page as usize / 8] & 0x80 >> (page % 8) == 0 {
-                return Ok(None);
+                return Ok(Entry::MissingBefore((page + 1) * self.page));
             }
             let size = |count: u64| count * self.entry as u64 + 4;
             let count = self.page.min(self.count - page * self.page);
@@ -281,7 +369,8 @@ impl FixedArray {
             let bytes = store.checked(self.start + page * size(self.page), size(count), None)?;
             self.last = Some((page, bytes));
         }
-        Ok(self.last.as_ref().map(|(_, bytes)| &bytes[i * self.entry..][..self.entry]))
+        let (_, bytes) = self.last.as_ref().expect("the page was read");
+        Ok(Entry::Here(&bytes[i * self.entry..][..self.entry]))
     }
 }
 
@@ -297,6 +386,8 @@ struct ExtensibleArray {
     /// block with addresses in between.
     groups: u32,
     page: u64,
+    /// The first number that no chunk has.
+    end: u64,
     head: Option<Bytes>,
     last: Option<(u64, u64, Bytes)>,
     /// The first entry behind the blocks that were read ahead of time.
@@ -311,7 +402,10 @@ impl ExtensibleArray {
         version_0(&mut cursor, "an extensible array")?;
         let (entry, bits, first) = (cursor.u8()?, cursor.u8()?, cursor.u8()?);
         let (least, pointers, page) = (u64::from(cursor.u8()?), u64::from(cursor.u8()?), cursor.u8()?);
-        cursor.skip(6 * sizes.length)?;
+        // Numbers and sizes of blocks.
+        cursor.skip(4 * sizes.length)?;
+        let end = cursor.length(sizes)?;
+        cursor.skip(sizes.length)?;
         let is_possible = least.is_power_of_two() && pointers.is_power_of_two() && bits < 64 && page < 40;
         if entry == 0
             || !is_possible
@@ -327,6 +421,7 @@ impl ExtensibleArray {
             least,
             groups: 2 * pointers.ilog2(),
             page: 1 << page,
+            end,
             head: None,
             last: None,
             expected: 0,
@@ -342,21 +437,26 @@ impl ExtensibleArray {
         Ok(array)
     }
 
-    fn get(&mut self, store: &Store, i: u64) -> Result<Option<&[u8]>> {
-        let Some(head) = self.head.clone() else { return Ok(None) };
+    fn get(&mut self, store: &Store, i: u64) -> Result<Entry<'_>> {
+        let Some(head) = self.head.clone() else { return Ok(Entry::MissingBefore(self.end)) };
         if i < self.first {
-            let entries = self.head.as_ref().map(|head| &head[i as usize * self.entry..][..self.entry]);
-            return Ok(entries);
+            let head = self.head.as_ref().expect("it is there");
+            return Ok(Entry::Here(&head[i as usize * self.entry..][..self.entry]));
         }
         let is_last = |(start, count, _): &(u64, u64, Bytes)| (*start..start + count).contains(&i);
         if !self.last.as_ref().is_some_and(is_last) {
-            self.last = self.block(store, &head, i)?;
+            match self.block(store, &head, i)? {
+                Ok(block) => self.last = Some(block),
+                Err(next) => return Ok(Entry::MissingBefore(next)),
+            }
         }
-        Ok(self.last.as_ref().map(|(start, _, bytes)| &bytes[(i - start) as usize * self.entry..][..self.entry]))
+        let (start, _, bytes) = self.last.as_ref().expect("the block was read");
+        Ok(Entry::Here(&bytes[(i - start) as usize * self.entry..][..self.entry]))
     }
 
-    /// The block or the page with this entry: the number of its first entry, how many it has, and those.
-    fn block(&mut self, store: &Store, head: &Bytes, i: u64) -> Result<Option<(u64, u64, Bytes)>> {
+    /// The block or the page with this entry: the number of its first entry, how many it has, and those. If the file does
+    /// not have it, the answer is the number of the first entry behind it.
+    fn block(&mut self, store: &Store, head: &Bytes, i: u64) -> Result<std::result::Result<(u64, u64, Bytes), u64>> {
         let sizes = store.sizes;
         // Group 0 has one block of the smallest size. Then the next group has twice the size, and the one after it
         // twice the number, and so on. So before group g there are 2^g - 1 times the smallest size.
@@ -384,14 +484,14 @@ impl ExtensibleArray {
                 store.expect((number..blocks).filter_map(|number| Some((at(number).ok()??, len))));
                 self.expected = first + (blocks - number) * size;
             }
-            let Some(address) = at(number)? else { return Ok(None) };
+            let Some(address) = at(number)? else { return Ok(Err(first + size)) };
             let mut block = store.checked(address, len, Some(b"EADB"))?;
             block.skip(owner - 4);
-            return Ok(Some((first, size, block)));
+            return Ok(Ok((first, size, block)));
         }
         let direct = 2 * ((1usize << (self.groups / 2)) - 1);
         let at = entries + (direct + (group - self.groups) as usize) * sizes.offset;
-        let Some(address) = address_at(head, at)? else { return Ok(None) };
+        let Some(address) = address_at(head, at)? else { return Ok(Err(first + (blocks - number) * size)) };
         let pages = if size > self.page { size / self.page } else { 0 };
         let bits = blocks.saturating_mul(pages.div_ceil(8));
         let len = bits.saturating_add(blocks.saturating_mul(sizes.offset as u64)).saturating_add(owner as u64 + 4);
@@ -404,20 +504,20 @@ impl ExtensibleArray {
             store.expect((number..number + ahead).filter_map(|number| Some((at(number).ok()??, len))));
             self.expected = first + ahead * size;
         }
-        let Some(address) = at(number)? else { return Ok(None) };
+        let Some(address) = at(number)? else { return Ok(Err(first + size)) };
         if pages == 0 {
             let mut block = store.checked(address, all.saturating_add(owner as u64 + 4), Some(b"EADB"))?;
             block.skip(owner - 4);
-            return Ok(Some((first, size, block)));
+            return Ok(Ok((first, size, block)));
         }
         let page = (i - first) / self.page;
         let bit = number * pages + page;
         if table[bit as usize / 8] & 0x80 >> (bit % 8) == 0 {
-            return Ok(None);
+            return Ok(Err(first + (page + 1) * self.page));
         }
         let len = self.page * self.entry as u64 + 4;
         let bytes = store.checked(address + owner as u64 + 4 + page * len, len, None)?;
-        Ok(Some((first + page * self.page, self.page, bytes)))
+        Ok(Ok((first + page * self.page, self.page, bytes)))
     }
 }
 
@@ -432,10 +532,10 @@ fn version_0(cursor: &mut Cursor<'_>, what: &str) -> Result<()> {
 /// A search in a B-tree of version 1. Its nodes have a key before and after each child, which is the first element of
 /// a chunk, and a byte of that element. The byte is 0 for every chunk. Only the last key of all may have another one,
 /// which says that this key is behind the last chunk.
-struct OldTree<'a> {
+struct OldTree<'a, W> {
     store: &'a Store,
     chunk: &'a [u64],
-    cells: &'a Cells<'a>,
+    cells: &'a Cells<'a, W>,
     /// The next wanted chunk.
     at: Vec<usize>,
     is_done: bool,
@@ -445,7 +545,7 @@ struct OldTree<'a> {
 /// Children of a node, unless a program asks for another number.
 const MOST_CHILDREN: usize = 64;
 
-impl OldTree<'_> {
+impl<W: Wanted> OldTree<'_, W> {
     /// Looks for wanted chunks up to `end`, a key of the node above.
     fn node(&mut self, address: u64, level: Option<u8>, end: Option<&[u8]>) -> Result<()> {
         let (sizes, axes) = (self.store.sizes, self.chunk.len());
@@ -528,7 +628,8 @@ impl OldTree<'_> {
 
     /// The next wanted chunk, compared to a key.
     fn compare(&self, key: &[u8]) -> Ordering {
-        let wanted = self.at.iter().zip(self.cells.axes).zip(self.chunk).map(|((&at, cells), chunk)| cells[at] * chunk);
+        let wanted =
+            self.at.iter().zip(self.cells.axes).zip(self.chunk).map(|((&at, cells), chunk)| cells.get(at) * chunk);
         wanted.chain([0]).cmp((0..=self.chunk.len()).map(|axis| number(&key[8..], axis)))
     }
 
@@ -547,24 +648,24 @@ fn number(place: &[u8], axis: usize) -> u64 {
 }
 
 /// A search in a B-tree of version 2. Its records are what an entry of an array has, and which chunk it is.
-struct NewTree<'a> {
+struct NewTree<'a, W> {
     entries: Entries<'a>,
-    cells: &'a Cells<'a>,
+    cells: &'a Cells<'a, W>,
     at: Vec<usize>,
     is_done: bool,
     found: &'a mut dyn FnMut(usize, Place),
 }
 
-impl NewTree<'_> {
+impl<W: Wanted> NewTree<'_, W> {
     /// The next wanted chunk, compared to a record.
     fn compare(&self, record: &[u8]) -> Ordering {
-        let wanted = self.at.iter().zip(self.cells.axes).map(|(&at, cells)| cells[at]);
+        let wanted = self.at.iter().zip(self.cells.axes).map(|(&at, cells)| cells.get(at));
         let place = &record[self.entries.size..];
         wanted.cmp((0..self.cells.axes.len()).map(|axis| number(place, axis)))
     }
 }
 
-impl Search for NewTree<'_> {
+impl<W: Wanted> Search for NewTree<'_, W> {
     fn is_near(&self, low: Option<&[u8]>, high: Option<&[u8]>) -> bool {
         let first = |record: &[u8]| number(&record[self.entries.size..], 0);
         self.cells.are_in(low.map_or(0, first)..=high.map_or(u64::MAX, first))

@@ -219,6 +219,8 @@ class Kind:
 
     def encode(self, array, group):
         """A row of bytes for each element. What belongs into a heap goes to that of the file of `group`."""
+        if is_opaque(self.dtype.base):
+            array = convert(array, self.dtype)
         return np.ascontiguousarray(array, self.dtype.base).view(np.uint8).reshape(-1, self.size)
 
     @property
@@ -658,11 +660,18 @@ def _address(reference, group):
     return reference._native.address
 
 
+def is_opaque(dtype):
+    """Whether these are bytes that NumPy knows nothing about, or numbers of a package that it only knows as such."""
+    return dtype.kind == "V" and dtype.names is None and dtype.subdtype is None
+
+
 def convert(array, dtype):
     """The same numbers with another type, as HDF5 does it: what does not fit becomes the largest or the smallest number
     that does, and a fraction is cut off.
     """
     array, base = np.asarray(array), dtype.base
+    if array.dtype != base and is_opaque(base) and is_opaque(array.dtype) and array.dtype.itemsize == base.itemsize:
+        return np.ascontiguousarray(array).view(base).reshape(array.shape)
     if array.dtype == base or base.kind not in "iu" or array.dtype.kind not in "iufb":
         return array.astype(base, copy=False)
     limits = np.iinfo(base)

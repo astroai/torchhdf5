@@ -96,6 +96,12 @@ impl Bytes {
     pub fn skip(&mut self, n: usize) {
         self.range.start = (self.range.start + n).min(self.range.end);
     }
+
+    /// The first bytes from here on, without a copy.
+    pub fn first(mut self, n: usize) -> Self {
+        self.range.end = (self.range.start + n).min(self.range.end);
+        self
+    }
 }
 
 impl Deref for Bytes {

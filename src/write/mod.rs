@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::error::{Result, argument, unsupported};
+use crate::names::Names;
 use crate::object::kind;
 use dataset::{New, attribute};
 pub use elements::{Data, Field};
@@ -237,6 +238,13 @@ impl Writer {
                 Link::Other { file, path } => pen::Target::Other(file, path),
             };
             messages.push((kind::LINK, pen::link(name, &target, Some(order as u64))));
+        }
+        if links.len() > LISTED {
+            let list: Vec<_> = messages[2..].iter().map(|message| &message.1[..]).collect();
+            if let Some(places) = Names::create(&mut self.sink, &list)? {
+                messages.truncate(2);
+                messages[0].1 = Pen(vec![0, 1]).u64(links.len() as u64).all(&places).0;
+            }
         }
         Ok(messages)
     }

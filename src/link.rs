@@ -35,8 +35,7 @@ const EXTERNAL: u8 = 64;
 pub fn links(store: &Store, header: &Header) -> Result<Vec<Link>> {
     let mut links = vec![];
     if let Some(table) = header.find(kind::SYMBOL_TABLE) {
-        let table = Table::open(store, table.data())?;
-        table.each(table.tree, None, &mut |link| {
+        Table::open(store, table.data())?.all(&mut |link| {
             links.push(link);
             Ok(())
         })?;
@@ -236,7 +235,7 @@ impl Link {
 struct Table<'a> {
     store: &'a Store,
     tree: u64,
-    names: LocalHeap,
+    names: LocalHeap<'a>,
 }
 
 /// Bytes of a list of links in front of the links.
@@ -254,6 +253,12 @@ impl<'a> Table<'a> {
     /// Calls `work` with all links, or with those that are near a name.
     fn each(&self, root: u64, name: Option<&[u8]>, work: &mut dyn FnMut(Link) -> Result<()>) -> Result<()> {
         self.node(root, None, name, work)
+    }
+
+    /// Calls `work` with all links.
+    fn all(&mut self, work: &mut dyn FnMut(Link) -> Result<()>) -> Result<()> {
+        self.names.read_all()?;
+        self.each(self.tree, None, work)
     }
 
     fn node(
@@ -282,7 +287,7 @@ impl<'a> Table<'a> {
                 let (mut low, mut high) = (0, count);
                 while low < high {
                     let middle = (low + high) / 2;
-                    if key(middle + 1)? < name { low = middle + 1 } else { high = middle }
+                    if *key(middle + 1)? < *name { low = middle + 1 } else { high = middle }
                 }
                 low..(low + 1).min(count)
             }
@@ -322,7 +327,7 @@ impl<'a> Table<'a> {
             let kind = cursor.u32()?;
             cursor.skip(4)?;
             let target = match (kind, object) {
-                (2, _) => Target::Path(text(self.names.text(cursor.u32()?.into())?)),
+                (2, _) => Target::Path(text(&self.names.text(cursor.u32()?.into())?)),
                 (0 | 1, Some(object)) => Target::Object(object),
                 _ => return damaged("a link leads nowhere"),
             };

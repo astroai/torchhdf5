@@ -13,12 +13,12 @@ use crate::columns::Item;
 use crate::dataset::About;
 use crate::error::{Result, argument, damaged, unsupported};
 use crate::filters::{Desk, Packed, Pipeline, Room};
-use crate::index::{self, Cells};
+use crate::index::{self, Cells, Every, Wanted};
 use crate::layout::{Chunks, Index, Layout};
 use crate::object::kind;
 use crate::patch::{Grid, Leg, Patch};
 use crate::request::{Axis, Request};
-use crate::space::Space;
+use crate::space::{Space, check_new};
 use crate::store::Store;
 use crate::write::dataset::unit;
 use crate::write::out::Out;
@@ -136,19 +136,18 @@ pub fn load(
 
 /// All chunks that a dataset has: where each of them begins, and where it is in the file.
 pub fn entries(store: &Store, chunks: &Chunks, bytes: usize, pipeline: &Pipeline, shape: &[u64]) -> Result<Vec<Entry>> {
-    let axes: Vec<_> =
-        shape.iter().zip(&chunks.shape).map(|(length, chunk)| (0..length.div_ceil(*chunk)).collect()).collect();
+    let axes: Vec<_> = shape.iter().zip(&chunks.shape).map(|(length, chunk)| Every(length.div_ceil(*chunk))).collect();
     entries_at(store, chunks, bytes, pipeline, shape, &axes)
 }
 
 /// The same for some chunks: their numbers along each axis.
-pub fn entries_at(
+pub fn entries_at<W: Wanted>(
     store: &Store,
     chunks: &Chunks,
     bytes: usize,
     pipeline: &Pipeline,
     shape: &[u64],
-    axes: &[Vec<u64>],
+    axes: &[W],
 ) -> Result<Vec<Entry>> {
     let mut found = vec![];
     let is_filtered = !pipeline.is_empty();
@@ -160,7 +159,7 @@ pub fn entries_at(
     let entry = |(mut number, place): (usize, index::Place)| {
         let mut start = vec![0; axes.len()];
         for axis in (0..axes.len()).rev() {
-            start[axis] = axes[axis][number % axes[axis].len()] * chunks.shape[axis];
+            start[axis] = axes[axis].get(number % axes[axis].len()) * chunks.shape[axis];
             number /= axes[axis].len();
         }
         let is_edge =
@@ -652,13 +651,13 @@ impl Hand<'_> {
         if old == shape {
             return Ok(());
         }
+        check_new(shape, about.datatype.size as u64)?;
         let is_shorter = shape.iter().zip(&old).any(|(new, old)| new < old);
         if is_shorter {
             self.settle(Some(about.address))?;
             draft = Draft::read(self.store, about.address)?;
         }
         space.shape = shape.to_vec();
-        space.check(about.datatype.size as u64)?;
         draft.set_shape(&space);
         self.put(draft)?;
         if is_shorter { self.cut(about, &old, shape) } else { Ok(()) }
