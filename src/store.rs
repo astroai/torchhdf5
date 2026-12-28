@@ -1,5 +1,6 @@
 //! The structures of a file as checked bytes, and the superblock, which says how to read all others.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::hash::Hash;
 use std::ops::{Deref, Range};
@@ -17,6 +18,7 @@ use crate::change::{Changes, Hand};
 use crate::cursor::{Cursor, Sizes, is_right};
 use crate::door::{Door, Held};
 use crate::error::{Error, Result, damaged, unsupported};
+use crate::glance::{self, Kind as Glance};
 use crate::hash::{Map, Set};
 use crate::look::{self, Again, Eye, Look, Within};
 use crate::near::{Coming, Part, Parts, part_of};
@@ -27,7 +29,7 @@ use crate::sure::{read_again, same_twice};
 /// the numbers. Then it takes longer to copy larger blocks than to read some more of them where they lie close together.
 const BLOCK: u64 = 4 << 10;
 /// From far away, where every read costs a wait.
-const REMOTE_BLOCK: u64 = 256 << 10;
+const REMOTE_BLOCK: u64 = if cfg!(fuzzing) { 512 } else { 256 << 10 };
 /// So many bytes come along with a block where reads are very slow, and so many of them are in front of it. The shared
 /// storage of a cluster takes 15 milliseconds for 4 KB and for 1 MB.
 const AROUND: u64 = 1 << 20;
@@ -36,6 +38,12 @@ const BEFORE: u64 = 256 << 10;
 const KEPT: u64 = 64 << 20;
 /// No more bytes than this are asked for before somebody needs them.
 const EXPECTED: u64 = 16 << 20;
+/// If so many bytes have come for [glances](glance), some may have gone away already before the last one.
+const GLANCED: u64 = KEPT / 2;
+/// If a file has no more blocks than this, all of them come after the first one.
+const FEW: u64 = 4;
+/// A glance notes the blocks of structures up to this length. Longer ones come when somebody needs them.
+const LONG: u64 = 8 << 20;
 /// The same for datasets that somebody reads together.
 const BROUGHT: u64 = 64 << 20;
 
@@ -46,6 +54,13 @@ pub enum Place {
     /// On a server, for example: every read costs a wait, and many at the same time cost one. Whoever can get the bytes
     /// is a [`bolide_far::Store`].
     Far(Arc<FarFile>),
+}
+
+impl Place {
+    /// The file of somebody who can get its parts from far away. Its beginning comes together with its size.
+    pub fn far(store: Arc<dyn bolide_far::Store>) -> Result<Self> {
+        Ok(Place::Far(Arc::new(FarFile::open_with(store, REMOTE_BLOCK)?)))
+    }
 }
 
 /// The same for a store.
@@ -194,6 +209,8 @@ struct Here {
     blocks: Lock<Blocks>,
     /// Others for somebody who has asked for them with [`Store::bring`].
     parts: Lock<Arc<Parts>>,
+    /// Whether somebody has asked for the last block.
+    has_end: AtomicBool,
 }
 
 /// A file that is far away, and what has come from it already. Small datasets often come together with the structures.
@@ -203,10 +220,20 @@ pub struct Seen {
 }
 
 impl Seen {
+    /// Which store it belongs to, for a [glance].
+    pub fn name(&self) -> usize {
+        Arc::as_ptr(&self.here).addr()
+    }
+
     /// Asks for those of the ranges that are not here, and waits for none of them.
     pub fn ask(&self, ranges: &[Range<u64>]) -> Result<Vec<Part>> {
-        let known: Vec<Option<Vec<u8>>> = ranges.iter().map(|range| self.known(range)).collect();
+        let find = |range| glance::part(self.name(), range).or_else(|| self.known(range));
+        let known: Vec<Option<Vec<u8>>> = ranges.iter().map(find).collect();
         let missing = ranges.iter().zip(&known).filter(|(_, known)| known.is_none()).map(|(range, _)| range.clone());
+        if known.iter().any(Option::is_none) {
+            glance::miss_numbers(self.name(), missing.clone())?;
+            glance::end(self.name())?;
+        }
         let mut asked = self.file.ask(&missing.collect::<Vec<_>>())?.into_iter();
         let part = |known: Option<Vec<u8>>| match known {
             Some(bytes) => Some(Part::Here(Arc::new(bytes))),
@@ -376,10 +403,6 @@ impl Store {
             asked: Lock::default(),
             changes_of_ours: None,
         };
-        // Structures lead from one to the next, and many of them are where a file begins or ends.
-        if let Origin::Far(_) = store.place {
-            store.expect([(0, 1), (len.saturating_sub(1), 1)])?;
-        }
         store.ask_for_ends();
         let (head, is_open_elsewhere) = store.look(|| {
             let (head, end, is_open_elsewhere) = store.read_head()?;
@@ -620,10 +643,96 @@ impl Store {
     /// hardly ever share.
     pub fn look_by<T>(&self, needs: Needs, work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> u64) -> Result<T> {
         self.check_open()?;
+        if let Origin::Far(file) = &self.place
+            && !glance::is_at(file.name())
+        {
+            return look::hear(|| self.glance(file, work), print);
+        }
         if self.disk.is_none() || look::at(self.name()).is_some() {
             return look::hear(work, print);
         }
         Self::look_at(&[self], needs, work, print)
+    }
+
+    /// Calls `work`, which reads from a file that is far away, as often as it finds that something is missing.
+    fn glance<T>(&self, file: &Seen, mut work: impl FnMut() -> Result<T>) -> Result<T> {
+        let mut brought = 0;
+        while brought < GLANCED {
+            let (made, mut missing) = glance::at(file.name(), Glance::Alone, &mut work);
+            if missing.is_empty() {
+                return made;
+            }
+            brought += self.fetch(file, missing.take_blocks())?;
+        }
+        work()
+    }
+
+    /// Whether it is far away.
+    pub fn is_far(&self) -> bool {
+        matches!(self.place, Origin::Far(_))
+    }
+
+    /// Looks at many things in a file that is far away, side by side. This calls `work` with each of them, and `keep` with
+    /// each answer, in any order. What `keep` returns are more things that were found on the way. With `gathers`, numbers
+    /// come together as well, and not only structures. For another file, this does one after the other.
+    pub fn glance_at_all<A, T>(
+        &self,
+        things: impl IntoIterator<Item = A>,
+        gathers: bool,
+        work: impl Fn(&A) -> Result<T>,
+        mut keep: impl FnMut(A, Result<T>) -> Vec<A>,
+    ) -> Result<()> {
+        // Each with the numbers that have come for it.
+        let mut things: VecDeque<(A, Vec<Arc<Parts>>)> = things.into_iter().map(|thing| (thing, vec![])).collect();
+        let Origin::Far(file) = &self.place else {
+            while let Some((thing, _)) = things.pop_front() {
+                let made = work(&thing);
+                things.extend(keep(thing, made).into_iter().map(|thing| (thing, vec![])));
+            }
+            return Ok(());
+        };
+        glance::end(file.name())?;
+        let mut brought = 0;
+        while !things.is_empty() {
+            let (mut blocks, mut ranges, mut bytes, mut later) = (vec![], vec![], 0, VecDeque::new());
+            while let Some((thing, here)) = things.pop_front() {
+                if blocks.len() as u64 * REMOTE_BLOCK >= EXPECTED || bytes >= BROUGHT {
+                    later.push_back((thing, here, false));
+                    continue;
+                }
+                let kind = if gathers { Glance::Gathering(here.clone()) } else { Glance::Beside };
+                let (made, mut missing) = glance::at(file.name(), kind, || work(&thing));
+                if missing.is_empty() {
+                    things.extend(keep(thing, made).into_iter().map(|thing| (thing, vec![])));
+                    brought = 0;
+                    continue;
+                }
+                blocks.append(&mut missing.take_blocks());
+                bytes += missing.ranges.iter().map(|range| range.end - range.start).sum::<u64>();
+                let has_ranges = !missing.ranges.is_empty();
+                ranges.append(&mut missing.ranges);
+                later.push_back((thing, here, has_ranges));
+            }
+            if brought >= GLANCED
+                && let Some((thing, ..)) = later.pop_front()
+            {
+                // This one needs more than there is room for. So it waits for each part.
+                let made = work(&thing);
+                later.extend(keep(thing, made).into_iter().map(|thing| (thing, vec![], false)));
+                brought = 0;
+            }
+            let coming = Coming::new(file, ranges)?;
+            if !blocks.is_empty() {
+                brought += self.fetch(file, blocks)?;
+            }
+            let parts = Arc::new(coming.wait()?.parts);
+            let with_parts = |(thing, mut here, has_ranges): (A, Vec<Arc<Parts>>, bool)| {
+                here.extend(has_ranges.then(|| parts.clone()));
+                (thing, here)
+            };
+            things = later.into_iter().map(with_parts).collect();
+        }
+        Ok(())
     }
 
     /// The same for everything in several files at once.
@@ -974,6 +1083,11 @@ impl Store {
         let again = again.as_deref();
         let size = if let Origin::Far(_) = self.place { REMOTE_BLOCK } else { BLOCK };
         let (first, last) = (start / size, (start + len.max(1) - 1) / size);
+        if let Origin::Far(file) = &self.place
+            && len <= LONG
+        {
+            self.need(file, first..=last)?;
+        }
         // Another program can have cut off the file since somebody asked how long it is.
         let gone = || Error::File(format!("{len} bytes at {} lie behind the end of the file now", start - self.base));
         if first == last {
@@ -1073,26 +1187,59 @@ impl Store {
         }
         find_new(&mut numbers);
         numbers.truncate(most);
+        if let Origin::Far(file) = &self.place
+            && glance::expect(file.name(), &numbers)
+        {
+            return Ok(());
+        }
         // One block comes as fast when somebody reads it.
         if numbers.len() < 2 {
             return Ok(());
         }
-        let range = |blocks: &[u64]| blocks[0] * size..self.size().min((blocks[blocks.len() - 1] + 1) * size);
-        let runs: Vec<&[u64]> = numbers.chunk_by(|one, next| one + 1 == *next).collect();
-        let ranges: Vec<Range<u64>> = runs.iter().map(|run| range(run)).collect();
         match &self.place {
-            Origin::Near(source) => ranges.into_iter().for_each(|range| source.prepare(range)),
-            Origin::Far(file) => {
-                for (run, part) in runs.iter().zip(file.ask(&ranges)?) {
-                    let bytes = part.wait()?;
-                    for (number, block) in run.iter().zip((*bytes).as_ref().chunks(size as usize)) {
-                        let gone = self.here.blocks.lock().keep(*number, block.into(), size);
-                        drop(gone);
-                    }
-                }
+            Origin::Near(source) => {
+                let runs = numbers.chunk_by(|one, next| one + 1 == *next);
+                runs.for_each(|run| {
+                    source.prepare(run[0] * size..self.size().min((run[run.len() - 1] + 1) * size));
+                });
+                Ok(())
             }
+            Origin::Far(file) => self.fetch(file, numbers).map(drop),
         }
-        Ok(())
+    }
+
+    /// Brings those of these blocks that are not here, or ends a glance.
+    fn need(&self, file: &Seen, numbers: impl Iterator<Item = u64>) -> Result<()> {
+        let blocks = self.here.blocks.lock();
+        let missing: Vec<u64> = numbers.filter(|number| !blocks.map.contains_key(number)).collect();
+        drop(blocks);
+        if missing.is_empty() {
+            return Ok(());
+        }
+        glance::miss(file.name(), &missing)?;
+        self.fetch(file, missing).map(drop)
+    }
+
+    /// Asks for these blocks at once, and waits until they are here. Several threads can wait for the same ones. If there are
+    /// too many, only the first ones come. The answer is how many bytes that were.
+    fn fetch(&self, file: &Seen, mut numbers: Vec<u64>) -> Result<u64> {
+        // Many structures are where a file ends. So that comes along with the first ones that are not at its beginning.
+        if numbers != [0] && !self.here.has_end.swap(true, Relaxed) {
+            let count = self.size().div_ceil(REMOTE_BLOCK);
+            numbers.extend(if count <= FEW { 1 } else { count - 1 }..count);
+        }
+        let mut seen = Set::default();
+        numbers.retain(|number| seen.insert(*number));
+        numbers.truncate((EXPECTED / REMOTE_BLOCK) as usize);
+        numbers.sort_unstable();
+        let range = |number: &u64| number * REMOTE_BLOCK..self.size().min((number + 1) * REMOTE_BLOCK);
+        let ranges: Vec<Range<u64>> = numbers.iter().map(range).collect();
+        for (number, part) in numbers.iter().zip(file.ask(&ranges)?) {
+            let block = (*part.wait()?).as_ref().into();
+            let gone = self.here.blocks.lock().keep(*number, block, REMOTE_BLOCK);
+            drop(gone);
+        }
+        Ok(numbers.len() as u64 * REMOTE_BLOCK)
     }
 
     /// Brings ranges of a file that is far away with one question, for somebody who then reads each of them. They stay until

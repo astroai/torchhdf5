@@ -5,10 +5,11 @@ import os
 from array import array
 from bisect import bisect_left
 from collections.abc import Mapping
+from functools import partial
 from itertools import accumulate, product
 from math import prod
 
-from ._native import Group, _load_files, _steadily, _Windows, join
+from ._native import Group, _load_files, _steadily, _together, _Windows, join
 from ._ragged import Ragged
 
 
@@ -102,27 +103,30 @@ class Samples:
             i = self.numbers[i] if hasattr(i, "__index__") and not getattr(i, "ndim", 0) else self._numbers(listed(i))
             i = slice(i.start, i.stop, i.step) if isinstance(i, range) else i
         sources = [getattr(dataset, "_source", dataset) for dataset in self.datasets.values()]
-        return _steadily(sources, lambda: self._read_each(i))
+        reads = self._reads(i)
+        return dict(zip(reads, _steadily(sources, lambda: _together(sources, list(reads.values()))), strict=True))
 
-    def _read_each(self, i):
-        types = {name: self.dtypes.get(name) for name in self.datasets}
+    def _reads(self, i):
+        """For each dataset, a function that reads its part of what somebody has asked for."""
         if self.windows is None:
-            return {name: dataset.read(i, dtype=types[name]) for name, dataset in self.datasets.items()}
+            return {
+                name: partial(dataset.read, i, dtype=self.dtypes.get(name)) for name, dataset in self.datasets.items()
+            }
         length, is_one = self.windows.length, hasattr(i, "__index__") and not getattr(i, "ndim", 0)
         numbers = [i] if is_one else range(len(self.windows))[i] if isinstance(i, slice) else i
         starts, are_whole = self.windows.starts(numbers)
-        sample, rows = {}, None
+        reads, rows = {}, None
         for name, dataset in self.datasets.items():
+            dtype = self.dtypes.get(name)
             if not are_whole or not hasattr(dataset, "crops"):
-                if rows is None:
-                    rows = self.windows.rows(numbers)
-                found = dataset.read(rows, dtype=types[name])
-                sample[name] = found if is_one else folded(found, len(starts), length)
+                rows = self.windows.rows(numbers) if rows is None else rows
+                read = partial(dataset.read, rows, dtype=dtype)
+                reads[name] = read if is_one else lambda read=read: folded(read(), len(starts), length)
             elif is_one:
-                sample[name] = dataset.read(slice(starts[0], starts[0] + length), dtype=types[name])
+                reads[name] = partial(dataset.read, slice(starts[0], starts[0] + length), dtype=dtype)
             else:
-                sample[name] = dataset.crops(starts, (length,), dtype=types[name])
-        return sample
+                reads[name] = partial(dataset.crops, starts, (length,), dtype=dtype)
+        return reads
 
     def batches(self, size, **options):
         """All samples once, in batches, for one epoch. See `Batches` for the options."""

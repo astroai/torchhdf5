@@ -157,6 +157,9 @@ from pathlib import Path
 h5.File(Path("data.h5").read_bytes())["labels"][:3]  # tensor([0, 1, 2])
 ```
 
+Every question to a server takes a while, however short the answer is. So one question about many rows is much quicker
+than many questions about one row each, and `h5.Samples` asks for the same rows of all its datasets at the same time.
+
 ## Memory
 
 Decoded chunks stay in memory, for whoever wants another part of the same ones. Those of all files together take up to

@@ -7,6 +7,7 @@ use std::ops::RangeInclusive;
 use crate::btree2::{Search, Tree};
 use crate::cursor::Cursor;
 use crate::error::{Result, damaged, unsupported};
+use crate::glance::{self, go_on};
 use crate::layout::{Chunks, Index};
 use crate::store::{Bytes, Store};
 
@@ -604,7 +605,7 @@ impl<W: Wanted> OldTree<'_, W> {
             }
             let child = Cursor::new(&node[i * step + key_len..]).place(sizes)?;
             if here > 0 {
-                self.node(child, Some(here - 1), Some(key(i + 1)))?;
+                go_on(self.node(child, Some(here - 1), Some(key(i + 1))))?;
                 if !self.is_done && self.compare(key(i + 1)) == Ordering::Less {
                     self.seek(key(i + 1));
                 }
@@ -624,7 +625,7 @@ impl<W: Wanted> OldTree<'_, W> {
         {
             self.seek(end);
         }
-        Ok(())
+        glance::all()
     }
 
     /// The next wanted chunk, compared to a key.

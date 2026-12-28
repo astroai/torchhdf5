@@ -17,6 +17,7 @@ use crate::change::claim;
 use crate::dataset::{About, Dataset};
 use crate::door::Door;
 use crate::error::{Result, damaged, unsupported};
+use crate::glance::{self, go_on};
 use crate::hash::{Map, Set};
 use crate::link::{self, Link, Target};
 use crate::look::share;
@@ -106,6 +107,24 @@ struct Known {
     links: Map<u64, Links>,
     /// Which path leads to each object, if somebody has asked that.
     names: Option<Arc<Map<u64, String>>>,
+}
+
+/// Objects of a file that is far away and their links, by the addresses of the objects.
+struct Below {
+    objects: Map<u64, Result<Object>>,
+    links: Map<u64, Result<Vec<Link>>>,
+}
+
+impl Below {
+    /// An object, once.
+    fn at(&mut self, address: u64) -> Result<Object> {
+        self.objects.remove(&address).unwrap_or_else(|| damaged("an object is missing"))
+    }
+
+    /// The links of a group, once.
+    fn links_of(&mut self, group: &Group) -> Result<Vec<Link>> {
+        self.links.remove(&group.address).unwrap_or_else(|| damaged("a group is missing"))
+    }
 }
 
 /// Objects by their paths, and more paths of the same objects with their addresses.
@@ -324,6 +343,34 @@ impl File {
         })
     }
 
+    /// All objects below a group, if the file is far away. Then groups of all levels are looked at side by side, and nobody
+    /// waits for all of a level before the next one.
+    fn below(self: &Arc<Self>, start: u64) -> Result<Option<Below>> {
+        if !self.store.is_far() {
+            return Ok(None);
+        }
+        let mut below = Below { objects: Map::default(), links: Map::default() };
+        let mut seen = Set::from_iter([start]);
+        let look = |&address: &u64| {
+            // Somebody has said that the first one is a group.
+            let object = if address == start { Object::Group(self.group(start)) } else { self.at(address)? };
+            let links = if let Object::Group(group) = &object { group.links() } else { Ok(vec![]) };
+            Ok((object, links))
+        };
+        self.store.glance_at_all([start], false, look, |address, made| {
+            let (object, links) =
+                made.map_or_else(|error| (Err(error), Ok(vec![])), |(object, links)| (Ok(object), links));
+            let targets = links.iter().flatten().map(|link| &link.target);
+            let more =
+                targets.filter_map(|target| if let Target::Object(address) = target { Some(*address) } else { None });
+            let more = more.filter(|&address| seen.insert(address)).collect();
+            below.objects.insert(address, object);
+            below.links.insert(address, links);
+            more
+        })?;
+        Ok(Some(below))
+    }
+
     /// A path that leads to the object at this address, or None if there is none. If there are several, it is the first one,
     /// in the order of the names.
     pub fn name_of(self: &Arc<Self>, address: u64) -> Result<Option<String>> {
@@ -364,6 +411,9 @@ impl File {
 
     /// Adds something that was found when the file had this version, if it still has it.
     fn keep(&self, version: Option<u64>, add: impl FnOnce(&mut Known)) {
+        if glance::all().is_err() {
+            return;
+        }
         self.known(|known| {
             if Some(known.version) == version {
                 add(known);
@@ -412,7 +462,26 @@ impl File {
 
     /// Calls `work` with every number below `n`, and at the same time if it has to wait for the file.
     pub(crate) fn each<T: Send>(&self, n: usize, work: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
-        if self.store.is_waiting() { wait_for_all(n, share(work)) } else { (0..n).map(work).collect() }
+        let store = &self.store;
+        let Origin::Far(far) = &store.place else {
+            return if store.is_waiting() { wait_for_all(n, share(work)) } else { (0..n).map(work).collect() };
+        };
+        if glance::has_others(far.name()) {
+            let found: Vec<_> = (0..n).map(|i| go_on(work(i))).collect::<Result<_>>()?;
+            glance::all()?;
+            return Ok(found.into_iter().flatten().collect());
+        }
+        let mut found: Vec<Option<Result<T>>> = (0..n).map(|_| None).collect();
+        store.glance_at_all(
+            0..n,
+            false,
+            |&i| work(i),
+            |i, made| {
+                found[i] = Some(made);
+                vec![]
+            },
+        )?;
+        found.into_iter().flatten().collect()
     }
 
     /// Another file that this one names. None means that it is not there, and that this is fine.
@@ -676,8 +745,12 @@ impl Group {
     fn walk_once(&self, start: u64) -> Result<Found> {
         let (mut found, mut others, mut seen) = (vec![], vec![], Set::from_iter([start]));
         let mut level = vec![(String::new(), self.file.group(start))];
+        let mut below = self.file.below(start)?;
         while !level.is_empty() {
-            let links = self.file.each(level.len(), |i| level[i].1.links())?;
+            let links = match &mut below {
+                Some(below) => level.iter().map(|(_, group)| below.links_of(group)).collect::<Result<_>>()?,
+                None => self.file.each(level.len(), |i| level[i].1.links())?,
+            };
             self.expect(links.iter().flatten())?;
             let mut paths = vec![];
             for ((group, _), links) in level.iter().zip(links) {
@@ -693,7 +766,10 @@ impl Group {
                     }
                 }
             }
-            let objects = self.file.each(paths.len(), |i| self.file.at(paths[i].1))?;
+            let objects = match &mut below {
+                Some(below) => paths.iter().map(|path| below.at(path.1)).collect::<Result<_>>()?,
+                None => self.file.each(paths.len(), |i| self.file.at(paths[i].1))?,
+            };
             level.clear();
             for ((path, _), object) in paths.into_iter().zip(objects) {
                 if let Object::Group(group) = &object {

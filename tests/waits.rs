@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use bolide_base::array::Shared;
 use bolide_base::{DType, Result, Source};
-use torchhdf5::far::{Answer, FarFile, Part, Store, Wanted};
-use torchhdf5::{Data, File, Options, Packing, Place, Split, Writer, load_many, whole};
+use torchhdf5::far::{Answer, Part, Store, Wanted};
+use torchhdf5::{Data, File, Options, Packing, Place, Selected, Split, Writer, load_many, load_selected_into, whole};
 
 /// A file on a disk that takes 10 milliseconds to answer, in pages, as the memory of the system has them.
 struct Distant {
@@ -124,14 +124,12 @@ fn file(name: &str) -> (PathBuf, Vec<u8>) {
 
 #[test]
 fn many_questions_are_one_wait() {
-    /// The threads may begin with one each, and structures lead to others.
-    const MOST: usize = 8;
     let (path, numbers) = file("waits");
     for is_far in [false, true] {
         let check_most = |most: usize, work: &dyn Fn(&Arc<File>)| {
             let source = Distant::new(&path);
             let place = if is_far {
-                Place::Far(Arc::new(FarFile::open(Arc::new(Server(source.clone()))).unwrap()))
+                Place::far(Arc::new(Server(source.clone()))).unwrap()
             } else {
                 Place::Near(source.clone())
             };
@@ -140,7 +138,9 @@ fn many_questions_are_one_wait() {
             let waits = source.surprises.load(Ordering::Relaxed);
             assert!(waits <= most, "{waits} waits, and {most} are enough. Far away: {is_far}");
         };
-        let check = |work: &dyn Fn(&Arc<File>)| check_most(MOST, work);
+        // Threads may begin with one each on a disk. From far away, it takes three to open the file and find a dataset, and
+        // then one for the numbers. Only texts lead to others.
+        let check = |work: &dyn Fn(&Arc<File>)| check_most(if is_far { 5 } else { 8 }, work);
         let open = |file: &Arc<File>, name: &str| match file.root().get(name).unwrap() {
             Some(torchhdf5::Object::Dataset(dataset)) => dataset,
             _ => panic!("there is no {name}"),
@@ -151,8 +151,9 @@ fn many_questions_are_one_wait() {
             open(file, name).load_into(&mut out, &[request], ask, Some(4)).unwrap();
             out
         };
-        // The begin of the file, and then its end with all structures.
-        check_most(2, &|file| drop(open(file, "many/7/27")));
+        // The beginning of the file, and then its end with all structures. From far away, the beginning comes together with
+        // the size, and only then somebody knows where the end is.
+        check_most(if is_far { 3 } else { 2 }, &|file| drop(open(file, "many/7/27")));
         for name in ["chunks", "flat"] {
             check(&|file| assert!(read(file, name, whole(&[4096, 4096])) == numbers));
             check(&|file| {
@@ -183,6 +184,28 @@ fn many_questions_are_one_wait() {
                 })
                 .collect();
             assert_eq!(load_many(&datasets, Some(4)).unwrap().len(), 300);
+        });
+        // The same rows of several datasets, and all rows of others.
+        check(&|file| {
+            let rows = || {
+                torchhdf5::Request::of_pieces(
+                    vec![7, 4000, 900],
+                    2,
+                    vec![torchhdf5::Axis::Range { start: 0, count: 4096, step: 1 }],
+                )
+            };
+            let names: Vec<String> = (0..50).map(|i| format!("many/{}/{i}", i % 20)).collect();
+            let names: Vec<&str> = ["chunks", "flat"].into_iter().chain(names.iter().map(String::as_str)).collect();
+            let datasets: Vec<_> = names.iter().map(|name| open(file, name)).collect();
+            let requests: Vec<_> = (0..52).map(|i| [if i < 2 { rows() } else { whole(&[20_000]) }]).collect();
+            let mut outs: Vec<Vec<u8>> = requests.iter().map(|request| vec![0; request[0].count()]).collect();
+            let ask = torchhdf5::Ask { column: 0, dtype: None };
+            let selected = datasets.iter().zip(&mut outs).zip(&requests);
+            let selected = selected.map(|((dataset, out), requests)| Selected { dataset, out, requests, ask });
+            load_selected_into(selected.collect(), Some(4)).unwrap();
+            let expected = [7, 4000, 900].map(|row| &numbers[row * 4096..][..2 * 4096]).concat();
+            assert!(outs[0] == expected && outs[1] == expected);
+            assert!(outs[2..].iter().zip(numbers.chunks(20_000)).all(|(out, expected)| out == expected));
         });
     }
     std::fs::remove_file(path).unwrap();

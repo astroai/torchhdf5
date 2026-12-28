@@ -3,6 +3,7 @@
 use crate::btree2::{All, Search, Tree};
 use crate::cursor::{Cursor, Sizes, is_replaced, lookup3, text};
 use crate::error::{Result, damaged, unsupported};
+use crate::glance::{self, go_on};
 use crate::heap::{FractalHeap, LocalHeap};
 use crate::object::{Header, kind};
 use crate::store::Store;
@@ -51,8 +52,9 @@ pub fn links(store: &Store, header: &Header) -> Result<Vec<Link>> {
     let info = header.find(kind::LINK_INFO).map(|message| Info::parse(store, message.data())).transpose()?;
     match info {
         Some(Info { heap: Some(heap), names: Some(names), .. }) => {
-            let heap = FractalHeap::open(store, heap)?;
+            let heap = go_on(FractalHeap::open(store, heap))?;
             Tree::open(store, names)?.search(&mut All(|record: &[u8]| {
+                let Some(heap) = &heap else { return glance::waits() };
                 links.push(Link::parse(store, &heap.get(heap_id(record)?)?)?);
                 Ok(())
             }))?;
@@ -123,10 +125,11 @@ fn find_exactly(store: &Store, header: &Header, name: &[u8]) -> Result<Option<Ta
     }
     let info = header.find(kind::LINK_INFO).map(|message| Info::parse(store, message.data())).transpose()?;
     if let Some(Info { heap: Some(heap), names: Some(names), .. }) = info {
-        let heap = FractalHeap::open(store, heap)?;
+        let heap = go_on(FractalHeap::open(store, heap))?;
         Tree::open(store, names)?.search(&mut ByHash {
             hash: lookup3(name),
             visit: |record: &[u8]| {
+                let Some(heap) = &heap else { return glance::waits() };
                 let link = Link::parse(store, &heap.get(heap_id(record)?)?)?;
                 if link.name == name {
                     found = Some(link.target);
@@ -235,7 +238,8 @@ impl Link {
 struct Table<'a> {
     store: &'a Store,
     tree: u64,
-    names: LocalHeap<'a>,
+    /// None if they have not come yet.
+    names: Option<LocalHeap<'a>>,
 }
 
 /// Bytes of a list of links in front of the links.
@@ -247,7 +251,7 @@ impl<'a> Table<'a> {
     fn open(store: &'a Store, message: &[u8]) -> Result<Self> {
         let mut cursor = Cursor::new(message);
         let (tree, heap) = (cursor.place(store.sizes)?, cursor.place(store.sizes)?);
-        Ok(Self { store, tree, names: LocalHeap::open(store, heap)? })
+        Ok(Self { store, tree, names: go_on(LocalHeap::open(store, heap))? })
     }
 
     /// Calls `work` with all links, or with those that are near a name.
@@ -257,8 +261,14 @@ impl<'a> Table<'a> {
 
     /// Calls `work` with all links.
     fn all(&mut self, work: &mut dyn FnMut(Link) -> Result<()>) -> Result<()> {
-        self.names.read_all()?;
+        if let Some(names) = &mut self.names {
+            go_on(names.read_all())?;
+        }
         self.each(self.tree, None, work)
+    }
+
+    fn names(&self) -> Result<&LocalHeap<'a>> {
+        self.names.as_ref().map_or_else(glance::waits, Ok)
     }
 
     fn node(
@@ -280,7 +290,7 @@ impl<'a> Table<'a> {
         let step = sizes.length + sizes.offset;
         let node = self.store.bytes(address + head_len as u64, (count * step + sizes.length) as u64)?;
         // Each child has the names behind one key, up to and with the next one.
-        let key = |i: usize| self.names.text(Cursor::new(&node[i * step..]).length(sizes)?);
+        let key = |i: usize| self.names()?.text(Cursor::new(&node[i * step..]).length(sizes)?);
         let children = match name {
             None => 0..count,
             Some(name) => {
@@ -296,13 +306,12 @@ impl<'a> Table<'a> {
         self.store.expect(children.clone().filter_map(|i| Some((child(i).ok()?, LIST))))?;
         for i in children {
             let child = child(i)?;
-            if here > 0 {
-                self.node(child, Some(here - 1), name, work)?;
-            } else {
-                self.list(child, work)?;
-            }
+            go_on(match here {
+                0 => self.list(child, work),
+                _ => self.node(child, Some(here - 1), name, work),
+            })?;
         }
-        Ok(())
+        glance::all()
     }
 
     fn list(&self, address: u64, work: &mut dyn FnMut(Link) -> Result<()>) -> Result<()> {
@@ -317,13 +326,14 @@ impl<'a> Table<'a> {
         let count = usize::from(cursor.u16()?);
         let entry = 2 * sizes.offset + 4 + 4 + 16;
         let list = self.store.bytes(address + LIST_HEAD as u64, (count * entry) as u64)?;
+        let names = self.names()?;
         for entry in list.chunks_exact(entry) {
             let mut cursor = Cursor::new(entry);
-            let name = self.names.text(cursor.uint(sizes.offset)?)?.to_vec();
+            let name = names.text(cursor.uint(sizes.offset)?)?.to_vec();
             if name.is_empty() {
                 return damaged("a link has no name");
             }
-            work(Link { name, target: target_of(&self.names, &mut cursor, sizes)?, order: 0 })?;
+            work(Link { name, target: target_of(names, &mut cursor, sizes)?, order: 0 })?;
         }
         Ok(())
     }

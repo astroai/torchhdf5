@@ -168,3 +168,45 @@ def test_the_module_like_h5py(address):
     # There is no file on this computer that could have a lock.
     with h5py.File(address + "/a.h5") as file:
         assert file["numbers"][7, 5:7].tolist() == [7005, 7006]
+
+
+class Counted:
+    """A file that comes in rounds: who asks for something after an answer has come begins a new one."""
+
+    def __init__(self, path):
+        self.bytes, self.rounds = path.read_bytes(), 0
+        self.size = len(self.bytes)
+
+    def read_many(self, ranges):
+        self.rounds += 1
+        return [self.bytes[start:end] for start, end in ranges]
+
+
+def test_samples_of_several_datasets_come_together(tmp_path):
+    rows, dice = 3000, torch.Generator().manual_seed(0)
+    numbers = {
+        "image": torch.randint(256, (rows, 1000), dtype=torch.uint8, generator=dice),
+        "label": torch.arange(rows),
+        "weight": torch.rand(rows, generator=dice),
+        "text": [f"number {i}" * (i % 50) for i in range(rows)],
+        **{f"more{i}": torch.randint(9, (rows, 200), generator=dice) for i in range(6)},
+    }
+    h5.save(tmp_path / "a.h5", numbers, chunks=True, compression="gzip")
+    source = Counted(tmp_path / "a.h5")
+    near, far = h5.File(tmp_path / "a.h5"), h5.File(source)
+    picks = ([5, 2999, 17, 1200], slice(100, 200), 7, torch.randint(rows, (64,), generator=dice).unique())
+    for options in ({}, {"window": 5}, {"window": 3, "stride": 7, "pad": True}):
+        some = h5.Samples({name: far[name] for name in numbers}, **options)
+        same = h5.Samples({name: near[name] for name in numbers}, **options)
+        for pick in picks if options == {} else ([5, 300, 17], 7):
+            source.rounds = 0
+            found, expected = some[pick], same[pick]
+            assert found.keys() == expected.keys()
+            for name, value in expected.items():
+                assert torch.equal(found[name], value) if torch.is_tensor(value) else found[name] == value
+            # The places of chunks, the chunks, and what the texts are, which some places lead to.
+            assert source.rounds <= 6
+    # What is wrong with one of them is an error, and not something that is missing.
+    some = h5.Samples({name: far[name] for name in ("image", "label", "text")}, dtypes={"text": "float32"})
+    with pytest.raises((TypeError, ValueError)):
+        some[[1, 2]]

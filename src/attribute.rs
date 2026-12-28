@@ -4,6 +4,7 @@ use crate::btree2::{All, Tree};
 use crate::cursor::{Cursor, is_replaced, text};
 use crate::datatype::Datatype;
 use crate::error::{Result, damaged, unsupported};
+use crate::glance::{self, go_on};
 use crate::heap::FractalHeap;
 use crate::object::{Header, in_shared_heap, kind, shared};
 use crate::space::Space;
@@ -88,8 +89,9 @@ pub fn in_heap(store: &Store, info: &[u8]) -> Result<Vec<InHeap>> {
     }
     cursor.skip(if flags & 1 != 0 { 2 } else { 0 })?;
     if let (Some(heap), Some(names)) = (cursor.address(store.sizes)?, cursor.address(store.sizes)?) {
-        let heap = FractalHeap::open(store, heap)?;
+        let heap = go_on(FractalHeap::open(store, heap))?;
         Tree::open(store, names)?.search(&mut All(|record: &[u8]| {
+            let Some(heap) = &heap else { return glance::waits() };
             let mut cursor = Cursor::new(record);
             let (id, flags, order) = (cursor.take(8)?, cursor.u8()?, cursor.u32()?);
             let (message, place) = match flags & 2 {

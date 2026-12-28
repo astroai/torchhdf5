@@ -2,6 +2,7 @@
 
 use crate::cursor::{Cursor, Sizes};
 use crate::error::{Result, damaged, unsupported};
+use crate::glance::{self, go_on};
 use crate::hash::Set;
 use crate::store::Store;
 
@@ -159,14 +160,14 @@ impl<'a> Tree<'a> {
                 cursor.skip(below)?;
                 let (low, high) = ends(i);
                 if search.is_between(low, high) {
-                    self.node(child, level - 1, low, high, search, seen)?;
+                    go_on(self.node(child, level - 1, low, high, search, seen))?;
                 }
             }
             if i < count {
-                search.visit(record(i))?;
+                go_on(search.visit(record(i)))?;
             }
         }
-        Ok(())
+        glance::all()
     }
 }
 

@@ -17,6 +17,7 @@ use crate::cursor::Cursor;
 use crate::dataset::{Ask, Dataset, whole};
 use crate::datatype::{Datatype, Padding};
 use crate::error::{Error, Result, argument, damaged, unsupported};
+use crate::hash::Map;
 use crate::heap::{GlobalHeap, GlobalHeaps};
 use crate::look::share;
 use crate::request::{Request, in_a_row};
@@ -241,6 +242,75 @@ fn load_into_once(datasets: &[Dataset], places: Vec<(&mut [u8], Ask)>, threads: 
         others[other].load_into(&mut places[i].lock(), &[request], asks[i], Some(threads))
     };
     for_many(&others, threads, read).map(drop)
+}
+
+/// What somebody wants of a dataset: boxes that go into this memory, one after the other.
+pub struct Selected<'a> {
+    pub dataset: &'a Dataset,
+    pub out: &'a mut [u8],
+    pub requests: &'a [Request],
+    pub ask: Ask,
+}
+
+/// Reads some boxes of each of several datasets, for example the same rows of images, labels and weights.
+///
+/// Those of one file are from the same version of it, also if another program writes to it meanwhile. If it is far away,
+/// the bytes for all datasets are on their way at the same time.
+pub fn load_selected_into(selected: Vec<Selected<'_>>, threads: Option<usize>) -> Result<()> {
+    let threads = threads.unwrap_or_else(pool::available).max(1);
+    let datasets: Vec<Dataset> = selected.iter().map(|one| one.dataset.clone()).collect();
+    let places: Vec<_> = selected.into_iter().map(|one| (Lock::new(one.out), one.requests, one.ask)).collect();
+    let load = || {
+        let datasets = now(&datasets)?;
+        let read = |&i: &usize, threads| {
+            let (out, requests, ask) = &places[i];
+            datasets[i].load_into(&mut out.lock(), requests, *ask, Some(threads))
+        };
+        // Those of one file are done together, and different files at the same time if that saves a wait.
+        let mut files: Vec<Vec<usize>> = vec![];
+        let mut of_file = Map::default();
+        for (i, dataset) in datasets.iter().enumerate() {
+            let place = *of_file.entry(Arc::as_ptr(&dataset.file)).or_insert(files.len());
+            if place == files.len() {
+                files.push(vec![]);
+            }
+            files[place].push(i);
+        }
+        let (mut far, mut near) = (vec![], vec![]);
+        for file in files {
+            if datasets[file[0]].file.store.is_far() { far.push(file) } else { near.extend(file) }
+        }
+        let bring = |i: usize| {
+            let mut failed: Option<(usize, Error)> = None;
+            let keep = |i, made: Result<()>| {
+                if let Err(error) = made
+                    && failed.as_ref().is_none_or(|(first, _)| i < *first)
+                {
+                    failed = Some((i, error));
+                }
+                vec![]
+            };
+            let store = &datasets[far[i][0]].file.store;
+            store.glance_at_all(far[i].iter().copied(), true, |i| read(i, threads), keep)?;
+            failed.map_or(Ok(()), |(_, error)| Err(error))
+        };
+        if far.len() > 1 {
+            wait_for_all(far.len(), share(bring)).map(drop)?
+        } else {
+            (0..far.len()).try_for_each(bring)?
+        }
+        let is_small = |i: &usize| places[*i].0.lock().len() < SMALL as usize;
+        let (small, large): (Vec<usize>, Vec<usize>) = near.into_iter().partition(is_small);
+        if small.iter().any(|&i| datasets[i].file.store.is_waiting()) {
+            wait_for_all(small.len(), share(|i| read(&small[i], 1))).map(drop)?;
+        } else {
+            pool::run_each(small, threads, share(|i| read(&i, 1)))?;
+        }
+        large.iter().try_for_each(|i| read(i, threads))
+    };
+    let print =
+        |(): &()| steady::print(&places.iter().map(|place| steady::print(&**place.0.lock())).collect::<Vec<_>>());
+    Store::look_at_all(&stores(&datasets), load, print)
 }
 
 /// Datasets of one file for [`together::load`]: the number of each, where it is in the file, and what is wanted.

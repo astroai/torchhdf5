@@ -32,7 +32,6 @@ use bolide_base::DType;
 use bolide_base::lock::Lock;
 use bolide_base::python::{Library, View};
 use bolide_base::{recent, steady};
-use bolide_far::FarFile;
 use bolide_far::python::{Given, away};
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyFileExistsError, PyKeyError, PyOSError, PyTypeError, PyValueError};
@@ -93,6 +92,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(load::_load_noted, module)?)?;
     module.add_function(wrap_pyfunction!(_shuffle, module)?)?;
     module.add_function(wrap_pyfunction!(_steadily, module)?)?;
+    module.add_function(wrap_pyfunction!(_together, module)?)?;
     module.add_function(wrap_pyfunction!(_open, module)?)?;
     module.add_function(wrap_pyfunction!(_astype, module)?)?;
     module.add_function(wrap_pyfunction!(is_hdf5, module)?)?;
@@ -235,7 +235,7 @@ fn open_file(py: Python<'_>, source: Given, options: &Options) -> PyResult<Arc<F
             away(py, || File::new(Place::Near(Arc::new(bolide_base::file::Bytes(bytes))), None, options.clone()))
         }
         Given::Store(store, name) => away(py, || {
-            let open = || File::new(Place::Far(Arc::new(FarFile::open(store)?)), None, options.clone());
+            let open = || File::new(Place::far(store)?, None, options.clone());
             open().map_err(|error| error.at(name))
         }),
     }
@@ -333,6 +333,28 @@ fn _steadily(py: Python<'_>, sources: Vec<Bound<'_, PyAny>>, work: Py<PyAny>) ->
         made.and_then(|made| Python::attach(|py| print_of(made.bind(py)))).unwrap_or(*heard)
     };
     away(py, || Store::look_at_all(&stores, work, print))?.0
+}
+
+/// The answers of several functions that read from these groups and datasets. If their file is far away, what all of them
+/// miss comes at the same time. Then a function is called again after it has failed, until nothing is missing.
+#[pyfunction]
+fn _together(py: Python<'_>, sources: Vec<Bound<'_, PyAny>>, works: Vec<Py<PyAny>>) -> PyResult<Vec<Py<PyAny>>> {
+    let datasets: Vec<Dataset> =
+        sources.iter().filter_map(|source| Some(source.cast::<PyDataset>().ok()?.get().now())).collect();
+    let far = datasets.iter().flat_map(Dataset::stores).find(|store| store.is_far());
+    let Some(store) = far.filter(|_| works.len() > 1) else {
+        return works.iter().map(|work| work.call0(py)).collect();
+    };
+    let mut found: Vec<Option<PyResult<Py<PyAny>>>> = works.iter().map(|_| None).collect();
+    away(py, || {
+        let work = |&i: &usize| Ok(Python::attach(|py| works[i].call0(py)));
+        let keep = |i: usize, made: crate::error::Result<PyResult<Py<PyAny>>>| {
+            found[i] = made.ok();
+            vec![]
+        };
+        store.glance_at_all(0..works.len(), true, work, keep)
+    })?;
+    found.into_iter().flatten().collect()
 }
 
 /// A number for some values that two different ones hardly ever share. None for all that is not in memory, or that is more

@@ -29,6 +29,9 @@ images.load_into(&mut out, &[Request::new(axes)], Ask { column: 0, dtype: Some(D
 # }
 ```
 
+`load_many` and `load_many_into` read many whole datasets at once. `load_selected_into` reads boxes of several ones, for
+example the same rows of images, labels and weights. If the file is on a server, it asks for all of them at the same time.
+
 A `Writer` makes new files:
 
 ```rust,no_run
@@ -106,7 +109,7 @@ and does not wait for any answer:
 
 ```rust
 use std::sync::Arc;
-use torchhdf5::far::{Answer, FarFile, Part, Store, Wanted};
+use torchhdf5::far::{Answer, Part, Store, Wanted};
 use torchhdf5::{Data, DType, File, Object, Options, Packing, Place, Result, Shared, Writer};
 
 /// This one has the bytes in memory.
@@ -117,8 +120,8 @@ struct Ready(Vec<u8>);
 impl Store for Memory {
     fn ask(&self, wanted: &[Wanted]) -> Result<Vec<Box<dyn Answer>>> {
         let bytes = |part| match part {
-            Part::Between(start, end) => &self.0[start as usize..end as usize],
-            Part::Last(count) => &self.0[self.0.len() - count as usize..],
+            Part::Between(start, end) => &self.0[start as usize..self.0.len().min(end as usize)],
+            Part::Last(count) => &self.0[self.0.len().saturating_sub(count as usize)..],
             Part::Whole(_) => &self.0[..],
         };
         Ok(wanted.iter().map(|wanted| Box::new(Ready(bytes(wanted.part).to_vec())) as Box<dyn Answer>).collect())
@@ -142,8 +145,7 @@ impl Answer for Ready {
 # file.finish()?;
 # let bytes = std::fs::read(&path).unwrap();
 # std::fs::remove_file(path).unwrap();
-let place = Place::Far(Arc::new(FarFile::open(Arc::new(Memory(bytes)))?));
-let file = File::new(place, None, Options::default())?;
+let file = File::new(Place::far(Arc::new(Memory(bytes)))?, None, Options::default())?;
 let Some(Object::Dataset(numbers)) = file.root().get("numbers")? else { panic!("it is not there") };
 assert_eq!(numbers.about.shape(), [4]);
 # Ok(())

@@ -23,6 +23,7 @@ use crate::canvas::{Canvas, Stride};
 use crate::columns::Want;
 use crate::error::{Result, argument, damaged};
 use crate::filters::{Gzip, Pipeline, Room};
+use crate::glance;
 use crate::index::{Cells, Place, find};
 use crate::layout::Chunks;
 use crate::near::{Ahead, Coming, FAR_GAP, Fetched};
@@ -637,6 +638,10 @@ impl Job<'_> {
         loop {
             while next < count && on_their_way < FAR_AHEAD {
                 let (numbers, bytes, wanted) = batch(next);
+                if next == 0 && numbers.end < count {
+                    // Nobody does the first tasks again and again until all have come.
+                    glance::end(file.name())?;
+                }
                 (next, on_their_way) = (numbers.end, on_their_way + bytes);
                 coming.push_back((numbers, bytes, Coming::new(file, wanted)?));
             }
@@ -787,11 +792,14 @@ impl Chunked<'_> {
     fn places(&self, store: &Store, task: &Task, work: &mut dyn FnMut(Range<u64>)) {
         let Some(place) = task.place.filter(|_| self.known(task).is_none()) else { return };
         let Ok(start) = store.position(place.address, place.len) else { return };
+        let end = start + place.len;
         if !self.pipeline.is_empty() {
-            return work(start..start + place.len);
+            return work(start..end);
         }
+        // In a damaged file, a chunk can be too short.
+        let mut inside = |range: Range<u64>| work(range.start.min(end)..range.end.min(end));
         for &(_, request, number) in &self.found[task.boxes.clone()] {
-            self.job.places(start, &self.grids[request as usize].patch(number, |_, _| ()), work);
+            self.job.places(start, &self.grids[request as usize].patch(number, |_, _| ()), &mut inside);
         }
     }
 
