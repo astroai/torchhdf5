@@ -17,6 +17,8 @@ work with plain pointers say why they are right. A damaged file gives an error: 
 something else, and not gigabytes of memory for a file of a few bytes. Damage that no checksum covers, such as another
 bit in a plain number, cannot be seen by anybody. Write with `checksum=True` if that matters.
 
+If you change a damaged file and get an error, the file is as it was before.
+
 There is no code in what `h5.save` writes, and `h5.load` runs none.
 
 Plugins for the HDF5 library are written in C, and what they do with damaged data is up to them. torchhdf5 only loads them if
@@ -25,7 +27,8 @@ a program asks for it: with `import hdf5plugin`, with `h5.load_filters`, or with
 A file can lead to other files. By default, those are only files in its own folder, see [Links](reading.md#links).
 
 This is tested with a fuzzer, with many thousands of files that were damaged on purpose, and with the damaged files that
-made other libraries crash.
+made other libraries crash. For healthy files, h5py and torchhdf5 make the same random changes, to new files and to those of
+programs of the last twenty years, and then both files have to be equal.
 
 ## Files that change
 
