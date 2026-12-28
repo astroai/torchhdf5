@@ -12,12 +12,13 @@ use super::header::{Draft, Line};
 use super::{Changes, Hand, Live};
 use crate::attribute::{self, InHeap};
 use crate::columns::Column;
-use crate::dataset::Dataset;
+use crate::dataset::{About, Dataset};
 use crate::datatype::Datatype;
 use crate::error::{Error, Result, argument, damaged};
-use crate::file::{Attributes, File, Group, NamedType, Object, Options};
+use crate::file::{Attributes, File, Folders, Group, NamedType, Object, Options};
 use crate::link::{self, Target};
 use crate::object::{Header, kind};
+use crate::outside::Writer;
 use crate::request::{Axis, Request};
 use crate::store::{Place, Store};
 use crate::write::dataset::New;
@@ -258,6 +259,32 @@ impl Group {
         shape: &[usize],
         packing: &Packing,
     ) -> Result<Dataset> {
+        let Some(parts) = &packing.raw else { return self.new_dataset(path, data, shape, packing) };
+        // The elements go to other files, for which the dataset has to be there.
+        let mut kind = packing.kind.clone();
+        if let Some(data) = &data {
+            shape_of(data, shape)?;
+            kind = Some(kind.map_or_else(|| data.kind(packing.most.is_some()), Ok)?);
+        }
+        let dataset = self.new_dataset(path, None, shape, &Packing { kind, ..packing.clone() })?;
+        let fill = || {
+            let folder = self.file.folders(dataset.about.address).raw;
+            if folder.is_none() {
+                // Later, a file with the same name somewhere else would be the wrong one.
+                Writer::new(&self.file, parts, None)?.make()?;
+            }
+            let Some(data) = &data else { return Ok(()) };
+            let whole = shape.iter().map(|&count| Axis::Range { start: 0, step: 1, count });
+            dataset.write(&Request::new(whole.collect()), data, None)
+        };
+        if let Err(error) = fill() {
+            self.remove(path)?;
+            return Err(error);
+        }
+        Ok(dataset)
+    }
+
+    fn new_dataset(&self, path: &str, data: Option<Data<'_>>, shape: &[usize], packing: &Packing) -> Result<Dataset> {
         self.file.store.change(|hand| {
             let way = self.way(path)?;
             check_axes(shape.len())?;
@@ -283,7 +310,11 @@ impl Group {
                 });
             }
             let address = hand.new_header(&lines, !packing.forgets_order, packing.time, SPARE)?;
-            hand.insert(&way, Target::Object(address))
+            hand.insert(&way, Target::Object(address))?;
+            if packing.folders != Folders::default() {
+                self.file.look_in(address, &packing.folders);
+            }
+            Ok(())
         })?;
         match self.get(path)? {
             Some(Object::Dataset(dataset)) => Ok(dataset),
@@ -400,8 +431,16 @@ impl Dataset {
                 },
             };
             let bytes = elements::encode(data, datatype, data.count(Column::each(datatype)?)?, hand)?;
-            hand.write_elements(&now.about, &Elements { request, bytes: &bytes, part: at..at + datatype.size, size })
+            self.put(hand, &now.about, &Elements { request, bytes: &bytes, part: at..at + datatype.size, size })
         })
+    }
+
+    fn put(&self, hand: &mut Hand<'_>, about: &About, elements: &Elements<'_>) -> Result<()> {
+        if about.raw.is_empty() {
+            return hand.write_elements(about, elements);
+        }
+        let folder = self.file.folders(about.address).raw;
+        hand.write_raw(about, &mut Writer::new(&self.file, &about.raw, folder.as_deref())?, elements)
     }
 
     /// Adds rows at its end.
@@ -427,7 +466,7 @@ impl Dataset {
                 count: count as usize,
             };
             let request = &Request::new(rows.iter().enumerate().map(axis).collect());
-            hand.write_elements(&self.now()?.about, &Elements { request, bytes: &bytes, part: 0..size, size })
+            self.put(hand, &self.now()?.about, &Elements { request, bytes: &bytes, part: 0..size, size })
         })
     }
 

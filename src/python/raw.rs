@@ -116,6 +116,25 @@ pub fn _elsewhere(object: &Bound<'_, PyAny>) -> Option<(Option<PathBuf>, u64)> {
     (!Arc::ptr_eq(&home.file, file)).then(|| (file.path().map(Path::to_path_buf), address))
 }
 
+/// The same dataset, whose other files are looked for in these folders first. That counts for as long as its file is open.
+#[pyfunction]
+pub fn _look_in(
+    py: Python<'_>,
+    dataset: &Bound<'_, PyDataset>,
+    raw: Option<PathBuf>,
+    virtuals: Option<PathBuf>,
+) -> PyResult<Py<PyAny>> {
+    let own = dataset.get();
+    let dataset = &own.dataset;
+    let folders = super::how::folders_of(raw, virtuals);
+    let object = py.detach(|| {
+        let address = dataset.now()?.about.address;
+        dataset.file.look_in(address, &folders);
+        dataset.file.at(address)
+    })?;
+    wrap(py, own.home.clone(), object, own.way.clone())
+}
+
 /// Where the chunks of a dataset are in its file: the first element of each, the filters that were left out, its first byte
 /// and how many there are.
 #[pyfunction]

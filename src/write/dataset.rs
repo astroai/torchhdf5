@@ -10,6 +10,7 @@ use super::{MOST_BYTES, shape_of};
 use crate::datatype::Datatype;
 use crate::error::{Error, Result, argument};
 use crate::object::kind;
+use crate::outside;
 use crate::space::check_new;
 use crate::virtuals;
 
@@ -37,6 +38,11 @@ enum Storage {
     Chunked(Chunks),
     /// Where its parts are in a heap.
     Virtual(Vec<u8>),
+    /// In files without any format. The message says in which.
+    Raw {
+        message: Vec<u8>,
+        bytes: u64,
+    },
 }
 
 impl New {
@@ -63,6 +69,15 @@ impl New {
         };
         let mut most = None;
         let storage = match (&shape, &packing.parts) {
+            (Some(shape), None) if packing.raw.is_some() => {
+                if packing.is_packed() {
+                    return argument("elements in files without any format cannot be packed or be in chunks");
+                }
+                let raw = packing.raw.as_deref().unwrap_or(&[]);
+                outside::check(raw, shape, &limits, datatype.size)?;
+                most = packing.most.is_some().then_some(limits);
+                Storage::Raw { message: outside::write(out, raw)?, bytes: count * datatype.size as u64 }
+            }
             (Some(_), Some(parts)) => {
                 if data.is_some() || packing.is_packed() {
                     return argument("a virtual dataset has no elements of its own, so there is nothing to pack");
@@ -139,6 +154,11 @@ impl New {
             Storage::Flat { address, bytes } => {
                 messages.push((kind::FILL, pen::fill(fill.as_deref(), fill_time, false)));
                 messages.push((kind::LAYOUT, pen::flat(address, bytes)));
+            }
+            Storage::Raw { message, bytes } => {
+                messages.push((kind::FILL, pen::fill(fill.as_deref(), fill_time, false)));
+                messages.push((kind::EXTERNAL_FILES, message));
+                messages.push((kind::LAYOUT, pen::flat(NOWHERE, bytes)));
             }
             Storage::Virtual(slot) => {
                 messages.push((kind::FILL, pen::fill(fill.as_deref(), fill_time, true)));

@@ -214,3 +214,32 @@ h5.File("all.h5")["stacked"][:, 0]  # tensor([0., 1., 2.])
 
 If the files are in the same folder or below it, all of them can move together. `h5.UNLIMITED` as the end of a slice
 follows a dataset that grows, and `%b` in a name counts files, as in the HDF5 library.
+
+## Numbers that are in files already
+
+Many detectors write plain numbers, without any format. A dataset can have its elements in such files, one after the
+other. Then every program with HDF5 reads them with their shape, their type and all attributes, and nothing is copied.
+
+```python
+from pathlib import Path
+
+# Three images as a camera writes them, each with a header of 64 bytes.
+images = torch.arange(24, dtype=torch.int16).reshape(3, 2, 4)
+for i, image in enumerate(images):
+    Path(f"image-{i}.raw").write_bytes(bytes(64) + image.numpy().tobytes())
+
+# The file of each part, its first byte there, and how many bytes there are. None stands for all that come.
+parts = [(f"image-{i}.raw", 64, 16) for i in range(3)]
+with h5.File("camera.h5", "w") as file:
+    file.create_dataset("images", (3, 2, 4), "int16", external=parts)
+
+h5.File("camera.h5")["images"][1]  # tensor([[ 8,  9, 10, 11], [12, 13, 14, 15]], dtype=torch.int16)
+```
+
+Files that are not there become new ones, and changes of the dataset go to them. Unlike all other changes, those are not
+in single steps, so a program that stops may have written only a part. Such a dataset has no chunks and no compression.
+Only its first axis can get longer.
+
+A path that is not absolute starts at the folder of the HDF5 file. h5py and other programs with the HDF5 library start at
+the folder in which they run, or at the one that `efile_prefix` or the variable `HDF5_EXTFILE_PREFIX` says. Both work here
+too: `h5.File(path, efile_prefix="/data/raw")`. With `"${ORIGIN}"`, the others look next to the HDF5 file as well.

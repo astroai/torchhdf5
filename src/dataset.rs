@@ -3,10 +3,11 @@
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::path::Path;
 use std::slice::from_ref;
 use std::sync::Arc;
 
-use bolide_base::slow::{Timed, WINDOW, is_slow, wait_for_all};
+use bolide_base::slow::{WINDOW, is_slow, wait_for_all};
 use bolide_base::{DType, Error, Source, pool};
 
 use crate::attribute::Attribute;
@@ -17,16 +18,16 @@ use crate::datatype::Datatype;
 use crate::error::{Result, argument, damaged, unsupported};
 use crate::file::{Attributes, File, Object};
 use crate::filters::Pipeline;
-use crate::heap::{GlobalHeap, LocalHeap};
+use crate::heap::GlobalHeap;
 use crate::join::{Joined, Loaded, Piece, for_files, put_together};
 use crate::layout::Layout;
 use crate::look::share;
 use crate::object::{Header, kind};
+use crate::outside::{self, Segments};
 use crate::read::{Elements, Race, Storage, Where, first, print, read};
 use crate::request::{Axis, Request, apart};
 use crate::space::Space;
 use crate::store::{Needs, Place, Store};
-use crate::sure::until_sure;
 use crate::values::{self, Part};
 use crate::virtuals::{Mapping, Selection, are_apart};
 use crate::write::Type;
@@ -48,6 +49,8 @@ pub struct About {
     /// What the file calls the fill value. A dataset can have one and say that nothing gets it.
     pub(crate) named_fill: Vec<u8>,
     outside: Outside,
+    /// The parts of files without any format that have its elements.
+    pub raw: Vec<outside::Part>,
 }
 
 /// This is the same for two looks at the same dataset, see [`Store::look`](crate::store::Store::look). An axis that can
@@ -62,8 +65,6 @@ impl Hash for About {
 
 /// Data that is not where the layout says.
 enum Outside {
-    /// Files that are not there, or that may not be opened.
-    Unreachable(Error),
     Nothing,
     /// In the header itself.
     Memory(Vec<u8>),
@@ -128,7 +129,8 @@ impl About {
         };
         // What is in no part of a virtual dataset has it in any case.
         let fill = if is_used || matches!(layout, Layout::Virtual(_)) { named_fill.clone() } else { vec![] };
-        let outside = match (&layout, body(kind::EXTERNAL_FILES)?) {
+        let raw = body(kind::EXTERNAL_FILES)?.map_or_else(|| Ok(vec![]), |message| outside::parse(store, &message))?;
+        let outside = match (&layout, &raw[..]) {
             (Layout::Compact(bytes), _) => {
                 if (bytes.len() as u64) < space.count() * datatype.size as u64 {
                     return damaged("a dataset has fewer bytes than elements");
@@ -138,18 +140,15 @@ impl About {
             (Layout::Virtual(Some((heap, index))), _) => {
                 let heap = GlobalHeap::open(store, *heap)?;
                 let mut mappings = Mapping::parse(heap.get(*index)?, store.sizes)?;
-                grow(file, &mut space, &mut mappings)?;
+                grow(file, file.folders(address).virtuals.as_deref(), &mut space, &mut mappings)?;
                 space.check(datatype.size as u64)?;
                 Outside::Mappings(mappings)
             }
-            (Layout::Contiguous(_), Some(message)) => match Segments::open(file, &message) {
-                Err(error @ (Error::Missing(_) | Error::Forbidden(_))) => Outside::Unreachable(error),
-                files => Outside::Files(files?),
-            },
+            (Layout::Contiguous(_), [_, ..]) => Outside::Files(Segments::new(file, &raw, file.folders(address).raw)?),
             _ => Outside::Nothing,
         };
         let race = Race::default();
-        Ok(Self { address, version, space, datatype, columns, pipeline, layout, race, fill, named_fill, outside })
+        Ok(Self { address, version, space, datatype, columns, pipeline, layout, race, fill, named_fill, outside, raw })
     }
 
     /// Whether what somebody wants of an older version of this dataset is still there.
@@ -214,7 +213,7 @@ impl About {
 }
 
 /// Virtual datasets can have parts without end. They are as long as what is there now.
-fn grow(file: &Arc<File>, space: &mut Space, mappings: &mut Vec<Mapping>) -> Result<()> {
+fn grow(file: &Arc<File>, folder: Option<&Path>, space: &mut Space, mappings: &mut Vec<Mapping>) -> Result<()> {
     let mut ends: Vec<Option<u64>> = vec![None; space.shape.len()];
     let mut all = vec![];
     for mapping in std::mem::take(mappings) {
@@ -222,7 +221,7 @@ fn grow(file: &Arc<File>, space: &mut Space, mappings: &mut Vec<Mapping>) -> Res
         if is_endless {
             let mapping = mapping.plain();
             // The end of the data in the other dataset is the end here.
-            let source = open(file, &mapping)?;
+            let source = open(file, folder, &mapping)?;
             let shape = source.as_ref().map_or(&[0; 32][..], |source| source.about.shape());
             if let Some((axis, end)) = mapping.end(shape)
                 && let Some(known) = ends.get_mut(axis)
@@ -239,7 +238,7 @@ fn grow(file: &Arc<File>, space: &mut Space, mappings: &mut Vec<Mapping>) -> Res
             // They end before the first one that is not there.
             for i in 0.. {
                 let block = mapping.numbered(i);
-                if find(file, &block)?.is_none() {
+                if find(file, folder, &block)?.is_none() {
                     break;
                 }
                 if let Some((axis, end)) = mapping.block_end(i)
@@ -263,8 +262,8 @@ fn grow(file: &Arc<File>, space: &mut Space, mappings: &mut Vec<Mapping>) -> Res
 }
 
 /// The other dataset of a mapping. None means that it is not there, and that this is fine.
-fn open(file: &Arc<File>, mapping: &Mapping) -> Result<Option<Dataset>> {
-    let found = find(file, mapping)?;
+fn open(file: &Arc<File>, folder: Option<&Path>, mapping: &Mapping) -> Result<Option<Dataset>> {
+    let found = find(file, folder, mapping)?;
     if found.is_none() && !file.options().fill_missing {
         let Mapping { file, path, .. } = mapping;
         return Err(Error::Missing(format!(
@@ -274,8 +273,8 @@ fn open(file: &Arc<File>, mapping: &Mapping) -> Result<Option<Dataset>> {
     Ok(found)
 }
 
-fn find(file: &Arc<File>, mapping: &Mapping) -> Result<Option<Dataset>> {
-    let other = match file.other(&mapping.file) {
+fn find(file: &Arc<File>, folder: Option<&Path>, mapping: &Mapping) -> Result<Option<Dataset>> {
+    let other = match file.other(&mapping.file, folder) {
         Err(Error::Missing(_)) => return Ok(None),
         other => other?,
     };
@@ -312,81 +311,6 @@ fn old_fill_value(message: &[u8]) -> Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     Ok(Some(cursor.take(len as usize)?.to_vec()))
-}
-
-/// Parts of files without any format, one after the other.
-struct Segments(Vec<(Range<u64>, Timed<bolide_base::File>, u64)>);
-
-impl Segments {
-    fn open(file: &Arc<File>, message: &[u8]) -> Result<Self> {
-        let sizes = file.store.sizes;
-        let mut cursor = Cursor::new(message);
-        let version = cursor.u8()?;
-        if version != 1 {
-            return unsupported(format!("version {version} of the list of files with data is not known yet"));
-        }
-        cursor.skip(5)?;
-        let count = cursor.u16()?;
-        let names = LocalHeap::open(&file.store, cursor.place(sizes)?)?;
-        let (mut parts, mut start) = (vec![], 0u64);
-        for _ in 0..count {
-            let name = crate::cursor::text(&names.text(cursor.length(sizes)?)?);
-            let (offset, mut len) = (cursor.length(sizes)?, cursor.length(sizes)?);
-            let Some(path) = file.locate(&name)? else {
-                return Err(Error::Missing(format!("the file {name} with the data is not there")));
-            };
-            let raw = Timed(bolide_base::File::open(path)?);
-            if len == u64::MAX >> (64 - 8 * sizes.length) {
-                len = raw.size().saturating_sub(offset);
-            }
-            let Some(end) = start.checked_add(len) else { return damaged("a file with data is impossibly long") };
-            parts.push((start..end, raw, offset));
-            start = end;
-        }
-        Ok(Self(parts))
-    }
-
-    /// The same as [`Store::look`](crate::store::Store::look) for these files. `print` makes a number of what `work` has read.
-    fn read_whole(&self, mut work: impl FnMut() -> Result<()>, print: impl Fn() -> u64) -> Result<()> {
-        let is_quiet = || self.0.iter().all(|(_, raw, _)| raw.0.is_unchanged());
-        if is_quiet() {
-            let made = work();
-            if is_quiet() {
-                return made;
-            }
-        }
-        let files: Vec<_> = self.0.iter().map(|(_, raw, _)| &**raw.0.file()).collect();
-        until_sure(&files, work, print)
-    }
-}
-
-impl Source for Segments {
-    fn size(&self) -> u64 {
-        self.0.last().map_or(0, |part| part.0.end)
-    }
-
-    fn read_at(&self, mut out: &mut [u8], mut at: u64) -> Result<()> {
-        while !out.is_empty() {
-            let i = self.0.partition_point(|part| part.0.end <= at);
-            let Some((range, raw, offset)) = self.0.get(i) else {
-                return damaged("the files with the data are shorter than the dataset");
-            };
-            let here = (range.end - at).min(out.len() as u64);
-            let (now, later) = out.split_at_mut(here as usize);
-            let start = offset.saturating_add(at - range.start);
-            raw.read_at(now, start)?;
-            (out, at) = (later, at + here);
-        }
-        Ok(())
-    }
-
-    fn prepare(&self, range: Range<u64>) {
-        let first = self.0.partition_point(|part| part.0.end <= range.start);
-        for (part, raw, offset) in self.0[first..].iter().take_while(|part| part.0.start < range.end) {
-            let (start, end) = (range.start.max(part.start), range.end.min(part.end));
-            raw.prepare(offset.saturating_add(start - part.start)..offset.saturating_add(end - part.start));
-        }
-    }
 }
 
 /// Bytes that are in memory already.
@@ -434,6 +358,7 @@ impl Dataset {
             fill: vec![],
             named_fill: vec![],
             outside: Outside::Joined(joined),
+            raw: vec![],
         };
         Ok(Dataset { file: first.file, about: Arc::new(about), way: first.way })
     }
@@ -672,6 +597,7 @@ impl Dataset {
             fill: vec![],
             named_fill: vec![],
             outside: Outside::Nothing,
+            raw: vec![],
         };
         Some(Dataset { file: self.file.clone(), about: Arc::new(about), way: None })
     }
@@ -704,7 +630,6 @@ impl Dataset {
         let storage = match (&about.outside, &about.layout) {
             (Outside::Memory(bytes), _) => Storage::Flat(memory.insert(Memory(bytes)), 0, Where::Anywhere),
             (Outside::Files(files), _) => Storage::Flat(files, 0, Where::Anywhere),
-            (Outside::Unreachable(error), _) => return Err(error.clone()),
             (Outside::Mappings(_) | Outside::Joined(_), _) => {
                 return unsupported("this kind of elements in a virtual dataset");
             }
@@ -799,7 +724,9 @@ impl Dataset {
             mapping.here != Selection::Nothing && requests.iter().any(|request| mapping.touches(request))
         };
         let needed_ones: Vec<&Mapping> = mappings.iter().filter(is_needed).collect();
-        let sources = self.file.each(needed_ones.len(), |i| open(&self.file, needed_ones[i]))?;
+        let folder = self.file.folders(self.about.address).virtuals;
+        let open = |i| open(&self.file, folder.as_deref(), needed_ones[i]);
+        let sources = self.file.each(needed_ones.len(), open)?;
         let mut parts: Vec<(Dataset, Vec<Request>)> = vec![];
         for (mapping, source) in needed_ones.into_iter().zip(sources) {
             let Some(source) = source else { continue };

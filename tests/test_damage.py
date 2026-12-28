@@ -70,6 +70,7 @@ def small(path, version):
         layout[0] = h5py.VirtualSource(file["lzf"])
         layout[1] = h5py.VirtualSource(file["gzip"])
         file.create_virtual_dataset("virtual", layout)
+        file.create_dataset("raw", (30, 20), "i4", external=[("a.raw", 5, 99), ("b.raw", 0, h5py.h5f.UNLIMITED)])
     return path.read_bytes()
 
 

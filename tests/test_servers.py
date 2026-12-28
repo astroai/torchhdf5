@@ -122,3 +122,11 @@ def test_after_a_fork(address, case, tmp_path):
     command = [sys.executable, str(tmp_path / "case.py"), address, case]
     done = subprocess.run(command, capture_output=True, text=True, timeout=40, check=False)
     assert done.stdout == "done\n", done.stderr[-2000:]
+
+
+def test_the_module_like_h5py(address):
+    from torchhdf5 import h5py
+
+    # There is no file on this computer that could have a lock.
+    with h5py.File(address + "/a.h5") as file:
+        assert file["numbers"][7, 5:7].tolist() == [7005, 7006]

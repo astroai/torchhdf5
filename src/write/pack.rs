@@ -10,7 +10,9 @@ use super::pen::{self, Type};
 use super::tree::{self, Place};
 use crate::datatype::Datatype;
 use crate::error::{Result, argument};
+use crate::file::Folders;
 use crate::filters::{Desk, Filter, Packed, Pipeline, id, scaleoffset};
+use crate::outside;
 use crate::places::Grid;
 use crate::virtuals::new::VirtualSource;
 
@@ -62,6 +64,10 @@ pub struct Packing {
     pub fill: Option<Vec<u8>>,
     /// The parts of a virtual dataset, whose elements are in other ones. It gets no elements of its own.
     pub parts: Option<Vec<VirtualSource>>,
+    /// The parts of files without any format that have its elements, one after the other.
+    pub raw: Option<Vec<outside::Part>>,
+    /// Where to look for its other files as long as the file is open, if somebody has said that.
+    pub folders: Folders,
     /// Whether the dataset has its attributes by name, and not in the order in which they were made.
     pub forgets_order: bool,
     /// What the file says about when other libraries have to fill new room.

@@ -74,9 +74,9 @@ class Batches(Base):
                 if mix:
                     _shuffle(pool, mix.getrandbits(64))
                 yield pool
-        if mix:
-            _shuffle(numbers, mix.getrandbits(64))
         if numbers:
+            if mix:
+                _shuffle(numbers, mix.getrandbits(64))
             yield numbers
 
     def __iter__(self):

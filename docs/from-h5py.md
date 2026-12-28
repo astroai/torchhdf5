@@ -94,7 +94,7 @@ Each process needs its own call, also one that a `DataLoader` starts with "spawn
 
 In both:
 
-- External files as the place of new data, parallel HDF5 with MPI, and the drivers for files in several parts.
+- Parallel HDF5 with MPI, and the drivers for files in several parts.
 - New datasets with szip, and new numbers of forms that no processor has, such as floats of 24 bits.
 - Selections of single points in virtual datasets, and files with an image of the metadata cache.
 - SZ, SZ3, SPERR and HTJ2K need the package hdf5plugin, see [Other filters](writing.md#other-filters).

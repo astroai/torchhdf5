@@ -37,6 +37,15 @@ Its other choices:
 - `share=(rank, world_size)` is for several processes that train one model. Each of them gets other rows.
 - `start=1000` goes on after so many batches, for example after a restart.
 
+`samples.only` takes some of the samples, for example those for training and those for tests. It takes a slice, a list of
+numbers, or True or False for each sample.
+
+```python
+numbers = torch.randperm(len(samples), generator=torch.Generator().manual_seed(0))
+valid, train = samples.only(numbers[:100]), samples.only(numbers[100:])
+len(train), len(valid), len(train.batches(64))  # (900, 100, 15)
+```
+
 `Samples` works with the `DataLoader` of PyTorch as well, which then asks for whole batches:
 
 ```python

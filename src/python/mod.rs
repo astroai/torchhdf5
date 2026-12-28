@@ -37,8 +37,10 @@ use pyo3::exceptions::{PyFileExistsError, PyKeyError, PyOSError, PyTypeError, Py
 use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyBytes, PyDict, PyIterator, PyList, PyMemoryView, PySlice, PyString, PyTuple};
 
+use self::how::folders_of;
 use crate::columns::{Column, Item};
 use crate::error::Error;
+use crate::file::Folders;
 use crate::file::{Again, Found};
 use crate::filters::Filter;
 use crate::join::{Piece, for_files};
@@ -102,6 +104,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(raw::_keep_unchanged, module)?)?;
     module.add_function(wrap_pyfunction!(raw::_have_order, module)?)?;
     module.add_function(wrap_pyfunction!(raw::_elsewhere, module)?)?;
+    module.add_function(wrap_pyfunction!(raw::_look_in, module)?)?;
     module.add_function(wrap_pyfunction!(raw::_name_type, module)?)?;
     module.add_function(wrap_pyfunction!(raw::_stored, module)?)?;
     module.add_function(wrap_pyfunction!(raw::_describe, module)?)?;
@@ -405,20 +408,20 @@ fn print_of(made: &Bound<'_, PyAny>) -> Option<u64> {
 }
 
 /// How a file was opened, for another process.
-type Choices = (bool, u8, bool, bool, bool);
+type Choices = (bool, u8, bool, bool, bool, (Option<PathBuf>, Option<PathBuf>));
 /// What `_open` gets of a way: the address where it starts, if that is not the first group, and the path from there.
 type Steps = (Option<u64>, String);
 /// The library and the device of its tensors.
 type Aim<'py> = (Library, Option<Bound<'py, PyAny>>);
 
 fn choices(options: &Options) -> Choices {
-    let &Options { cache, others, fill_missing, while_written, locks } = options;
-    (cache, others as u8, fill_missing, while_written, locks)
+    let Options { cache, others, fill_missing, while_written, locks, folders } = options.clone();
+    (cache, others as u8, fill_missing, while_written, locks, (folders.raw, folders.virtuals))
 }
 
-fn options_of((cache, others, fill_missing, while_written, locks): Choices) -> Options {
+fn options_of((cache, others, fill_missing, while_written, locks, (raw, virtuals)): Choices) -> Options {
     let others = [Others::Never, Others::Folder, Others::Anywhere][usize::from(others.min(2))];
-    Options { cache, others, fill_missing, while_written, locks }
+    Options { cache, others, fill_missing, while_written, locks, folders: Folders { raw, virtuals } }
 }
 
 /// Opens an object of a file again.

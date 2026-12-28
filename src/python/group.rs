@@ -223,6 +223,9 @@ impl PyGroup {
     ///
     /// `compression` is a level of gzip, or what `write` takes, which does the same with the names of this library. A dict
     /// becomes a table with a part for each name.
+    ///
+    /// `external` is for elements in files without any format: the path of one, or a list with a path, the first byte and
+    /// how many bytes there are for each part. None stands for all that come.
     #[pyo3(signature = (
         name, shape=None, dtype=None, data=None, *, chunks=None, maxshape=None, compression=None, compression_opts=None,
         shuffle=None, fletcher32=None, fillvalue=None, attrs=None, track_order=None, **options,

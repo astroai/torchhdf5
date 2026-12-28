@@ -169,4 +169,6 @@ somebody else should not reach all of your files, so by default it can only lead
 - `other_files="anywhere"` allows all files, for files that you trust.
 - `other_files="never"` allows none.
 
-If a file with data is missing, that is an error. `fill_missing=True` gives the fill value then, as HDF5 does.
+If a file with data is missing, that is an error. `fill_missing=True` gives the fill value then, as HDF5 does. The files of
+[external data](writing.md#numbers-that-are-in-files-already) have to be there in any case. With `fill_missing=True`, they
+can be too short, and the rest is zeros.

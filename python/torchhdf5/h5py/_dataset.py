@@ -27,7 +27,7 @@ from ._types import (
     raw_of,
 )
 from .h5d import DatasetID
-from .h5s import SpaceID
+from .h5s import UNLIMITED, SpaceID
 
 VDSmap = namedtuple("VDSmap", ["vspace", "file_name", "dset_name", "src_space"])
 
@@ -58,7 +58,9 @@ class Dataset(HLObject):
         own = self._tuning
         known = self._home.shared.notes["access"]["cache"][1:]
         cache = tuple(own.get(name) or usual for name, usual in zip(("rdcc_nslots", "rdcc_nbytes", "rdcc_w0"), known))
-        folders = {name: os.fsencode(own.get(name) or b"") for name in ("efile_prefix", "virtual_prefix")}
+        here = os.path.dirname(os.path.abspath(self.file.filename))
+        folders = {name: os.fsdecode(own.get(name) or "") for name in ("efile_prefix", "virtual_prefix")}
+        folders = {name: os.fsencode(folder.replace("${ORIGIN}", here, 1)) for name, folder in folders.items()}
         return {"chunk_cache": cache, **folders}
 
     @property
@@ -152,7 +154,9 @@ class Dataset(HLObject):
 
     @property
     def external(self):
-        return None
+        """The parts of files without any format that have the elements: a name, a first byte and how many there are."""
+        parts = self._it.external
+        return parts and [(name, start, UNLIMITED if size is None else size) for name, start, size in parts]
 
     @property
     def fillvalue(self):

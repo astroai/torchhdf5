@@ -1,15 +1,21 @@
 """New datasets: what the arguments of h5py mean for torchhdf5."""
 
+import operator
+import os
+
 import numpy as np
 
 from .. import _native
-from . import _dataset, _filters, h5z
+from . import _dataset, _filters, h5p, h5z
 from ._base import Empty, HLObject, kind_and_array
 from ._types import Kind, Number, convert, raw_of
+from .h5s import UNLIMITED
 
 # What HDF5 has for a dataset, and nothing changes here. Chunks are kept by all datasets together, for example.
-TUNING = {"rdcc_nbytes", "rdcc_nslots", "rdcc_w0", "allow_unknown_filter", "efile_prefix"}
-TUNING |= {"virtual_prefix", "dapl", "lcpl"}
+TUNING = {"rdcc_nbytes", "rdcc_nslots", "rdcc_w0", "allow_unknown_filter", "dapl", "lcpl"}
+# Where to look first for other files.
+FOLDERS = {"efile_prefix", "virtual_prefix"}
+TUNING |= FOLDERS
 
 
 def create(group, name, shape, dtype, data, options, config):
@@ -84,7 +90,7 @@ def _options(kind, shape, options, file):
     chunks, most, fill = options.pop("chunks", None), options.pop("maxshape", None), options.pop("fillvalue", None)
     if shape == ():
         _check(shape, {"chunks": chunks, "maxshape": most, **options})
-        chunks = most = None
+        chunks = most = options["external"] = None
     codec = _codec(options)
     shuffle, checksum = bool(options.pop("shuffle", None)), bool(options.pop("fletcher32", None))
     fill_time, has_times = options.pop("fill_time", None), options.pop("track_times", None)
@@ -94,6 +100,8 @@ def _options(kind, shape, options, file):
         raise TypeError("track_times must be either True or False")
     found = {name: options.pop(name) for name in ("scaleoffset", "external") if options.get(name) is not None}
     found |= {"fill_time": fill_time, "track_times": has_times}
+    if "external" in found:
+        found["external"] = _external(found["external"])
     if found.get("scaleoffset") is not None:
         found["scaleoffset"] = _places(kind, found["scaleoffset"], checksum)
     for name in options:
@@ -114,8 +122,11 @@ def _options(kind, shape, options, file):
                 "Chunk shape must not be greater than data shape in any dimension. "
                 f"{chunks} is not compatible with {shape}"
             )
-    elif chunks is True or chunks is None and (is_packed or most and "external" not in found):
+    if found.get("external") and (isinstance(chunks, tuple) or chunks or is_packed):
+        raise ValueError("Unable to synchronously create dataset (external storage not supported with chunked layout)")
+    if chunks is True or chunks is None and (is_packed or most and not found.get("external")):
         chunks = _filters.guess_chunk(shape, most, kind.dtype.itemsize)
+    found |= {name: os.fsdecode(options[name]) for name in FOLDERS if options.get(name)}
     found |= {"chunks": chunks or None, "maxshape": most, "shuffle": shuffle, "fletcher32": checksum, **codec}
     if fill is not None:
         has_parts = isinstance(fill, tuple) or getattr(getattr(fill, "dtype", None), "names", None) is not None
@@ -124,6 +135,19 @@ def _options(kind, shape, options, file):
         array = np.asarray(_dataset.values_for(fill, kind))
         found["fillvalue"] = raw_of(kind, np.broadcast_to(array, kind.axes or array.shape), file)
     return found
+
+
+def _external(external):
+    """The parts of files without any format that somebody wants for a new dataset."""
+    parts = []
+    if isinstance(external, (str, bytes, os.PathLike)):
+        external = [(external, 0, UNLIMITED)]
+    for part in external:
+        if not isinstance(part, tuple):
+            raise TypeError("Each external entry must be a tuple of (name, offset, size)")
+        name, offset, size = part
+        h5p.add_external(parts, os.fsencode(name), operator.index(offset), operator.index(size))
+    return [(os.fsdecode(name), offset, size) for name, offset, size in parts]
 
 
 def _fitting(name, value, shape):

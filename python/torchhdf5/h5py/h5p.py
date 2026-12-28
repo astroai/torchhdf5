@@ -10,7 +10,7 @@ import struct
 import numpy as np
 
 from .._native import _describe, _fill_of, _have_order
-from . import h5d, h5t, h5z
+from . import h5d, h5s, h5t, h5z
 from ._dataset import VDSmap
 from ._objects import ObjectID, path_of
 from .h5fd import CORE, SEC2, STDIO
@@ -222,6 +222,19 @@ class PropCopyID(PropInstanceID):
     _usual = {"copy_object": 0}
 
 
+def add_external(parts, name, offset, size):
+    """Adds a part of a file without any format to those that a dataset has already."""
+    if not name:
+        raise ValueError("No name given (no name given)")
+    if offset < 0:
+        raise ValueError("Negative external file offset (negative external file offset)")
+    if not 0 <= size <= h5s.UNLIMITED:
+        raise OverflowError("can't convert negative value to hsize_t")
+    if parts and parts[-1][2] == h5s.UNLIMITED:
+        raise ValueError("Previous file size is unlimited (previous file size is unlimited)")
+    parts.append((os.fsencode(name), offset, size))
+
+
 class PropDCID(PropOCID):
     """Settings for a new dataset."""
 
@@ -259,6 +272,8 @@ class PropDCID(PropOCID):
         elif dataset.chunks is not None:
             found._values |= {"layout": h5d.CHUNKED, "chunk": dataset.chunks}
         found._filters = _filters_of(messages[FILTERS]) if FILTERS in messages else []
+        for part in dataset.external or ():
+            add_external(found._external, *part)
         if _fill_of(native) is not None:
             found._values["fill"] = np.asarray(dataset.fillvalue, dataset._kind.dtype.base)
         return found
@@ -336,7 +351,7 @@ class PropDCID(PropOCID):
         return self._external[idx]
 
     def set_external(self, name, offset, size):
-        self._external.append((name, offset, size))
+        add_external(self._external, name, offset, size)
 
     def set_virtual(self, vspace, src_file, src_dset, src_space):
         """Says which elements of a new virtual dataset are where in another one."""

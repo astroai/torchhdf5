@@ -1,6 +1,9 @@
 """Datasets for the `DataLoader` of PyTorch, and for every other loop over samples."""
 
+import copy
 import os
+from array import array
+from bisect import bisect_left
 from collections.abc import Mapping
 from itertools import accumulate, product
 from math import prod
@@ -47,6 +50,8 @@ class Samples:
             raise ValueError("stride, ends and pad are about windows, and window says how long they are")
         self.rows = next(iter(lengths.values()))
         self.windows = None if window is None else _Windows(window, stride, pad, self._ends(ends))
+        # Which of them there are, if they are not all.
+        self.numbers = None
 
     def _ends(self, ends):
         """Where each recording ends."""
@@ -59,7 +64,28 @@ class Samples:
             raise ValueError(f"the parts of {wrong[0]} and {next(iter(parts))} do not have the same lengths")
         return list(accumulate(first))
 
+    def only(self, samples):
+        """The same with only some samples, for example those for training. `samples` is a slice, a list of numbers, or True
+        or False for each one. They stay in the order of the file.
+
+        >>> numbers = torch.randperm(len(samples), generator=torch.Generator().manual_seed(0))
+        >>> valid, train = samples.only(numbers[:1000]), samples.only(numbers[1000:])
+        """
+        found = copy.copy(self)
+        found.numbers = self._numbers(chosen(samples, len(self)))
+        return found
+
+    def _numbers(self, wanted):
+        """The numbers that these samples would have if none was left out."""
+        if self.numbers is None:
+            return wanted
+        if isinstance(wanted, (range, slice)):
+            return self.numbers[wanted if isinstance(wanted, slice) else slice(wanted.start, wanted.stop, wanted.step)]
+        return array("q", map(self.numbers.__getitem__, wanted))
+
     def __len__(self):
+        if self.numbers is not None:
+            return len(self.numbers)
         return self.rows if self.windows is None else len(self.windows)
 
     def __getitem__(self, i):
@@ -72,6 +98,9 @@ class Samples:
 
     def _read(self, i):
         """One sample, or several as a batch, before anything transforms them. All of it is of one version of each file."""
+        if self.numbers is not None:
+            i = self.numbers[i] if hasattr(i, "__index__") and not getattr(i, "ndim", 0) else self._numbers(listed(i))
+            i = slice(i.start, i.stop, i.step) if isinstance(i, range) else i
         return _steadily(list(self.datasets.values()), lambda: self._read_each(i))
 
     def _read_each(self, i):
@@ -79,7 +108,7 @@ class Samples:
         if self.windows is None:
             return {name: dataset.read(i, dtype=types[name]) for name, dataset in self.datasets.items()}
         length, is_one = self.windows.length, hasattr(i, "__index__") and not getattr(i, "ndim", 0)
-        numbers = [i] if is_one else range(len(self))[i] if isinstance(i, slice) else i
+        numbers = [i] if is_one else range(len(self.windows))[i] if isinstance(i, slice) else i
         starts, are_whole = self.windows.starts(numbers)
         sample, rows = {}, None
         for name, dataset in self.datasets.items():
@@ -108,12 +137,42 @@ class Samples:
         spans = main._spans(max(1, bytes // row))
         if self.windows is not None:
             spans = [(self.windows.first_from(start), self.windows.first_from(end)) for start, end in spans]
+        if self.numbers is not None:
+            spans = [(bisect_left(self.numbers, start), bisect_left(self.numbers, end)) for start, end in spans]
         return [(start, end) for start, end in spans if start < end]
 
     def _bytes(self):
         """How many bytes a sample has, more or less."""
         bytes = sum(getattr(dataset, "nbytes", 0) for dataset in self.datasets.values()) // max(1, self.rows)
         return bytes if self.windows is None else bytes * self.windows.length
+
+
+def is_mask(wanted):
+    """Whether this is True or False for each sample, and not a list of numbers."""
+    return "bool" in str(getattr(wanted, "dtype", "")) or len(wanted) > 0 and isinstance(wanted[0], bool)
+
+
+def listed(wanted):
+    """A list of numbers, or a slice as it is. True or False for each sample is a list too."""
+    if isinstance(wanted, (slice, range)):
+        return wanted
+    wanted = wanted if hasattr(wanted, "__len__") else list(wanted)
+    has_marks = is_mask(wanted)
+    wanted = wanted.tolist() if hasattr(wanted, "tolist") else wanted
+    return [i for i, is_wanted in enumerate(wanted) if is_wanted] if has_marks else wanted
+
+
+def chosen(wanted, count):
+    """The numbers of some of so many samples, in order."""
+    if isinstance(wanted, slice):
+        found = range(count)[wanted]
+        return found if found.step > 0 else found[::-1]
+    if hasattr(wanted, "__len__") and len(wanted) != count and is_mask(wanted):
+        raise IndexError(f"there are {count} samples, and True or False for {len(wanted)}")
+    found = array("q", (number + count if number < 0 else number for number in listed(wanted)))
+    if any(not 0 <= number < count for number in found):
+        raise IndexError(f"there are only {count} samples")
+    return array("q", sorted(found))
 
 
 def folded(rows, count, length):

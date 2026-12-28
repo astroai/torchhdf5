@@ -217,13 +217,23 @@ def test_a_file_that_grows_all_the_time(tmp_path, is_swmr, stays_open):
         try:
             assert writer.stdout.readline() == b"go\n"
             open_one = h5.File(path, **options) if stays_open else None
-            lengths, begin = [], time.monotonic()
+            lengths, begin, late = [], time.monotonic(), 0
+
+            def is_right(found, start=0):
+                """Without SWMR, a program that has to wait at the wrong moment can leave a length without the last rows."""
+                nonlocal late
+                found = found.reshape(len(found), -1)
+                wrong = found.ne(torch.arange(start, start + len(found))[:, None]).any(1)
+                if is_swmr or not wrong.any():
+                    return not wrong.any()
+                late += 1
+                return not found[int(wrong.nonzero()[0]) :].any()
+
             while time.monotonic() - begin < 1.5 or len(lengths) < 3:
                 file = open_one or h5.File(path, **options)
                 assert file["log"].keys() == ["names", "rows", "steps"]
                 rows = file["log/rows"]
-                last = rows[-20:]
-                assert last.eq(torch.arange(len(rows) - 20, len(rows))[:, None]).all()
+                assert is_right(rows[-20:], len(rows) - 20)
                 batch = h5.Samples(one=rows, other=rows, window=3)[[900, 5, 40]]
                 assert all(found[:, 0, 0].tolist() == [900, 5, 40] for found in batch.values())
                 log = file["log"].load()
@@ -231,11 +241,12 @@ def test_a_file_that_grows_all_the_time(tmp_path, is_swmr, stays_open):
                     if name == "names":
                         assert found == [str(i) for i in range(len(found))]
                     else:
-                        assert found.reshape(len(found), -1).eq(torch.arange(len(found))[:, None]).all(), name
+                        assert is_right(found), name
                 lengths.append(len(log["steps"]))
         finally:
             writer.kill()
     assert lengths[0] < lengths[-1] and lengths == sorted(lengths)
+    assert late <= 1 + len(lengths) // 20
 
 
 def test_a_file_that_never_rests(tmp_path, monkeypatch):

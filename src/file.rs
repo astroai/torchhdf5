@@ -44,11 +44,30 @@ pub struct Options {
     /// Keep others from a file with the locks of the system while it changes, and look whether they do that. If the
     /// variable `HDF5_USE_FILE_LOCKING` is `FALSE`, there are none.
     pub locks: bool,
+    /// Where to look first for the other files of a dataset.
+    pub folders: Folders,
+}
+
+/// Folders where the other files of a dataset can be, if they are not next to its own one. The HDF5 library calls that a
+/// prefix. `${ORIGIN}` at the beginning stands for the folder of the file itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Folders {
+    /// For files without any format.
+    pub raw: Option<PathBuf>,
+    /// For those with the parts of a virtual dataset.
+    pub virtuals: Option<PathBuf>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { cache: true, others: Others::Folder, fill_missing: false, while_written: false, locks: true }
+        Self {
+            cache: true,
+            others: Others::Folder,
+            fill_missing: false,
+            while_written: false,
+            locks: true,
+            folders: Folders::default(),
+        }
     }
 }
 
@@ -70,6 +89,8 @@ pub struct File {
     options: Options,
     others: Lock<Vec<(PathBuf, Arc<File>)>>,
     known: Lock<Known>,
+    /// What somebody has said for single datasets.
+    folders: Lock<HashMap<u64, Folders>>,
 }
 
 /// What is known about one version of the file.
@@ -213,8 +234,8 @@ impl File {
         }
         change(&mut store)?;
         let whole_path = path.as_ref().and_then(|path| std::path::absolute(path).ok());
-        let (others, known) = Default::default();
-        Ok(Arc::new(File { store, path, whole_path, options, others, known }))
+        let (others, known, folders) = Default::default();
+        Ok(Arc::new(File { store, path, whole_path, options, others, known, folders }))
     }
 
     /// The path with which it was opened.
@@ -357,11 +378,11 @@ impl File {
     }
 
     /// Another file that this one names. None means that it is not there, and that this is fine.
-    pub(crate) fn other(self: &Arc<Self>, name: &str) -> Result<Option<Arc<File>>> {
+    pub(crate) fn other(self: &Arc<Self>, name: &str, first: Option<&Path>) -> Result<Option<Arc<File>>> {
         if name == "." {
             return Ok(Some(self.clone()));
         }
-        let Some(path) = self.locate(name)? else { return Ok(None) };
+        let Some(path) = self.locate(name, first)? else { return Ok(None) };
         {
             let mut others = self.others.lock();
             if let Some(at) = others.iter().position(|other| other.0 == path) {
@@ -380,31 +401,106 @@ impl File {
         Ok(Some(file))
     }
 
-    /// Looks for a file as the HDF5 library does: next to this one, and then where the name itself leads.
-    pub(crate) fn locate(&self, name: &str) -> Result<Option<PathBuf>> {
-        let refuse = |why: &str| Err(Error::Forbidden(format!("this file refers to the file {name}, {why}")));
-        let Some(folder) = self.whole_path().and_then(Path::parent) else {
-            return refuse("and nobody knows in which folder that is");
-        };
-        if self.options.others == Others::Never {
-            return refuse("and it was opened without access to other files");
-        }
-        // An absolute path is from the machine where the file was written, so the folder of this one counts too.
-        let base = Path::new(name).file_name().map(|base| folder.join(base));
-        let tries = [Some(folder.join(name)), Some(PathBuf::from(name)), base];
-        let Some(found) = tries.into_iter().flatten().find(|path| path.is_file()) else {
+    /// Looks for a file as the HDF5 library does: in the folder that somebody has named for that, next to this one, and then
+    /// where the name itself leads.
+    pub(crate) fn locate(&self, name: &str, first: Option<&Path>) -> Result<Option<PathBuf>> {
+        let (tries, _) = self.places_for(name, first)?;
+        let Some(found) = tries.into_iter().find(|path| path.is_file()) else {
             if self.options.fill_missing {
                 return Ok(None);
             }
             return Err(Error::Missing(format!("this file refers to the file {name}, which is not there")));
         };
-        if self.options.others == Others::Folder {
-            let real = |path: &Path| path.canonicalize().map_err(|error| Error::io(path, &error));
-            if !real(&found)?.starts_with(real(folder)?) {
-                return refuse("which is outside of its folder. Open it with access to files anywhere if you trust it");
-            }
-        }
+        self.check_folder(name, &found, first)?;
         Ok(Some(found))
+    }
+
+    /// The same for a file that somebody writes. If it is not there, this is where it belongs. `is_new` says that nobody has
+    /// written to it yet.
+    pub(crate) fn place_for(&self, name: &str, first: Option<&Path>, is_new: bool) -> Result<PathBuf> {
+        let (mut tries, named) = self.places_for(name, first)?;
+        let mut found = tries.iter().position(|path| path.is_file());
+        if is_new {
+            found = found.filter(|&i| i < named);
+        }
+        if let Some(other) = found.filter(|&i| i >= named) {
+            return Err(Error::Missing(format!(
+                "this file refers to the file {name}, which is not there. Nothing is written to {}, which may be another \
+                 one",
+                tries[other].display()
+            )));
+        }
+        let path = tries.swap_remove(found.unwrap_or(0));
+        if found.is_none() && self.options.others == Others::Folder && path.is_symlink() {
+            return Err(Error::Forbidden(format!("{} is a link that leads nowhere", path.display())));
+        }
+        // What is not there yet has a folder.
+        let known = if found.is_some() { &path } else { path.parent().unwrap_or(&path) };
+        self.check_folder(name, if known == Path::new("") { Path::new(".") } else { known }, first)?;
+        Ok(path)
+    }
+
+    /// Where a file with this name can be, and how many of these paths have the whole name. The others only have its last
+    /// part: an absolute path is from the machine where the file was written.
+    fn places_for(&self, name: &str, first: Option<&Path>) -> Result<(Vec<PathBuf>, usize)> {
+        let refuse = |why: &str| Err(Error::Forbidden(format!("this file refers to the file {name}, {why}")));
+        let own = self.whole_path().and_then(Path::parent);
+        let folders: Vec<PathBuf> =
+            [first.and_then(|first| self.folder_of(first)), own.map(Path::to_path_buf)].into_iter().flatten().collect();
+        if folders.is_empty() {
+            return refuse("and nobody knows in which folder that is");
+        }
+        if self.options.others == Others::Never {
+            return refuse("and it was opened without access to other files");
+        }
+        let mut tries: Vec<PathBuf> = folders.iter().map(|folder| folder.join(name)).collect();
+        tries.push(PathBuf::from(name));
+        let named = tries.len();
+        if let Some(base) = Path::new(name).file_name() {
+            tries.extend(folders.iter().map(|folder| folder.join(base)));
+        }
+        Ok((tries, named))
+    }
+
+    /// The folder that somebody means with this. `${ORIGIN}` is the one of this file.
+    fn folder_of(&self, folder: &Path) -> Option<PathBuf> {
+        let Ok(rest) = folder.strip_prefix("${ORIGIN}") else { return Some(folder.to_path_buf()) };
+        Some(self.whole_path()?.parent()?.join(rest))
+    }
+
+    /// It is an error if somebody wants only files in the folder of this one, and that is not one of them. Whoever has named
+    /// another folder wants those there too.
+    fn check_folder(&self, name: &str, path: &Path, first: Option<&Path>) -> Result<()> {
+        if self.options.others != Others::Folder {
+            return Ok(());
+        }
+        let real = |path: &Path| path.canonicalize().map_err(|error| Error::io(path, &error));
+        let path = real(path)?;
+        let own = self.whole_path().and_then(Path::parent).map(Path::to_path_buf);
+        let is_inside = |folder: PathBuf| real(&folder).is_ok_and(|folder| path.starts_with(folder));
+        if [own, first.and_then(|first| self.folder_of(first))].into_iter().flatten().any(is_inside) {
+            return Ok(());
+        }
+        Err(Error::Forbidden(format!(
+            "this file refers to the file {name}, which is outside of its folder. Open it with access to files anywhere if \
+             you trust it"
+        )))
+    }
+
+    /// Where to look first for the other files of the dataset at this address.
+    pub(crate) fn folders(&self, dataset: u64) -> Folders {
+        self.folders.lock().get(&dataset).cloned().unwrap_or_else(|| self.options.folders.clone())
+    }
+
+    /// Says where that is, for as long as the file is open.
+    pub(crate) fn look_in(&self, dataset: u64, folders: &Folders) {
+        let own = &self.options.folders;
+        let folders = Folders {
+            raw: folders.raw.clone().or_else(|| own.raw.clone()),
+            virtuals: folders.virtuals.clone().or_else(|| own.virtuals.clone()),
+        };
+        self.folders.lock().insert(dataset, folders);
+        self.known.lock().datasets.remove(&dataset);
     }
 }
 
@@ -607,7 +703,7 @@ impl Group {
                 None => return Ok(None),
                 Some(Target::Object(address)) => Some((here.file.clone(), address)),
                 Some(Target::Path(path)) => here.find(&path, links + 1)?,
-                Some(Target::Other { file, path }) => match here.file.other(&file)? {
+                Some(Target::Other { file, path }) => match here.file.other(&file, None)? {
                     Some(file) => file.root().find(&path, links + 1)?,
                     None => None,
                 },

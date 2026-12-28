@@ -108,9 +108,6 @@ REASONS = {
         test_file2.py::TestFileObj::test_exception_writeonly
         test_file2.py::TestFileObj::test_method_vanish
     """,
-    "new datasets with their elements in other files": """
-        test_dataset.py::TestExternal
-    """,
     "new datasets with szip, or with a filter that nobody knows": """
         test_filters.py::TestFilters::test_wr_szip_fletcher32_64bit
         test_dataset.py::test_allow_unknown_filter

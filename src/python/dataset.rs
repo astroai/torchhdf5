@@ -164,6 +164,15 @@ impl PyDataset {
         give::nest(py, columns.iter().map(|column| Ok((column.names.clone(), one(&column.labels)?))))
     }
 
+    /// The parts of files without any format that have its elements, one after the other: the path of each, its first byte
+    /// there, and how many bytes there are, or None for all that come. It is None for any other dataset.
+    #[getter]
+    fn external(&self) -> Option<Vec<(String, u64, Option<u64>)>> {
+        let parts = &self.now().about.raw;
+        let all = parts.iter().map(|part| (part.name.clone(), part.start, part.bytes));
+        (!parts.is_empty()).then(|| all.collect())
+    }
+
     /// Whether its elements are in other datasets.
     #[getter]
     fn is_virtual(&self) -> bool {

@@ -312,3 +312,46 @@ def test_epochs_of_several_processes(packed):
         found = load(workers, 0)
         assert len(found) == 79 and sorted(sum(found, [])) == list(range(5003))
         assert load(workers, 31) == found[31:]
+
+
+def test_only_some_samples(packed, episodes):
+    samples = h5.Samples({name: packed[name] for name in packed})
+    dice = np.random.default_rng(0)
+    order = dice.permutation(5003)
+    valid, train = samples.only(torch.from_numpy(order[:1000].copy())), samples.only(order[1000:])
+    assert (len(valid), len(train), len(samples)) == (1000, 4003, 5003)
+    assert valid[:]["y"].tolist() == sorted(order[:1000].tolist())
+    for part, expected in ((valid, np.sort(order[:1000])), (train, np.sort(order[1000:]))):
+        for options in {"seed": 1}, {"shuffle": False}, {"buffer": 300_000}:
+            batches = part.batches(64, **options)
+            found = numbers(batches)
+            assert len(found) == len(batches) and sorted(sum(found, [])) == expected.tolist()
+        shares = [i for rank in range(2) for one in numbers(part.batches(32, share=(rank, 2))) for i in one]
+        assert len(shares) == len(set(shares)) == len(expected) // 64 * 64 and set(shares) <= set(expected.tolist())
+        some = dice.integers(-len(part), len(part), 20)
+        assert part[some]["y"].tolist() == expected[some].tolist()
+        assert part[-1]["y"] == expected[-1] and part[5:50:7]["y"].tolist() == expected[5:50:7].tolist()
+        assert [int(one["y"]) for one in part.__getitems__([3, 1])] == [expected[3], expected[1]]
+        with pytest.raises(IndexError):
+            part[len(part)]
+    loader = torch.utils.data.DataLoader(train.batches(64), batch_size=None, num_workers=2)
+    assert sorted(sum(numbers(loader), [])) == np.sort(order[1000:]).tolist()
+    # All ways to say which.
+    odd = [i % 2 == 1 for i in range(5003)]
+    for some in slice(1, None, 2), odd, np.array(odd), torch.tensor(odd), range(1, 5003, 2), slice(5001, None, -2):
+        found = samples.only(some)
+        assert found[:3]["y"].tolist() == [1, 3, 5] and len(found) == 2501
+        again = found.only(slice(10, 20)).only([-1, 0])
+        assert again[:]["y"].tolist() == [21, 39] and again[torch.tensor([False, True])]["y"].tolist() == [39]
+    assert samples.only([])[:]["y"].tolist() == [] and list(samples.only([]).batches(4)) == []
+    assert samples.only([0, 1])[:]["y"].tolist() == [0, 1]
+    for wrong in [5003], [-5004], [True, False], np.ones(4, bool):
+        with pytest.raises(IndexError):
+            samples.only(wrong)
+    # Windows.
+    _, group, _ = episodes
+    windows = h5.Samples(a=[group[name]["action"] for name in group], window=4, pad=True)
+    some = windows.only([50, 3, 7])
+    assert some[:]["a"].tolist() == [windows[i]["a"].tolist() for i in (3, 7, 50)]
+    seen = [one for batch in some.batches(2, shuffle=False) for one in batch["a"].tolist()]
+    assert seen == some[:]["a"].tolist()

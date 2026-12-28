@@ -18,6 +18,7 @@ use crate::index;
 use crate::layout::{Chunks, Layout};
 use crate::link::{self, Target};
 use crate::object::{Header, kind};
+use crate::outside;
 use crate::places::Grid;
 use crate::space::Space;
 use crate::store::Store;
@@ -288,12 +289,13 @@ impl<'a> Copier<'a> {
             }
         }
         if let Some(files) = header.find(kind::EXTERNAL_FILES) {
-            if !self.is_same {
+            if !self.is_same && has_slots(&datatype) {
                 return unsupported(
-                    "a dataset whose elements are in files without a format cannot be copied to another file",
+                    "texts, lists and references in files without any format cannot be copied to another file",
                 );
             }
-            lines.push(Line::new(kind::EXTERNAL_FILES, files.data().to_vec()));
+            let parts = outside::parse(self.store(), files.data())?;
+            lines.push(Line::new(kind::EXTERNAL_FILES, outside::write(hand, &parts)?));
             lines.push(Line::new(kind::LAYOUT, layout_of(header)?.to_vec()));
             return Ok(None);
         }

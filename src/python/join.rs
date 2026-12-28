@@ -28,7 +28,8 @@ pub fn join(
     fill_missing: bool,
     while_written: bool,
 ) -> PyResult<PyDataset> {
-    let options = Options { cache, others: others_of(other_files)?, fill_missing, while_written, locks: true };
+    let folders = folders_of(None, None);
+    let options = Options { cache, others: others_of(other_files)?, fill_missing, while_written, locks: true, folders };
     let sources: Vec<Bound<'_, PyAny>> = match sources.try_iter() {
         Ok(all) if !sources.is_instance_of::<PyString>() => all.collect::<PyResult<_>>()?,
         _ => return Err(PyTypeError::new_err(SOURCES)),

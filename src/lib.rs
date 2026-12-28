@@ -24,6 +24,7 @@ mod names;
 mod near;
 mod nodes;
 mod object;
+mod outside;
 mod patch;
 mod places;
 #[cfg(feature = "python")]

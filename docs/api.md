@@ -38,7 +38,8 @@ and `threads` says how many of its threads pack chunks.
 With `cache`, decoded chunks stay in memory for whoever wants another part of them. `keep_unpacked` says how many bytes
 those of all files may take. `other_files` says which files this one may lead to:
 those in its "folder", those "anywhere", or "never" any. With `fill_missing`, data in files that are missing has the
-fill value, and otherwise it is an error.
+fill value, and otherwise it is an error. `efile_prefix` is a folder where files without any format are looked for
+first, and `virtual_prefix` one for the files of virtual datasets.
 
 It is an error to read a file that another program has open to write, because what is in it may be incomplete. With
 `while_written` it can be read. h5py calls this `swmr`, which works as well. `locking=False` does not ask whether anybody
@@ -164,6 +165,8 @@ If the elements have several parts, the tensors come as a dict, and a name in th
   The names of the parts of an element. It is empty if an element is one number, text or list.
 - **`labels: dict[str, int] | None`**  
   What the numbers mean, if they have names in the file.
+- **`external: list[tuple[str, int, int | None]] | None`**  
+  The parts of files without any format that have its elements, one after the other: the path of each, its first byte there, and how many bytes there are, or None for all that come. It is None for any other dataset.
 - **`is_virtual: bool`**  
   Whether its elements are in other datasets.
 - **`virtual_sources() -> list[Any]`**  
@@ -436,6 +439,8 @@ recording, and repeat its last row as often as necessary.
 `dtypes` says which of them become another type, for example `{"image": "float32"}`. `transform` is called with each
 dict, which is one sample or a batch, just as somebody has asked for it.
 
+- **`only(samples)`**  
+  The same with only some samples, for example those for training. `samples` is a slice, a list of numbers, or True or False for each one. They stay in the order of the file.
 - **`batches(size, **options)`**  
   All samples once, in batches, for one epoch. See `Batches` for the options.
 

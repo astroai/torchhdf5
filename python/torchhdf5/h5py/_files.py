@@ -240,6 +240,8 @@ class File(Group):
         def open_it(source, mode):
             # What is missing in a virtual dataset has the fill value, as in h5py.
             choices = {"swmr": swmr, "locking": locking, "other_files": "anywhere", "fill_missing": True}
+            # Files without any format are first looked for in the folder where the program is.
+            choices["efile_prefix"] = ""
             is_empty = mode in ("a", "r+") and os.path.exists(source) and os.path.getsize(source) == 0
             return torchhdf5.File(source, mode, "numpy", **choices, **({"track_order": False} if is_empty else new))
 
@@ -366,7 +368,8 @@ def _on_disk(path, mode, locking, open_it):
         what = "create" if mode in ("w", "x") else "open"
         try:
             # While a file is open to read, nobody can change it.
-            lock = _keep_unchanged(path) if mode == "r" and LOCKING[locking][0] else None
+            has_lock = mode == "r" and LOCKING[locking][0] and "://" not in path
+            lock = _keep_unchanged(path) if has_lock else None
             shared = Shared(open_it(), path)
         except BlockingIOError as error:
             text = f"unable to lock file, errno = {error.errno}, error message = '{os.strerror(error.errno)}'"

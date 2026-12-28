@@ -10,7 +10,7 @@ import numpy as np
 from .. import _native
 from ._base import HLObject, ItemsViewHDF5, KeysViewHDF5, ValuesViewHDF5, text_of
 from ._dataset import Dataset
-from ._new import TUNING, create
+from ._new import FOLDERS, TUNING, create
 from ._objects import as_new
 from ._types import Kind, Reference
 from .h5g import GroupID
@@ -267,9 +267,12 @@ class Group(HLObject):
 
     def _new_dataset(self, name, shape, dtype, options, data=None):
         config = self._home.config
+        if options.get("dapl") is not None:
+            own = options["dapl"]._values
+            options = {**{name: own[name] for name in FOLDERS if own.get(name)}, **options}
         with as_new("synchronously create dataset"):
             found = self._new(name, lambda name: create(self._it, name, shape, dtype, data, dict(options), config))
-        found._tuning = {name: value for name, value in options.items() if name in TUNING}
+        _open_with(found, options)
         return found
 
     def create_dataset_like(self, name, other, **kwupdate):
@@ -303,7 +306,7 @@ class Group(HLObject):
                 raise TypeError(f"Datatypes do not exactly match (existing {dataset.dtype} vs new {dtype})")
         elif not np.can_cast(dtype, dataset.dtype):
             raise TypeError(f"Datatypes cannot be safely cast (existing {dataset.dtype} vs new {dtype})")
-        dataset._tuning = {name: value for name, value in kwds.items() if name in TUNING}
+        _open_with(dataset, kwds)
         return dataset
 
     def create_virtual_dataset(self, name, layout, fillvalue=None):
@@ -417,3 +420,11 @@ def _path_beyond(group, path):
             start = "" if link.path.startswith("/") else "/".join(parts[: end - 1]) + "/"
             return _path_beyond(group, f"{start}{link.path}/{rest}".rstrip("/"))
     return None
+
+
+def _open_with(dataset, options):
+    """Takes what somebody says about how a dataset is opened."""
+    dataset._tuning = {name: value for name, value in options.items() if name in TUNING}
+    folders = [os.fsdecode(options.get(name) or "") for name in ("efile_prefix", "virtual_prefix")]
+    if any(folders):
+        dataset._native = _native._look_in(dataset._it, *(folder or None for folder in folders))

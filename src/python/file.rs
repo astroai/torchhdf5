@@ -17,7 +17,8 @@ use super::*;
 /// With `cache`, decoded chunks stay in memory for whoever wants another part of them. `keep_unpacked` says how many bytes
 /// those of all files may take. `other_files` says which files this one may lead to:
 /// those in its "folder", those "anywhere", or "never" any. With `fill_missing`, data in files that are missing has the
-/// fill value, and otherwise it is an error.
+/// fill value, and otherwise it is an error. `efile_prefix` is a folder where files without any format are looked for
+/// first, and `virtual_prefix` one for the files of virtual datasets.
 ///
 /// It is an error to read a file that another program has open to write, because what is in it may be incomplete. With
 /// `while_written` it can be read. h5py calls this `swmr`, which works as well. `locking=False` does not ask whether anybody
@@ -54,8 +55,8 @@ impl PyFile {
         let more = options.map_or_else(|| Ok(More::default()), More::of)?;
         let while_written = while_written || more.while_written;
         let goal = Goal::new(library, device)?;
-        let options =
-            Options { cache, others: others_of(other_files)?, fill_missing, while_written, locks: more.locks };
+        let (others, locks, folders) = (others_of(other_files)?, more.locks, more.folders.clone());
+        let options = Options { cache, others, fill_missing, while_written, locks, folders };
         let file = if mode == Mode::Read {
             open_file(&source, &options)?
         } else {
@@ -209,11 +210,20 @@ struct More {
     user_block: u64,
     /// Others can read a new file while it changes.
     is_shared: bool,
+    /// Where to look first for the other files of a dataset.
+    folders: Folders,
 }
 
 impl Default for More {
     fn default() -> Self {
-        Self { while_written: false, locks: true, order: Order::default(), user_block: 0, is_shared: false }
+        Self {
+            while_written: false,
+            locks: true,
+            order: Order::default(),
+            user_block: 0,
+            is_shared: false,
+            folders: folders_of(None, None),
+        }
     }
 }
 
@@ -245,6 +255,8 @@ impl More {
                     let first = if value.is_instance_of::<PyString>() { value } else { value.get_item(0)? };
                     more.is_shared = !matches!(&*first.str()?.to_cow()?, "earliest" | "v108");
                 }
+                "efile_prefix" => more.folders.raw = folders_of(value.extract()?, None).raw,
+                "virtual_prefix" => more.folders.virtuals = folders_of(None, value.extract()?).virtuals,
                 "track_order" => more.order = order_of(value.extract()?),
                 "userblock_size" if value.is_none() => {}
                 "userblock_size" => more.user_block = value.extract()?,

@@ -324,35 +324,22 @@ impl Hand<'_> {
         Ok(())
     }
 
-    /// Writes elements to a part of the file in which they lie as in memory.
-    fn spread(&mut self, base: u64, patch: &Patch<'_>, elements: &Elements<'_>) -> Result<()> {
-        let size = elements.size;
-        let at = base + (patch.from * size) as u64;
-        if let Some(row) = elements.row(patch) {
-            return self.write_long(row, at, None);
+    /// Writes elements to the parts of other files that have those of a dataset.
+    pub fn write_raw(&mut self, about: &About, raw: &mut dyn Flat, elements: &Elements<'_>) -> Result<()> {
+        if !elements.request.is_inside(about.shape()) {
+            return argument("the selection leaves the dataset");
         }
-        let (_, last) = patch.extent();
-        let span = (last + 1 - patch.from) * size;
-        if let ([leg, rest @ ..], true) = (&patch.legs[..], span > BAND) {
-            // Each step of the first axis on its own.
-            let mut part = Patch { legs: rest.to_vec(), ..*patch };
-            let mut step = |from: usize, to: usize| {
-                (part.from, part.to) = (patch.from + from, patch.to + to);
-                self.spread(base, &part, elements)
-            };
-            return match *leg {
-                Leg::Even { count, from, to } => (0..count).try_for_each(|i| step(i * from, i * to)),
-                Leg::List { list, start, from, to } => {
-                    list.iter().try_for_each(|&(element, place)| step((element - start) as usize * from, place * to))
-                }
-            };
+        if elements.request.count() > 0 {
+            spread(raw, &whole(elements.request, about.shape()), elements)?;
+            self.store.forget();
         }
-        let mut band = vec![0; span];
-        self.store.read_into(&mut band, at)?;
-        elements.put(&Patch { from: 0, ..patch.clone() }, &mut band);
-        self.write_at(&band, at)
+        Ok(())
     }
 
+    /// Writes elements to a part of the file in which they lie as in memory.
+    fn spread(&mut self, base: u64, patch: &Patch<'_>, elements: &Elements<'_>) -> Result<()> {
+        spread(&mut Piece { hand: self, base }, patch, elements)
+    }
     fn chunked(&mut self, about: &About, chunks: &Chunks, tray: &mut Tray, elements: &Elements<'_>) -> Result<()> {
         let (store, shape) = (self.store, about.shape());
         let form = tray.form.clone();
@@ -720,7 +707,8 @@ impl Hand<'_> {
             return argument(format!("the dataset has {} axes, and {shape:?} has {}", old.len(), shape.len()));
         }
         let mut draft = Draft::read(self.store, about.address)?;
-        let (mut space, _) = self.chunks_of(&draft, about.datatype.size)?;
+        let is_raw = !about.raw.is_empty();
+        let mut space = if is_raw { self.space_of(&draft)? } else { self.chunks_of(&draft, about.datatype.size)?.0 };
         for (axis, (length, most)) in shape.iter().zip(&space.most).enumerate() {
             if let Some(most) = most.filter(|most| length > most) {
                 return argument(format!("axis {axis} of the dataset cannot get longer than {most}"));
@@ -730,6 +718,14 @@ impl Hand<'_> {
             return Ok(());
         }
         check_new(shape, about.datatype.size as u64)?;
+        if is_raw {
+            // The files stay as they are.
+            space.shape = shape.to_vec();
+            draft.set_shape(&space);
+            draft
+                .set(kind::LAYOUT, pen::flat(pen::NOWHERE, shape.iter().product::<u64>() * about.datatype.size as u64));
+            return self.put(draft);
+        }
         if shape.iter().zip(&old).all(|(new, old)| new >= old) {
             self.store.keep_shape(about.address, Some(shape));
             return Ok(());
@@ -835,6 +831,56 @@ impl Hand<'_> {
         }
         Ok(())
     }
+}
+
+/// Where the elements of a dataset lie one after the other. All places count from the first one.
+pub trait Flat {
+    fn get(&mut self, out: &mut [u8], at: u64) -> Result<()>;
+    fn put(&mut self, bytes: &[u8], at: u64) -> Result<()>;
+}
+
+/// A part of the file.
+struct Piece<'h, 'a> {
+    hand: &'h mut Hand<'a>,
+    base: u64,
+}
+
+impl Flat for Piece<'_, '_> {
+    fn get(&mut self, out: &mut [u8], at: u64) -> Result<()> {
+        self.hand.store.read_into(out, self.base + at)
+    }
+
+    fn put(&mut self, bytes: &[u8], at: u64) -> Result<()> {
+        self.hand.write_long(bytes, self.base + at, None)
+    }
+}
+
+fn spread(flat: &mut dyn Flat, patch: &Patch<'_>, elements: &Elements<'_>) -> Result<()> {
+    let size = elements.size;
+    let at = (patch.from * size) as u64;
+    if let Some(row) = elements.row(patch) {
+        return flat.put(row, at);
+    }
+    let (_, last) = patch.extent();
+    let span = (last + 1 - patch.from) * size;
+    if let ([leg, rest @ ..], true) = (&patch.legs[..], span > BAND) {
+        // Each step of the first axis on its own.
+        let mut part = Patch { legs: rest.to_vec(), ..*patch };
+        let mut step = |from: usize, to: usize| {
+            (part.from, part.to) = (patch.from + from, patch.to + to);
+            spread(flat, &part, elements)
+        };
+        return match *leg {
+            Leg::Even { count, from, to } => (0..count).try_for_each(|i| step(i * from, i * to)),
+            Leg::List { list, start, from, to } => {
+                list.iter().try_for_each(|&(element, place)| step((element - start) as usize * from, place * to))
+            }
+        };
+    }
+    let mut band = vec![0; span];
+    flat.get(&mut band, at)?;
+    elements.put(&Patch { from: 0, ..patch.clone() }, &mut band);
+    flat.put(&band, at)
 }
 
 /// A selection of an array that is in one piece.

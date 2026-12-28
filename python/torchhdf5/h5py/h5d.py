@@ -98,12 +98,16 @@ class DatasetID(ObjectInFile):
         return places[0].byte_offset if places else None
 
     def get_storage_size(self):
-        """How many bytes its elements take in the file."""
+        """How many bytes its elements take in the file, or in files without any format."""
+        if self._owner.external:
+            return self._owner.nbytes
         return sum(place.size for place in self._places())
 
     def get_space_status(self):
         """Whether all of its elements have a place in the file, or some, or none."""
         dataset, places = self._owner, self._places()
+        if dataset.external:
+            return SPACE_STATUS_ALLOCATED
         if not places:
             return SPACE_STATUS_NOT_ALLOCATED
         if dataset.chunks is None:
@@ -284,13 +288,18 @@ def create(loc, name, tid, space, dcpl=None, lcpl=None, dapl=None, gcpl=None):
         return group.create_virtual_dataset(path_of(name), layout, options.get("fillvalue")).id
     if space.shape is not None and space._most != space.shape:
         options["maxshape"] = space._most
+    if dapl is not None:
+        options["dapl"] = dapl
     return group._new_dataset(path_of(name), space.shape, tid._kind, options).id
 
 
 def open(loc, name, dapl=None):
     from ._dataset import Dataset
+    from ._groups import _open_with
 
     found = owner_of(loc)[path_of(name)]
     if not isinstance(found, Dataset):
         raise KeyError("Unable to synchronously open dataset (not a dataset)")
+    if dapl is not None:
+        _open_with(found, dapl._values)
     return found.id

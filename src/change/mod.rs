@@ -5,7 +5,7 @@
 
 pub mod claim;
 mod copy;
-mod data;
+pub mod data;
 mod group;
 mod header;
 mod index;
@@ -171,17 +171,17 @@ impl Source for Live {
 }
 
 #[cfg(unix)]
-fn read_all_at(file: &fs::File, out: &mut [u8], at: u64) -> io::Result<()> {
+pub fn read_all_at(file: &fs::File, out: &mut [u8], at: u64) -> io::Result<()> {
     std::os::unix::fs::FileExt::read_exact_at(file, out, at)
 }
 
 #[cfg(unix)]
-fn write_all_at(file: &fs::File, bytes: &[u8], at: u64) -> io::Result<()> {
+pub fn write_all_at(file: &fs::File, bytes: &[u8], at: u64) -> io::Result<()> {
     std::os::unix::fs::FileExt::write_all_at(file, bytes, at)
 }
 
 #[cfg(windows)]
-fn read_all_at(file: &fs::File, mut out: &mut [u8], mut at: u64) -> io::Result<()> {
+pub fn read_all_at(file: &fs::File, mut out: &mut [u8], mut at: u64) -> io::Result<()> {
     while !out.is_empty() {
         match std::os::windows::fs::FileExt::seek_read(file, out, at)? {
             0 => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -192,7 +192,7 @@ fn read_all_at(file: &fs::File, mut out: &mut [u8], mut at: u64) -> io::Result<(
 }
 
 #[cfg(windows)]
-fn write_all_at(file: &fs::File, mut bytes: &[u8], mut at: u64) -> io::Result<()> {
+pub fn write_all_at(file: &fs::File, mut bytes: &[u8], mut at: u64) -> io::Result<()> {
     while !bytes.is_empty() {
         let n = std::os::windows::fs::FileExt::seek_write(file, bytes, at)?;
         (bytes, at) = (&bytes[n..], at + n as u64);

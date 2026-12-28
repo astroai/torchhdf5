@@ -1,5 +1,7 @@
 //! How things from Python become datasets and groups, in new files and in those that change.
 
+use std::path::PathBuf;
+
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
@@ -7,7 +9,9 @@ use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
 use super::filter::list_of;
 use super::value::{Value, known_kind};
 use crate::datatype::Class;
+use crate::file::Folders;
 use crate::filters::{id, own};
+use crate::outside::Part;
 use crate::{Codec, Datatype, Error, FillTime, Packing, Split, Type};
 
 /// How somebody wants a dataset to be stored.
@@ -27,12 +31,16 @@ pub struct How<'py> {
 }
 
 /// What h5py has for new datasets apart from what everybody needs.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct More {
     fill_time: FillTime,
     time: Option<u32>,
     /// How many places of floats stay, or how many bits whole numbers get. None stands for True.
     scale: Option<Option<i32>>,
+    /// The parts of files without any format that get the elements.
+    raw: Option<Vec<Part>>,
+    /// Where to look first for other files.
+    folders: Folders,
 }
 
 impl How<'_> {
@@ -56,15 +64,30 @@ impl How<'_> {
             None => None,
         };
         let most = self.most.as_ref().map(|most| most.iter().map(|most| most.map(|most| most as u64)).collect());
-        let How { shuffle, checksum, forgets_order, more: More { fill_time, time, scale }, .. } = *self;
-        let codec = self.codec.clone();
+        let How { shuffle, checksum, forgets_order, .. } = *self;
+        let (codec, More { fill_time, time, scale, raw, folders }) = (self.codec.clone(), self.more.clone());
         let is_float = matches!(Datatype::parse(&kind.message())?.class, Class::Float(_));
         if is_float && scale == Some(None) {
             return Err(PyValueError::new_err("scaleoffset for floats is the number of decimal places that stay"));
         }
         let scale = scale.map(|scale| scale.unwrap_or(0));
         let (kind, parts) = (Some(kind), None);
-        Ok(Packing { codec, split, shuffle, scale, checksum, most, kind, fill, parts, forgets_order, fill_time, time })
+        Ok(Packing {
+            codec,
+            split,
+            shuffle,
+            scale,
+            checksum,
+            most,
+            kind,
+            fill,
+            parts,
+            raw,
+            folders,
+            forgets_order,
+            fill_time,
+            time,
+        })
     }
 }
 
@@ -253,18 +276,18 @@ pub fn codec(name: Option<&Bound<'_, PyAny>>, more: Option<&Bound<'_, PyAny>>) -
 /// What h5py also takes for a new dataset. Some of it changes nothing here.
 pub fn more_of_h5py(options: Option<&Bound<'_, PyDict>>) -> PyResult<More> {
     const TUNING: [&str; 4] = ["rdcc_nbytes", "rdcc_nslots", "rdcc_w0", "allow_unknown_filter"];
-    let More { mut fill_time, mut time, mut scale } = More::default();
+    let mut more = More { folders: folders_of(None, None), ..More::default() };
     for (name, value) in options.into_iter().flatten() {
         let name: String = name.extract()?;
         match &name[..] {
             "track_times" => {
                 if value.extract::<Option<bool>>()? == Some(true) {
                     let now = std::time::UNIX_EPOCH.elapsed();
-                    time = now.ok().and_then(|now| now.as_secs().try_into().ok());
+                    more.time = now.ok().and_then(|now| now.as_secs().try_into().ok());
                 }
             }
             "fill_time" => {
-                fill_time = match value.extract::<Option<String>>()?.as_deref() {
+                more.fill_time = match value.extract::<Option<String>>()?.as_deref() {
                     None | Some("ifset") => FillTime::IfThere,
                     Some("alloc") => FillTime::Always,
                     Some("never") => FillTime::Never,
@@ -272,13 +295,16 @@ pub fn more_of_h5py(options: Option<&Bound<'_, PyDict>>) -> PyResult<More> {
                 }
             }
             "scaleoffset" => {
-                scale = match value.cast::<PyBool>() {
+                more.scale = match value.cast::<PyBool>() {
                     Ok(value) => value.is_true().then_some(None),
                     Err(_) => value.extract::<Option<i32>>()?.map(Some),
                 }
             }
             name if TUNING.contains(&name) => {}
-            "external" | "efile_prefix" | "virtual_prefix" | "dcpl" | "dapl" | "lcpl" | "dcpl_id" => {
+            "external" => more.raw = parts_of(&value)?,
+            "efile_prefix" => more.folders.raw = folders_of(value.extract()?, None).raw,
+            "virtual_prefix" => more.folders.virtuals = folders_of(None, value.extract()?).virtuals,
+            "dcpl" | "dapl" | "lcpl" | "dcpl_id" => {
                 if !value.is_none() {
                     return Err(Error::Unsupported(format!("{name} for new datasets")).into());
                 }
@@ -286,5 +312,36 @@ pub fn more_of_h5py(options: Option<&Bound<'_, PyDict>>) -> PyResult<More> {
             _ => return Err(PyTypeError::new_err(format!("a dataset has no argument {name:?}"))),
         }
     }
-    Ok(More { fill_time, time, scale })
+    Ok(more)
+}
+
+/// The files without any format that get the elements of a dataset: a single one, or a list of names, first bytes and how
+/// many bytes there are. None stands for all that come, and for HDF5 that is the largest number.
+fn parts_of(files: &Bound<'_, PyAny>) -> PyResult<Option<Vec<Part>>> {
+    let name = |path: PathBuf| path.to_string_lossy().into_owned();
+    if files.is_none() {
+        return Ok(None);
+    }
+    if let Ok(path) = files.extract::<PathBuf>() {
+        return Ok(Some(vec![Part { name: name(path), start: 0, bytes: None }]));
+    }
+    let mut parts = vec![];
+    for part in files.try_iter()? {
+        let Ok((path, start, bytes)) = part?.extract::<(PathBuf, u64, Option<u64>)>() else {
+            return Err(PyTypeError::new_err(
+                "external is the path of a file, or a list with (path, first byte, number of bytes or None) for each part",
+            ));
+        };
+        parts.push(Part { name: name(path), start, bytes: bytes.filter(|&bytes| bytes != u64::MAX) });
+    }
+    Ok((!parts.is_empty()).then_some(parts))
+}
+
+/// Folders for other files. As in the HDF5 library, two variables of the system count more than what a program says.
+pub fn folders_of(raw: Option<PathBuf>, virtuals: Option<PathBuf>) -> Folders {
+    let folder = |name: &str, given: Option<PathBuf>| {
+        let known = std::env::var_os(name).filter(|value| !value.is_empty() && value != ".");
+        known.map(PathBuf::from).or(given)
+    };
+    Folders { raw: folder("HDF5_EXTFILE_PREFIX", raw), virtuals: folder("HDF5_VDS_PREFIX", virtuals) }
 }
