@@ -6,7 +6,8 @@ use std::hash::Hash;
 use std::ops::{Deref, Range};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::{Relaxed, SeqCst};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
+use std::time::Duration;
 
 use bolide_base::lock::{self, Lock, Locked};
 use bolide_base::slow::{Timed, Together, is_slow, is_very_slow};
@@ -24,7 +25,7 @@ use crate::look::{self, Again, Eye, Look, Within};
 use crate::near::{Coming, Part, Parts, part_of};
 use crate::queue;
 use crate::read::{Kept as Chunks, Whole};
-use crate::sure::{read_again, same_twice};
+use crate::sure::{Effort, read_again, same_twice};
 
 /// Structures are small, so they are read in blocks of this size, which stay in memory. Many files have them scattered among
 /// the numbers. Then it takes longer to copy larger blocks than to read some more of them where they lie close together.
@@ -35,6 +36,11 @@ const REMOTE_BLOCK: u64 = if cfg!(fuzzing) { 512 } else { 256 << 10 };
 /// storage of a cluster takes 15 milliseconds for 4 KB and for 1 MB.
 const AROUND: u64 = 1 << 20;
 const BEFORE: u64 = 256 << 10;
+/// So often, a look at a file that grows all the time has to find the same numbers, and so many times more if the program
+/// writes over old ones. Looks that take so long do not keep step with the writes, so fewer of them are enough.
+const FOLLOWED: u32 = 3;
+const MOST_FOLLOWED: u32 = 9;
+const LONG_LOOK: Duration = Duration::from_millis(20);
 /// So many bytes of blocks, and as many of structures, stay in memory.
 const KEPT: u64 = 64 << 20;
 /// No more bytes than this are asked for before somebody needs them.
@@ -363,6 +369,8 @@ pub struct Store {
     head: Lock<(u64, Head)>,
     /// Another program has the file open to write, or ended without closing it.
     pub is_open_elsewhere: bool,
+    /// The file says that a program writes to it in the order in which others can read it (SWMR).
+    is_shared: AtomicBool,
     /// The system tells at once if others change the file.
     is_told: bool,
     /// All of the above is known.
@@ -376,6 +384,10 @@ pub struct Store {
     changes: AtomicU64,
     /// So many requests read everything again at the moment, because the file changes.
     careful: AtomicUsize,
+    /// How often they have read something that has no checksum.
+    unchecked: AtomicU64,
+    /// How likely it is that a program that lets others read the file writes over old numbers.
+    rewrites: AtomicU32,
     structures: Lock<Structures>,
     /// The parts of `REMOTE_BLOCK` bytes that came along with others. A question takes time even if the bytes are there.
     asked: Lock<Set<u64>>,
@@ -404,6 +416,7 @@ impl Store {
             sizes: Head::default().sizes,
             head: Lock::default(),
             is_open_elsewhere: false,
+            is_shared: AtomicBool::new(false),
             is_told: true,
             is_opened: false,
             here,
@@ -411,6 +424,8 @@ impl Store {
             seen: Lock::new(seen),
             changes: AtomicU64::new(0),
             careful: AtomicUsize::new(0),
+            unchecked: AtomicU64::new(0),
+            rewrites: AtomicU32::new(0),
             structures: Lock::default(),
             asked: Lock::default(),
             changes_of_ours: None,
@@ -435,20 +450,23 @@ impl Store {
     /// The superblock, where the file should end, and whether another program has it open to write, or ended without closing
     /// it.
     fn read_head(&self) -> Result<(Head, u64, bool)> {
+        /// Others may read it meanwhile.
+        const SHARED: u8 = 0b100;
+        const OPEN: u8 = 0b1 | SHARED;
         let len = self.size();
         let mut start = 0;
-        while start + 8 > len || *self.raw(start, 8)? != SIGNATURE[..] {
+        while start + 8 > len || *self.raw(start, 8, true)? != SIGNATURE[..] {
             start = if start == 0 { 512 } else { start * 2 };
             if start + 8 > len {
-                let first = self.raw(0, len.min(32))?;
+                let first = self.raw(0, len.min(32), true)?;
                 return Err(Error::File(format!("this is not an HDF5 file{}", what_else(&first))));
             }
         }
-        let bytes = self.raw(start, 128.min(len - start))?;
+        let bytes = self.raw(start, 128.min(len - start), true)?;
         let mut cursor = Cursor::new(&bytes);
         cursor.skip(8)?;
         let version = cursor.u8()?;
-        let (head, end, is_open_elsewhere) = match version {
+        let (head, end, flags) = match version {
             0 | 1 => {
                 cursor.skip(4)?;
                 let sizes = sizes_of(cursor.u8()?, cursor.u8()?)?;
@@ -464,11 +482,10 @@ impl Store {
                 let root = cursor.place(sizes)?;
                 // What else is known about the root has 24 bytes.
                 let front = cursor.at() as u64 + 24;
-                (Head { front, base, sizes, root, extension: None }, end, false)
+                (Head { front, base, sizes, root, extension: None }, end, 0)
             }
             2 | 3 => {
                 let sizes = sizes_of(cursor.u8()?, cursor.u8()?)?;
-                // One flag says that somebody has the file open to write, and another one that others may read meanwhile.
                 let flags = cursor.u8()?;
                 let base = cursor.place(sizes)?;
                 let extension = cursor.address(sizes)?;
@@ -479,13 +496,14 @@ impl Store {
                     return damaged("the checksum of the superblock is wrong");
                 }
                 let front = cursor.at() as u64;
-                (Head { front, base, sizes, root, extension }, end, version == 3 && flags & 0b101 != 0)
+                (Head { front, base, sizes, root, extension }, end, if version == 3 { flags } else { 0 })
             }
             _ => return unsupported(format!("version {version} of the HDF5 file format is not known yet")),
         };
         // If bytes were put in front of the file afterwards, its base is out of date, and the signature is right.
         let end = end.saturating_sub(head.base).saturating_add(start);
-        Ok((Head { base: start, ..head }, end, is_open_elsewhere))
+        self.is_shared.store(flags & SHARED != 0, SeqCst);
+        Ok((Head { base: start, ..head }, end, flags & OPEN != 0))
     }
 
     /// What the superblock says, and in which [version](Store::lasting) of the file. For whoever looks at the file, that is
@@ -518,7 +536,11 @@ impl Store {
             return Ok(());
         }
         let (again, changes) = (self.again(), self.version());
-        if again.is_none() && self.head.lock().0 == changes {
+        let is_known = match &again {
+            Some(again) => !again.is_first(),
+            None => self.head.lock().0 == changes,
+        };
+        if is_known {
             return Ok(());
         }
         let head = self.read_head()?.0;
@@ -594,7 +616,23 @@ impl Store {
     }
 
     pub fn source(&self) -> &dyn Source {
+        self.read_elements();
         self.place.source()
+    }
+
+    /// Something is read that has no checksum. This only counts it if a [look that happens again](Self::follow) needs it.
+    fn note_unchecked(&self) {
+        if self.careful.load(SeqCst) > 0 {
+            self.unchecked.fetch_add(1, SeqCst);
+        }
+    }
+
+    /// The elements of a dataset are read now, and what they lead to is read later.
+    fn read_elements(&self) {
+        self.note_unchecked();
+        if let Some(again) = self.again() {
+            again.go_on();
+        }
     }
 
     /// Whether the file is still the one that was `seen` last. If not, or if somebody wrote to it so lately that another
@@ -1007,6 +1045,11 @@ impl Store {
 
     fn look_again<T>(stores: &[&Store], mut work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> u64) -> Result<T> {
         let _careful: Vec<_> = stores.iter().map(|store| Careful::new(&store.careful)).collect();
+        if stores.iter().any(|store| store.is_shared.load(SeqCst))
+            && let Some(made) = Self::follow(stores, &mut work, &print)
+        {
+            return made;
+        }
         let files: Vec<Held<'_>> = stores.iter().filter_map(|store| store.disk.as_ref()?.hold()).collect();
         let files: Vec<&fs::File> = files.iter().map(|file| &***file).collect();
         let is_told = stores.iter().all(|store| store.is_told);
@@ -1022,6 +1065,106 @@ impl Store {
             if is_told { steady::watch(&files, work) } else { work() }
         };
         if is_told { steady::steady_by(work, print) } else { same_twice(work, print) }
+    }
+
+    /// Looks at files that other programs change while they let everybody read them (SWMR). They write a structure before
+    /// something leads to it, and never use the place of an old one again. Nearly all of these structures have checksums.
+    /// So what a look finds in them is right at the moment when it reads them, one after the other, also if the next write
+    /// comes before its end.
+    ///
+    /// All else, such as the numbers, is read again from the same places. If the same comes each time, all of it was in the
+    /// file at one moment. That is so if the program only adds something. One that writes over old numbers can write the same
+    /// ones every other time, and the looks can keep step with it. So more of them are needed if that seems likely.
+    ///
+    /// None if another one of the files changes as well.
+    fn follow<T>(
+        stores: &[&Store],
+        work: &mut impl FnMut() -> Result<T>,
+        print: &impl Fn(&T) -> u64,
+    ) -> Option<Result<T>> {
+        let unchecked = || stores.iter().map(|store| store.unchecked.load(SeqCst)).sum::<u64>();
+        let mut effort = Effort::new();
+        loop {
+            let all: Vec<Arc<Again>> = stores.iter().map(|_| Again::along()).collect();
+            let before = unchecked();
+            let (mut made, rest) = Self::look_along(stores, &all, work)?;
+            if rest.iter().all(Option::is_some) {
+                return Some(made);
+            }
+            let is_checked = unchecked() == before;
+            let is_right = match &made {
+                Ok(_) | Err(Error::Argument(_)) if is_checked => true,
+                Ok(first) => {
+                    let most = stores.iter().map(|store| store.rewrites.load(SeqCst)).max();
+                    let wanted = if effort.last_took() > LONG_LOOK { 2 } else { FOLLOWED } + most.unwrap_or(0);
+                    let (first, mut same) = (print(first), 1);
+                    while same < wanted {
+                        // The next one needs the memory.
+                        drop(made);
+                        effort.lose_step();
+                        let next: Vec<Arc<Again>> = all.iter().map(Again::after).collect();
+                        let now;
+                        (made, now) = Self::look_along(stores, &next, work)?;
+                        let is_other = rest.iter().zip(&now).any(|(before, now)| before.is_some() && before != now);
+                        if is_other || !made.as_ref().is_ok_and(|made| print(made) == first) {
+                            break;
+                        }
+                        same += 1;
+                    }
+                    let is_same = same == wanted;
+                    for store in stores {
+                        let known = store.rewrites.load(SeqCst);
+                        let next = if is_same { known.saturating_sub(1) } else { MOST_FOLLOWED.min(known + FOLLOWED) };
+                        store.rewrites.store(next, SeqCst);
+                    }
+                    is_same
+                }
+                Err(error) => {
+                    if effort.is_sure_of(error) {
+                        return Some(made);
+                    }
+                    false
+                }
+            };
+            // The program may have gone meanwhile, and another one may have come that does what it likes.
+            if is_right && stores.iter().zip(&rest).all(|(store, rest)| rest.is_some() || store.is_shared_now()) {
+                return Some(made);
+            }
+            drop(made);
+            if let Err(error) = effort.begin_again() {
+                return Some(Err(error));
+            }
+        }
+    }
+
+    /// One of the looks of [`follow`](Self::follow). It says for each file which [version](Self::version) that had all the
+    /// time, or None if somebody may have written to it. The answer is None if that was no program that lets others read.
+    fn look_along<T>(
+        stores: &[&Store],
+        all: &[Arc<Again>],
+        work: &mut impl FnMut() -> Result<T>,
+    ) -> Option<(Result<T>, Vec<Option<u64>>)> {
+        // This waits for writes that are under way.
+        stores.iter().for_each(|store| _ = store.is_unchanged());
+        let before: Vec<_> = stores.iter().map(|store| (store.version(), *store.seen.lock())).collect();
+        let eyes = stores.iter().zip(all).map(|(store, again)| (store.name(), Eye::Again(again.clone())));
+        let within = Within::new(Some(Look::new(eyes.collect())));
+        let made = stores.iter().try_for_each(|store| store.look_at_head()).and_then(|()| work());
+        drop(within);
+        let still = |(store, (version, seen)): (&&Store, (u64, Option<Version>))| {
+            let now = || Version::now(&*store.disk_of_others()?).ok();
+            (store.version() == version && seen.is_some() && now() == seen).then_some(version)
+        };
+        let rest: Vec<_> = stores.iter().zip(before).map(still).collect();
+        let is_known = |(store, rest): (&&Store, &Option<u64>)| rest.is_some() || store.is_shared.load(SeqCst);
+        stores.iter().zip(&rest).all(is_known).then_some((made, rest))
+    }
+
+    /// Whether the file still says that others can read it while a program writes to it.
+    fn is_shared_now(&self) -> bool {
+        let again = vec![(self.name(), Eye::Again(Again::along()))];
+        let _within = Within::new(Some(Look::new(again)));
+        self.read_head().is_ok() && self.is_shared.load(SeqCst)
     }
 
     /// What this look has read, if it is not the first one.
@@ -1046,7 +1189,7 @@ impl Store {
 
     /// Reads bytes that may stay in memory.
     fn read_surely(&self, out: &mut [u8], at: u64) -> Result<()> {
-        let source = self.source();
+        let source = self.place.source();
         if self.again().is_some() {
             return source.read_at(out, at);
         }
@@ -1108,23 +1251,41 @@ impl Store {
     /// Reads long bytes of a structure to where they belong.
     pub fn read_into(&self, out: &mut [u8], address: u64) -> Result<()> {
         let start = self.position(address, out.len() as u64)?;
+        self.read_elements();
         self.read_surely(out, start)
     }
 
     /// The bytes of a structure. Nothing is allocated for bytes that the file does not have.
     pub fn bytes(&self, address: u64, len: u64) -> Result<Bytes> {
-        self.raw(self.position(address, len)?, len)
+        self.raw(self.position(address, len)?, len, false)
+    }
+
+    /// The same for a part of a structure that has a checksum. Whoever asks for it looks at the checksum later, with the
+    /// whole of it.
+    pub fn glimpse(&self, address: u64, len: u64) -> Result<Bytes> {
+        self.raw(self.position(address, len)?, len, true)
     }
 
     /// The first bytes of the superblock, or fewer if the file has no more.
     pub fn front(&self, bytes: u64) -> Result<Bytes> {
-        self.raw(self.base, bytes.min(self.len()))
+        self.raw(self.base, bytes.min(self.len()), false)
     }
 
-    /// The same for a place in the source.
-    fn raw(&self, start: u64, len: u64) -> Result<Bytes> {
+    /// The same for a place in the source. `are_checked` says whether these bytes have a checksum.
+    fn raw(&self, start: u64, len: u64, are_checked: bool) -> Result<Bytes> {
+        if !are_checked {
+            self.note_unchecked();
+        }
         let again = self.again();
-        let again = again.as_deref();
+        if let Some(again) = &again {
+            let most = BLOCK.min(self.size().saturating_sub(start));
+            let read = |out: &mut [u8]| self.read_surely(out, start);
+            if let Some(found) = again.latest(start..start + len, most, read) {
+                let (block, from) = found?;
+                return Ok(Bytes { block, range: from..from + len as usize });
+            }
+        }
+        let blocks = again.as_ref().map(|again| &again.blocks);
         let size = if let Origin::Far(_) = self.place { REMOTE_BLOCK } else { BLOCK };
         let (first, last) = (start / size, (start + len.max(1) - 1) / size);
         if let Origin::Far(file) = &self.place
@@ -1135,7 +1296,7 @@ impl Store {
         // Another program can have cut off the file since somebody asked how long it is.
         let gone = || Error::File(format!("{len} bytes at {} lie behind the end of the file now", start - self.base));
         if first == last {
-            let (block, from) = (self.block(first, size, again)?, (start % size) as usize);
+            let (block, from) = (self.block(first, size, blocks)?, (start % size) as usize);
             let range = from..from + len as usize;
             return if range.end <= block.len() { Ok(Bytes { block, range }) } else { Err(gone()) };
         }
@@ -1147,7 +1308,7 @@ impl Store {
             self.read_surely(out, start)?;
         } else {
             for number in first..=last {
-                let (block, at) = (self.block(number, size, again)?, number * size);
+                let (block, at) = (self.block(number, size, blocks)?, number * size);
                 let (from, to) = (start.max(at), (start + len).min(at + size));
                 let part = block.get((from - at) as usize..(to - at) as usize).ok_or_else(gone)?;
                 out[(from - start) as usize..(to - start) as usize].copy_from_slice(part);
@@ -1156,8 +1317,9 @@ impl Store {
         Ok(Bytes { range: 0..whole.len(), block: whole })
     }
 
-    fn block(&self, number: u64, size: u64, again: Option<&Again>) -> Result<Arc<[u8]>> {
-        let blocks = again.map_or(&self.here.blocks, |again| &again.blocks);
+    /// `again` are the blocks of a look that happens again.
+    fn block(&self, number: u64, size: u64, again: Option<&Lock<Blocks>>) -> Result<Arc<[u8]>> {
+        let blocks = again.unwrap_or(&self.here.blocks);
         let known = blocks.lock().map.get(&number).cloned();
         let start = number * size;
         let len = size.min(self.size().saturating_sub(start)) as usize;
@@ -1330,7 +1492,7 @@ impl Store {
             if len < 8 {
                 return damaged("a structure is too short");
             }
-            let mut bytes = self.bytes(address, len)?;
+            let mut bytes = self.glimpse(address, len)?;
             if let Some(signature) = signature {
                 Cursor::new(&bytes).signature(signature)?;
             }
@@ -1348,7 +1510,8 @@ impl Store {
         }
         let key = (address, len, kind);
         let again = self.again();
-        let structures = again.as_ref().map_or(&self.structures, |again| &again.structures);
+        let are_checked = matches!(kind, Kind::Checked(_));
+        let structures = again.as_ref().map_or(&self.structures, |again| again.structures(are_checked));
         let known = structures.lock().map.get(&key).cloned();
         if let Some(bytes) = known {
             return Ok(bytes);
@@ -1417,11 +1580,11 @@ mod tests {
         let store = &file.store;
         let whole = store.size();
         for (start, len) in [(0, 8), (100, 4096), (whole - 9, 9), (whole - 5000, 5000)] {
-            assert_eq!(store.raw(start, len).unwrap().len() as u64, len);
+            assert_eq!(store.raw(start, len, false).unwrap().len() as u64, len);
             for size in [0, 5, start + len - 1] {
                 store.here.blocks.lock().map.clear();
                 store.size.store(size, SeqCst);
-                assert!(store.raw(start, len).is_err(), "{len} bytes at {start} of {size}");
+                assert!(store.raw(start, len, false).is_err(), "{len} bytes at {start} of {size}");
             }
             store.size.store(whole, SeqCst);
         }

@@ -4,7 +4,7 @@ use crate::cursor::{Cursor, Sizes};
 use crate::error::{Result, damaged, unsupported};
 use crate::hash::Set;
 use crate::heap::FractalHeap;
-use crate::store::{Bytes, Store, check};
+use crate::store::{Bytes, Store};
 
 /// The kinds of messages that this library reads.
 pub mod kind {
@@ -75,7 +75,7 @@ pub struct Header {
 impl Header {
     pub fn read(store: &Store, address: u64) -> Result<Self> {
         let known = store.len().saturating_sub(address);
-        let start = store.bytes(address, known.min(16))?;
+        let start = store.glimpse(address, known.min(16))?;
         let mut header = Header { messages: vec![], has_attribute_order: false, prefix: vec![], blocks: vec![] };
         if start.starts_with(b"OHDR") {
             header.read_new(store, address, known)?;
@@ -128,7 +128,7 @@ impl Header {
 
     /// Version 2.
     fn read_new(&mut self, store: &Store, address: u64, known: u64) -> Result<()> {
-        let prefix = store.bytes(address, known.min(4 + 2 + 16 + 4 + 8))?;
+        let prefix = store.glimpse(address, known.min(4 + 2 + 16 + 4 + 8))?;
         let mut cursor = Cursor::new(&prefix);
         cursor.skip(4)?;
         let version = cursor.u8()?;
@@ -144,9 +144,8 @@ impl Header {
         self.prefix = prefix[..cursor.at()].to_vec();
         let mut blocks = Blocks::new(address, len.saturating_add(skipped + 4));
         while let Some((address, len)) = blocks.next(self, store)? {
-            let block = store.bytes(address, len)?;
-            check(&block)?;
-            let mut cursor = Cursor::new(&block[..block.len() - 4]);
+            let block = store.checked(address, len, None)?;
+            let mut cursor = Cursor::new(&block);
             if skipped == 0 {
                 cursor.signature(b"OCHK")?;
             }

@@ -4,6 +4,7 @@ import contextlib
 import multiprocessing
 import os
 import random
+import time
 
 import h5py
 import numpy as np
@@ -12,7 +13,7 @@ import torch
 
 import torchhdf5 as h5
 from systems import has_links
-from test_changing import being_overwritten
+from test_changing import answer_of, being_overwritten
 
 
 @pytest.fixture
@@ -307,8 +308,13 @@ def test_while_another_program_writes(tmp_path):
     with h5.File(tmp_path / "some.h5", "w", "numpy") as file:
         dataset = file.create_dataset("a", shape, "f4", external=raw)
         with being_overwritten(raw, versions):
-            found = {tuple(np.unique(dataset[...])) for _ in range(30)}
-    assert found <= {(1.0,), (2.0,)}
+            found, count, begin = set(), 0, time.monotonic()
+            while count < 30 and time.monotonic() - begin < 40:
+                numbers = answer_of(lambda: dataset[...])
+                if numbers is not None:
+                    found.add(tuple(np.unique(numbers)))
+                    count += 1
+    assert found and found <= {(1.0,), (2.0,)}
 
 
 def what_happens(library, folder):

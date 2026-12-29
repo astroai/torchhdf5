@@ -143,12 +143,20 @@ INTERRUPTED = """
 import signal, sys, threading, time
 import torchhdf5 as h5
 
-main = threading.main_thread().ident
-threading.Timer(1, lambda: signal.pthread_kill(main, signal.SIGINT)).start()
+main, is_done = threading.main_thread().ident, threading.Event()
+
+def press():
+    # Python misses a signal that comes right before it begins to wait. Then a person presses the keys again.
+    while not is_done.wait(1):
+        signal.pthread_kill(main, signal.SIGINT)
+        time.sleep(4)
+
+threading.Thread(target=press, daemon=True).start()
 start = time.monotonic()
 try:
     h5.File(sys.argv[1] + "/slow/a.h5")["numbers"][...]
 except KeyboardInterrupt:
+    is_done.set()
     print("done" if time.monotonic() - start < 20 else "late", flush=True)
 """
 

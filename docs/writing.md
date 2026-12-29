@@ -138,9 +138,10 @@ with h5.File("log.h5", "w", libver="latest") as file:
         # Another program can have h5py.File("log.h5", swmr=True)["loss"] open, and see new rows after each refresh().
 ```
 
-New rows come into the file together with their number, so nobody sees rows that are not written yet. While a file is
-shared, room that gets free is not used again, because somebody may still read what was there. So it is best to append
-rows, and to flush not more often than others need.
+New rows come into the file together with their number, so nobody sees rows that are not written yet. Who follows a shared
+file never has to wait for a break of the program that writes, and that is so for torchhdf5 too. While a file is shared,
+room that gets free is not used again, because somebody may still read what was there. So it is best to append rows, and
+to flush not more often than others need.
 
 ### Files that stay as they are
 

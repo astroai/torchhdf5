@@ -5,6 +5,7 @@ import os
 import pickle
 import subprocess
 import sys
+import time
 
 import h5py
 import numpy as np
@@ -171,6 +172,91 @@ def test_a_file_that_grows_while_others_read_it(tmp_path, writer, reader):
         # The mark is gone, and nothing is missing.
         with module.File(path, "r+") as file:
             assert file["plain"][...].tolist() == list(range(count)) == file["packed"][:, 6].tolist()
+
+
+# A program that never takes a break. It adds rows to a dataset beside many others, and writes over a picture.
+BUSY = """
+import sys
+import numpy as np
+if sys.argv[1] == "ours":
+    import torchhdf5.h5py as h5py
+else:
+    import h5py
+file = h5py.File(sys.argv[2], "w", libver="latest")
+for i in range(400):
+    file[f"still/{i}"] = np.full(i, i)
+file["still/texts"] = [f"text {i}" for i in range(100)]
+rows = file.create_dataset("rows", (0, 7), maxshape=(None, 7), chunks=(100, 7), dtype="f4", compression="lzf")
+picture = file.create_dataset("picture", data=np.zeros((300, 300), "i4"))
+file.swmr_mode = True
+print("go", flush=True)
+for number in range(1, 10**9):
+    rows.resize((10 * number, 7))
+    rows[-10:] = np.arange(10 * number - 10, 10 * number)[:, None] * np.ones(7)
+    # In one step. With a single number, h5py writes each row on its own, and the file can have some of both.
+    picture[...] = np.full((300, 300), number)
+    file.flush()
+"""
+
+
+def test_nobody_waits_for_new_rows(tmp_path):
+    """On older systems and on the disks of a cluster, the times of a file do not show each write to it. Whoever trusts only
+    them waits a hundred times longer for new rows than h5py."""
+    path, counts = tmp_path / "file.h5", dict.fromkeys(MODULES, 0)
+    with subprocess.Popen([sys.executable, "-c", BUSY, "h5py", str(path)], stdout=subprocess.PIPE) as process:
+        try:
+            assert process.stdout.readline().strip() == b"go"
+            datasets = {name: module.File(path, swmr=True)["rows"] for name, module in MODULES.items()}
+            # In turns, so that both have the same computer. Each has seen three new lengths at least.
+            begin, seen = time.monotonic(), {name: set() for name in MODULES}
+            while (spent := time.monotonic() - begin) < 2 or (min(map(len, seen.values())) < 3 and spent < 60):
+                for name, rows in datasets.items():
+                    end = time.monotonic() + 0.1
+                    while time.monotonic() < end:
+                        rows.refresh()
+                        count = len(rows)
+                        start = max(0, count - 5)
+                        assert (rows[start:, 6] == np.arange(start, count)).all()
+                        seen[name].add(count)
+                        counts[name] += 1
+        finally:
+            process.kill()
+    assert counts["ours"] > counts["h5py"] / 10, counts
+
+
+@pytest.mark.parametrize("writer", MODULES)
+def test_a_program_that_never_takes_a_break(tmp_path, writer):
+    """Nobody waits for a moment without a write. Here every look takes longer than the time between two of them."""
+    path, lengths, pictures = tmp_path / "file.h5", [], []
+    still = {f"still/{i}": (i,) for i in range(400)} | {"still/texts": (100,), "picture": (300, 300)}
+    with subprocess.Popen([sys.executable, "-c", BUSY, writer, str(path)], stdout=subprocess.PIPE) as process:
+        try:
+            assert process.stdout.readline().strip() == b"go"
+            file = h5.File(path, while_written=True, library="numpy")
+            begin = time.monotonic()
+            # Where each read takes a while, a few looks are enough.
+            while len(lengths) < 40 and (time.monotonic() - begin < 10 or len(lengths) < 6):
+                shapes = {name: thing.shape for name, thing in file.walk() if isinstance(thing, h5.Dataset)}
+                (count, width) = shapes.pop("rows")
+                assert width == 7 and shapes == still
+                lengths.append(count)
+                rows = file["rows"]
+                assert (rows[-500:].T == np.arange(max(0, len(rows) - 500), len(rows))).all()
+                found = file.load(["rows", "still"])
+                assert (found["rows"].T == np.arange(len(found["rows"]))).all() and len(found["rows"]) >= len(rows)
+                assert found["still"]["texts"][-1] == "text 99" and len(found["still"]) == 401
+                lengths.append(len(found["rows"]))
+            # A program that writes over old numbers can do it quicker than anybody can read them.
+            for _ in range(200 if process.poll() is None else 0):
+                try:
+                    (number,) = np.unique(file["picture"][:])
+                except OSError as error:
+                    assert "all the time" in str(error)
+                    break
+                pictures.append(number)
+        finally:
+            process.kill()
+    assert lengths == sorted(lengths) and len(set(lengths)) > 3 and pictures == sorted(pictures)
 
 
 @pytest.mark.parametrize("reader", MODULES)

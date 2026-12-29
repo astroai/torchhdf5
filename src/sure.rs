@@ -7,6 +7,8 @@
 
 use std::cell::RefCell;
 use std::fs;
+use std::hint;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use bolide_base::{Source, steady};
@@ -15,6 +17,16 @@ use crate::error::{Error, Result};
 
 /// So long, somebody waits for the same answer twice in a row.
 const PATIENCE: Duration = Duration::from_secs(2);
+/// An error has to come so often in a row to be right although the file changes, and for so long. If it takes long to look,
+/// a few times are enough.
+const OFTEN: (u32, Duration) = (12, Duration::from_millis(20));
+const FEW: (u32, Duration) = (3, Duration::from_secs(1));
+/// After so many tries that were for nothing, each one waits for this part of the time that all have taken.
+const PAUSE: u32 = 16;
+/// Nobody waits longer to get out of step with the writes.
+const STEP: Duration = Duration::from_millis(2);
+/// The system needs about as long to wake a thread, so it does not sleep for less.
+const NAP: Duration = Duration::from_micros(50);
 
 /// Reads bytes until nobody has written to the file meanwhile, as [`until_sure`] does it.
 pub fn read_again(files: &[&fs::File], source: &dyn Source, out: &mut [u8], at: u64) -> Result<()> {
@@ -43,10 +55,70 @@ pub fn same_twice<T>(mut work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> 
             return made;
         }
         if last.is_some() && start.elapsed() > PATIENCE {
-            let text = "another program changes the file all the time, so nobody can say what is in it";
-            return Err(Error::File(text.into()));
+            return Err(changes_all_the_time());
         }
         last = Some(now);
+    }
+}
+
+pub fn changes_all_the_time() -> Error {
+    Error::File("another program changes the file all the time, so nobody can say what is in it".into())
+}
+
+/// How much somebody does to read a file that another program changes.
+pub struct Effort {
+    start: Instant,
+    last: Instant,
+    tries: u32,
+    /// The error that came last, how often in a row, and since when.
+    error: Option<(u64, u32, Instant)>,
+}
+
+impl Effort {
+    pub fn new() -> Self {
+        let now = Instant::now();
+        Self { start: now, last: now, tries: 0, error: None }
+    }
+
+    /// Whether the same error has come so often that it does not come from a change that is under way.
+    pub fn is_sure_of(&mut self, error: &Error) -> bool {
+        let print = steady::print(error.text());
+        let (_, count, since) = self.error.filter(|known| known.0 == print).unwrap_or((print, 0, Instant::now()));
+        self.error = Some((print, count + 1, since));
+        [OFTEN, FEW].iter().any(|(times, span)| count + 1 >= *times && since.elapsed() >= *span)
+    }
+
+    /// Before everything is read anew. This is an error if it has gone on for too long.
+    pub fn begin_again(&mut self) -> Result<()> {
+        self.tries += 1;
+        if self.tries >= FEW.0 {
+            if self.start.elapsed() > PATIENCE {
+                return Err(changes_all_the_time());
+            }
+            thread::sleep(self.start.elapsed() / PAUSE);
+        }
+        self.lose_step();
+        Ok(())
+    }
+
+    /// How much time the last look has taken, if it ends now.
+    pub fn last_took(&self) -> Duration {
+        self.last.elapsed()
+    }
+
+    /// Waits for any time up to twice the one that the last look has taken, so that the looks do not keep step with the
+    /// writes and see the same half of each.
+    pub fn lose_step(&mut self) {
+        let most = (2 * self.last_took()).min(STEP);
+        let any = Duration::from_nanos(steady::print(&self.start.elapsed()) % most.as_nanos().max(1) as u64);
+        let now = Instant::now();
+        if any > NAP {
+            thread::sleep(any);
+        }
+        while now.elapsed() < any {
+            hint::spin_loop();
+        }
+        self.last = Instant::now();
     }
 }
 
@@ -73,6 +145,35 @@ mod tests {
         let count = Cell::new(0);
         let work = || Ok(count.replace(count.get() + 1));
         assert!(same_twice(work, |&made| made).unwrap_err().text().contains("all the time"));
+    }
+
+    #[test]
+    fn an_error_is_sure_if_it_comes_again_and_again() {
+        let error = |text: &str| Error::File(text.into());
+        let mut effort = Effort::new();
+        // Nobody needs less time than this for so many looks.
+        let mut tries = 0;
+        while !effort.is_sure_of(&error("one")) {
+            tries += 1;
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(tries >= 12, "{tries}");
+        assert!(
+            effort.is_sure_of(&error("one")) && !effort.is_sure_of(&error("two")) && !effort.is_sure_of(&error("one"))
+        );
+        effort.error = effort.error.map(|(print, _, since)| (print, 2, since - FEW.1));
+        assert!(effort.is_sure_of(&error("one")));
+    }
+
+    #[test]
+    fn nobody_begins_again_for_ever() {
+        let mut effort = Effort::new();
+        assert!((0..5).all(|_| effort.begin_again().is_ok()));
+        effort.start -= PATIENCE;
+        assert!(effort.begin_again().unwrap_err().text().contains("all the time"));
+        // Whoever has needed that long for the first look gets some more of them.
+        let mut effort = Effort { start: Instant::now() - PATIENCE, ..Effort::new() };
+        assert_eq!((0..5).take_while(|_| effort.begin_again().is_ok()).count() as u32, FEW.0 - 1);
     }
 
     #[test]

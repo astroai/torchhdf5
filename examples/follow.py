@@ -52,12 +52,13 @@ def main(path, seconds=3.0):
                     break
                 time.sleep(0.01)
                 continue
-            # Only the new rows are read.
+            # Only the new rows are read. Each step learns from 100 of them, however many have come.
             seen, result = file["sensors"][known:count], file["result"][known:count]
-            loss = torch.nn.functional.mse_loss(model(seen).squeeze(1), result)
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
+            for some, wanted in zip(seen.split(100), result.split(100), strict=True):
+                loss = torch.nn.functional.mse_loss(model(some).squeeze(1), wanted)
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
             if count // 5000 > known // 5000 or error is None:
                 print(f"{count} rows: the error is {loss.item() ** 0.5:.3f}")
             known, error = count, loss.item() ** 0.5

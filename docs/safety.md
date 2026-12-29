@@ -39,7 +39,10 @@ the file after each call. If somebody has written to it meanwhile, it reads ever
 until the same comes out for a while. If a program writes over the file without any pause, there is an error after two
 seconds.
 
-A file that only grows can be read all the time, and each call can end at a different row then.
+A program can write to a file in the order in which others can read it at the same time (SWMR): h5py after
+`file.swmr_mode = True`, and torchhdf5 after `file.share()`. Then nobody has to wait for a moment without a write, also if
+the program never takes a break, and each call can end at a later row than the one before. Such a call may find some more
+rows in one dataset than in another one, because the program writes one after the other. Rows that were there stay right.
 
 While a program with the HDF5 library has a file open to write, parts of it are only in the memory of that program. So it
 is an error to open such a file, as in h5py. `while_written=True` opens it anyway. That is right if the program lets

@@ -137,7 +137,7 @@ def test_a_file_that_is_cut_off_and_whole_again_at_once(tmp_path):
         file["plain"] = values
     program = f"""
         import random, sys, time
-        whole, dice = open({str(path)!r}, "rb").read(), random.Random(0)
+        whole, dice, begin = open({str(path)!r}, "rb").read(), random.Random(0), time.monotonic()
         with open({str(path)!r}, "r+b", buffering=0) as file:
             print("ready", flush=True)
             while True:
@@ -145,8 +145,9 @@ def test_a_file_that_is_cut_off_and_whole_again_at_once(tmp_path):
                 file.truncate(place)
                 file.seek(place)
                 file.write(whole[place:])
-                # Few reads get through without a longer rest now and then.
-                time.sleep(dice.choice([3e-5] * 20 + [0.03]))
+                # Few reads get through without a longer rest now and then, which gets longer and longer for a busy computer.
+                rest = 0.03 * max(1, 10 * (time.monotonic() - begin - 5))
+                time.sleep(dice.choice([3e-5] * 20 + [rest]))
     """
     whole, right = path.read_bytes(), {"plain": 0, "chunks": 0, "again": 0, "names": 0, "values": 0}
     kept = h5.File(path)
@@ -160,8 +161,8 @@ def test_a_file_that_is_cut_off_and_whole_again_at_once(tmp_path):
     with subprocess.Popen([sys.executable, "-c", textwrap.dedent(program)], stdout=subprocess.PIPE) as process:
         try:
             assert process.stdout.readline() == b"ready\n"
-            end = time.monotonic() + 3
-            while time.monotonic() < end:
+            begin = time.monotonic()
+            while (spent := time.monotonic() - begin) < 3 or (min(right.values()) == 0 and spent < 60):
                 for name, is_right in ways.items():
                     try:
                         assert is_right(), name

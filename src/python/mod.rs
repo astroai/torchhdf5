@@ -317,22 +317,33 @@ fn _steadily(py: Python<'_>, sources: Vec<Bound<'_, PyAny>>, work: Py<PyAny>) ->
             stores.push(&group.get().group.file.store);
         }
     }
-    let mut tries = 0;
+    let (mut tries, mut raised) = (0, None);
     let work = || {
         tries += 1;
         let work = || Python::attach(|py| work.call0(py));
         // The first look is not compared with others.
         let is_later = stores.iter().any(|store| store.lasting().is_none());
         let (made, heard) = if is_later { look::listen(work) } else { (work(), None) };
-        Ok((made, heard.unwrap_or(tries)))
+        match made {
+            Ok(made) => Ok((made, heard.unwrap_or(tries))),
+            Err(error) => {
+                // What is wrong with a file can be a change that is under way.
+                let is_of_file = Python::attach(|py| error.is_instance_of::<PyOSError>(py));
+                let text = error.to_string();
+                raised = Some((text.clone(), error));
+                Err(if is_of_file { Error::File(text) } else { Error::Argument(text) })
+            }
+        }
     };
     // If there is no number for the answer, there is one for everything that it was made of. What cannot be compared at all
     // counts as another answer each time.
-    let print = |(made, heard): &(PyResult<Py<PyAny>>, u64)| {
-        let made = made.as_ref().ok();
-        made.and_then(|made| Python::attach(|py| print_of(made.bind(py)))).unwrap_or(*heard)
-    };
-    away(py, || Store::look_at_all(&stores, work, print))?.0
+    let print = |(made, heard): &(Py<PyAny>, u64)| Python::attach(|py| print_of(made.bind(py))).unwrap_or(*heard);
+    let found = away(py, || Store::look_at_all(&stores, work, print));
+    match (found, raised) {
+        (Ok((made, _)), _) => Ok(made),
+        (Err(error), Some((text, raised))) if error.value(py).to_string() == text => Err(raised),
+        (Err(error), _) => Err(error),
+    }
 }
 
 /// The answers of several functions that read from these groups and datasets. If their file is far away, what all of them

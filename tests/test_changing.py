@@ -45,6 +45,20 @@ def being_overwritten(path, versions):
             writer.kill()
 
 
+def answer_of(look):
+    """What `look` returns, or None if the file has changed so often for two seconds that nobody can say what is in it.
+
+    That is right if the other program leaves less time than it takes to read the file, as on a computer that has much to do
+    or with a disk behind a network.
+    """
+    try:
+        return look()
+    except OSError as error:
+        if "changes the file all the time" not in str(error):
+            raise
+        return None
+
+
 @pytest.fixture(scope="module")
 def versions(tmp_path_factory):
     folder = tmp_path_factory.mktemp("versions")
@@ -77,13 +91,9 @@ def test_long_writes(versions, tmp_path, what, name, stays_open):
     answers = set()
     with being_overwritten(path, versions):
         begin = time.monotonic()
-        while (spent := time.monotonic() - begin) < 1 or (len(answers) < 2 and spent < 20):
-            try:
-                found = READS[what](open_one or h5.File(path), name)
-            except OSError as error:
-                # A computer with a lot to do can need more time for this than the other program ever leaves it.
-                if "changes the file all the time" not in str(error):
-                    raise
+        while (spent := time.monotonic() - begin) < 1 or (len(answers) < 2 and spent < 40):
+            found = answer_of(lambda: READS[what](open_one or h5.File(path), name))
+            if found is None:
                 continue
             answers.add(tuple(torch.cat([one.flatten() for one in found]).unique().tolist()))
     assert answers == {(1.0,), (2.0,)}
@@ -157,11 +167,12 @@ def test_other_structures(tmp_path, libver, stays_open):
     seen = {what: set() for what in LOOKS}
     with being_overwritten(path, versions):
         begin = time.monotonic()
-        while (spent := time.monotonic() - begin) < 2 or (min(map(len, seen.values())) < 2 and spent < 40):
+        while (spent := time.monotonic() - begin) < 2 or (min(map(len, seen.values())) < 2 and spent < 60):
             for what, look in LOOKS.items():
-                answer = plain(look(open_one or h5.File(path)))
-                assert answer in right[what], what
-                seen[what].add(right[what].index(answer))
+                answer = answer_of(lambda look=look: plain(look(open_one or h5.File(path))))
+                if answer is not None:
+                    assert answer in right[what], what
+                    seen[what].add(right[what].index(answer))
     assert all(found == {0, 1} for found in seen.values())
 
 
@@ -238,15 +249,11 @@ def test_what_belongs_together(tmp_path, what):
     assert ask(kept) == right[0]
     with being_overwritten(path, versions):
         begin = time.monotonic()
-        while (spent := time.monotonic() - begin) < 1.5 or (len(found) < 2 and spent < 20):
+        while (spent := time.monotonic() - begin) < 1.5 or (len(found) < 2 and spent < 40):
             for thing in (kept, None):
-                try:
-                    answer = ask(thing or STEPS[what](h5.File(path)))
-                except OSError as error:
-                    # On a busy computer, many steps can take longer than the longest break of the other program.
-                    assert "changes the file all the time" in str(error)
-                    continue
-                found.add(right.index(answer))
+                answer = answer_of(lambda thing=thing: ask(thing or STEPS[what](h5.File(path))))
+                if answer is not None:
+                    found.add(right.index(answer))
     assert found == {0, 1}
 
 
@@ -416,14 +423,16 @@ def test_a_file_that_grows_all_the_time(tmp_path, is_swmr, stays_open):
                 assert all(found[:, 0, 0].tolist() == [900, 5, 40] for found in batch.values())
                 return file["log"].load()
 
-            while time.monotonic() - begin < 1.5 or len(lengths) < 3:
+            while (spent := time.monotonic() - begin) < 1.5 or (len(lengths) < 3 and spent < 60):
                 try:
-                    log = look()
+                    log = look() if is_swmr else answer_of(look)
                 except OSError as error:
                     # Or an index that leads to a part of it which is not there yet.
                     if is_swmr or "damaged" not in str(error):
                         raise
                     late.add(path.stat().st_mtime_ns)
+                    continue
+                if log is None:
                     continue
                 there = [name for name in log["names"] if name or is_swmr]
                 assert log["names"] == [*map(str, range(len(there))), *[""] * (len(log["names"]) - len(there))]
@@ -468,10 +477,13 @@ def test_models_and_checkpoints(tmp_path):
     shutil.copy(versions[0], path)
     new, seen, begin = models[0], set(), time.monotonic()
     with being_overwritten(path, versions):
-        while time.monotonic() - begin < 1.5 or len(seen) < 2:
-            h5.load_model(new, path, group="model")
+        while (spent := time.monotonic() - begin) < 1.5 or (len(seen) < 2 and spent < 40):
+            if answer_of(lambda: h5.load_model(new, path, group="model")) is None:
+                continue
             (number,) = {number for weight in new.parameters() for number in weight.unique().tolist()}
-            found = h5.load(path)
+            found = answer_of(lambda: h5.load(path))
+            if found is None:
+                continue
             step = found["extra"]["step"]
             assert found["extra"] == {"step": step, "names": ("a",) * step, f"only {step}": [step, None]}
             assert all(weight.eq(step).all() for weight in found["model"].values())

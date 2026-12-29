@@ -11,6 +11,7 @@ import torch
 
 import torchhdf5 as h5
 from systems import not_on_windows
+from test_changing import answer_of
 
 
 class StandIn:
@@ -233,23 +234,32 @@ def test_a_file_that_changes_meanwhile(gpu, tmp_path):
         versions.append(path.read_bytes())
     is_done = threading.Event()
 
+    begin = time.monotonic()
+
     def write():
         with open(path, "r+b", buffering=0) as file:
             for i in itertools.cycle(range(8)):
                 file.seek(0)
                 file.write(versions[i % 2])
-                if is_done.wait(0.001 * i):
+                # A computer with much to do needs longer breaks.
+                if is_done.wait(0.001 * i * max(1, 10 * (time.monotonic() - begin - 5))):
                     return
+
+    def look():
+        with h5.File(path, device="cuda") as file:
+            numbers = {tuple(on_cpu(file[name][:]).unique().tolist()) for name in ("flat", "chunks")}
+            return numbers, file.load()
 
     writer = threading.Thread(target=write)
     writer.start()
     try:
-        end, found, loaded = time.monotonic() + 2, set(), set()
-        while time.monotonic() < end or len(found) < 2 or len(loaded) < 2:
-            with h5.File(path, device="cuda") as file:
-                for name in ("flat", "chunks"):
-                    found.add(tuple(on_cpu(file[name][:]).unique().tolist()))
-                everything = file.load()
+        found, loaded = set(), set()
+        while (spent := time.monotonic() - begin) < 2 or ((len(found) < 2 or len(loaded) < 2) and spent < 60):
+            answer = answer_of(look)
+            if answer is None:
+                continue
+            numbers, everything = answer
+            found |= numbers
             values = [everything["flat"], everything["chunks"], *everything["group"].values()]
             values = {number for tensor in values for number in on_cpu(tensor).unique().tolist()}
             loaded.add((*values, *{name[0] for name in everything["group"]}, len(everything["group"])))

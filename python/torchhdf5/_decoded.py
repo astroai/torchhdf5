@@ -24,6 +24,7 @@ NOTHING = {
 }
 # For so many seconds, somebody waits for a moment in which nobody changes the notes.
 PATIENCE = 2
+ALL_THE_TIME = "another program changes the file all the time, so nobody can say what is in it"
 
 
 class Decoded:
@@ -94,8 +95,10 @@ class Decoded:
                 return self._about.read(*wanted)
             except OSError as error:
                 # Another program has changed the notes, or the name leads to another dataset now.
-                if OTHER_NOTES not in str(error) or end is not None and monotonic() > end:
+                if OTHER_NOTES not in str(error):
                     raise
+                if end is not None and monotonic() > end:
+                    raise OSError(ALL_THE_TIME) from None
             end = end or monotonic() + PATIENCE
             self._about = About(self.dataset, self._wanted)
 

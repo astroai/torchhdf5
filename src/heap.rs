@@ -511,12 +511,11 @@ impl<'a> FractalHeap<'a> {
         if let Some(block) = self.blocks.borrow().get(&address) {
             return Ok(block.clone());
         }
+        let read =
+            |len| if self.has_checksums { self.store.glimpse(address, len) } else { self.store.bytes(address, len) };
         let block = match &self.pipeline {
-            Some(pipeline) => {
-                let bytes = self.store.bytes(address, packed)?;
-                Bytes::from(pipeline.undo_all(&bytes, mask, size)?)
-            }
-            None => self.store.bytes(address, size)?,
+            Some(pipeline) => Bytes::from(pipeline.undo_all(&read(packed)?, mask, size)?),
+            None => read(size)?,
         };
         Cursor::new(&block).signature(b"FHDB")?;
         if self.has_checksums {

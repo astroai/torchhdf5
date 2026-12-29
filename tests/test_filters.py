@@ -288,8 +288,9 @@ def run(code, path, **variables):
     """The last line that a new process prints, or the last one of its error."""
     code = f"import sys\nimport torchhdf5\npath = {str(path)!r}\n{code}"
     done = subprocess.run([sys.executable, "-c", code], env={**os.environ, **variables}, capture_output=True, text=True)
-    # Some plugins say something too.
-    return (done.stdout.strip() or done.stderr.strip()).splitlines()[-1]
+    # Some plugins say something too, and that can come at the very end.
+    said = [line for line in done.stdout.splitlines() if line.strip() and not line.startswith("sz3.config")]
+    return (said or done.stderr.strip().splitlines())[-1]
 
 
 READ = "print(torchhdf5.load(path)['x'].sum().item(), 'numpy' in sys.modules, 'h5py' in sys.modules)"
