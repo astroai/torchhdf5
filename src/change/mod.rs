@@ -39,8 +39,8 @@ use crate::write::out::{Out, Piece, keep};
 use crate::write::pen::Pen;
 use crate::write::tree;
 
-/// The file grows by at least so many bytes, so that its length is not written for each dataset.
-const GROWTH: (u64, u64) = (64 << 10, 64 << 20);
+/// So many bytes follow what was written, so that the length of the file is not written for each dataset.
+const AHEAD: u64 = 64 << 10;
 /// Threads write parts of so many bytes.
 const AT_ONCE: usize = 8 << 20;
 
@@ -306,31 +306,44 @@ impl Hand<'_> {
     /// Makes the file so long that it has everything that was written.
     fn reach(&mut self) -> Result<()> {
         let State { rooms, front, .. } = &mut *self.state;
-        if rooms.end > front.end {
-            // A program that ends too early leaves a file that is a little longer than it needs to be.
-            let end = rooms.end + (rooms.end / 8).clamp(GROWTH.0, GROWTH.1);
-            self.set_end(end, end)?;
+        let end = rooms.end;
+        if end <= front.end {
+            return Ok(());
         }
-        Ok(())
+        // A program that ends too early leaves a file that is a little longer than it needs to be. All of this could be a
+        // hole as well. But whoever writes to a part of a page there waits for a server to say that it has nothing for
+        // it, and so do all others who read the file at this moment.
+        let mut rest = rooms.rest();
+        rest.start = rest.start.max(front.end);
+        let mut last = end..end + AHEAD;
+        if rest.end == end {
+            last.start = rest.start;
+        } else if !rest.is_empty() {
+            self.write_to(&vec![0; (rest.end - rest.start) as usize], rest.start)?;
+        }
+        self.write_to(&vec![0; (last.end - last.start) as usize], last.start)?;
+        self.say_end(last.end)
     }
 
     /// Changes the length of the file, and what the superblock says about it. The file is never shorter than that.
-    fn set_end(&mut self, end: u64, len: u64) -> Result<()> {
-        let State { front, claim, path, .. } = &mut *self.state;
-        let is_longer = end > front.end;
-        let base = front.base;
-        let (bytes, at) = front.with_end(end);
-        let resize = || claim.disk.set_len(base + len).map_err(|error| Error::io(path, &error));
-        if is_longer {
-            resize()?;
+    fn set_end(&mut self, end: u64) -> Result<()> {
+        let len = self.state.front.base + end;
+        if end < self.state.front.end {
+            self.say_end(end)?;
         }
-        self.write_to(&bytes, at)?;
-        if !is_longer {
-            let State { claim, path, .. } = &*self.state;
-            claim.disk.set_len(base + len).map_err(|error| Error::io(path, &error))?;
+        let State { front, claim, path, .. } = &*self.state;
+        claim.disk.set_len(len).map_err(|error| Error::io(path, &error))?;
+        if end > front.end {
+            self.say_end(end)?;
         }
-        self.store.set_len(base + len);
+        self.store.set_len(len);
         Ok(())
+    }
+
+    /// Writes into the superblock where the file ends.
+    fn say_end(&mut self, end: u64) -> Result<()> {
+        let (bytes, at) = self.state.front.with_end(end);
+        self.write_to(&bytes, at)
     }
 
     /// Lets other programs read the file while it changes (SWMR), also those with the HDF5 library. They keep places of
@@ -370,7 +383,7 @@ impl Hand<'_> {
         self.state.rooms.trim();
         let end = self.state.rooms.end;
         if end != self.state.front.end {
-            self.set_end(end, end)?;
+            self.set_end(end)?;
             self.state.rooms.clean = end;
             self.store.forget();
         }

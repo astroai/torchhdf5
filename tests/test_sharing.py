@@ -1,5 +1,6 @@
 """Files that several programs have open at the same time."""
 
+import ctypes
 import json
 import os
 import pickle
@@ -16,6 +17,7 @@ import torchhdf5 as h5
 import torchhdf5.h5py as ours_h5py
 
 MODULES = {"h5py": h5py, "ours": ours_h5py}
+IS_WINE = sys.platform == "win32" and hasattr(ctypes.windll.ntdll, "wine_get_version")
 
 # Another program, which does what each line of its input says.
 OTHER = """
@@ -199,6 +201,7 @@ for number in range(1, 10**9):
 """
 
 
+@pytest.mark.skipif(IS_WINE, reason="Wine needs 0.3 ms to say which file is open, and each look asks that")
 def test_nobody_waits_for_new_rows(tmp_path):
     """On older systems and on the disks of a cluster, the times of a file do not show each write to it. Whoever trusts only
     them waits a hundred times longer for new rows than h5py."""
@@ -222,6 +225,28 @@ def test_nobody_waits_for_new_rows(tmp_path):
         finally:
             process.kill()
     assert counts["ours"] > counts["h5py"] / 10, counts
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="other systems do not say where a file has holes")
+@pytest.mark.parametrize("compression", [None, "lzf"])
+def test_no_holes_where_others_read(tmp_path, compression):
+    """Whoever writes to a part of a page in a hole waits for the server that has the file, and all who read it wait as
+    well."""
+    path, count = tmp_path / "file.h5", 0
+    with ours_h5py.File(path, "w", libver="latest") as file, open(path, "rb") as raw:
+        options = {"maxshape": (None, 7), "chunks": (100, 7), "dtype": "f8", "compression": compression}
+        rows = file.create_dataset("rows", (0, 7), **options)
+        images = file.create_dataset("images", (0, 60, 60), maxshape=(None, 60, 60), chunks=(1, 60, 60), dtype="f8")
+        file.swmr_mode = True
+        for _ in range(500):
+            count += 7
+            rows.resize((count, 7))
+            rows[-7:] = np.random.default_rng(count).random((7, 7))
+            if count % 5 == 0:
+                images.resize(len(images) + 1, axis=0)
+                images[-1] = count
+            file.flush()
+            assert os.lseek(raw.fileno(), 0, os.SEEK_HOLE) == os.fstat(raw.fileno()).st_size
 
 
 @pytest.mark.parametrize("writer", MODULES)

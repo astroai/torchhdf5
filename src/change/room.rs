@@ -70,6 +70,11 @@ impl Rooms {
         self.small = start + bytes..piece.end;
     }
 
+    /// What is left of the last piece for small structures.
+    pub fn rest(&self) -> Range<u64> {
+        self.small.clone()
+    }
+
     fn take_free(&mut self, bytes: u64, unit: u64) -> Option<u64> {
         let near = self.by_len.range((bytes, 0)..).take(TRIES);
         let mut fits =

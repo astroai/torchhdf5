@@ -7,7 +7,7 @@ use std::ops::{Deref, Range};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bolide_base::lock::{self, Lock, Locked};
 use bolide_base::slow::{Timed, Together, is_slow, is_very_slow};
@@ -41,6 +41,8 @@ const BEFORE: u64 = 256 << 10;
 const FOLLOWED: u32 = 3;
 const MOST_FOLLOWED: u32 = 9;
 const LONG_LOOK: Duration = Duration::from_millis(20);
+/// After this time, a look finds out again whether nobody writes to such a file any more.
+const LONGEST_REST: Duration = Duration::from_secs(1);
 /// So many bytes of blocks, and as many of structures, stay in memory.
 const KEPT: u64 = 64 << 20;
 /// No more bytes than this are asked for before somebody needs them.
@@ -388,6 +390,8 @@ pub struct Store {
     unchecked: AtomicU64,
     /// How likely it is that a program that lets others read the file writes over old numbers.
     rewrites: AtomicU32,
+    /// When somebody has asked last whether a write to the file is under way, and how long the answer took.
+    waited: Lock<Option<(Instant, Duration)>>,
     structures: Lock<Structures>,
     /// The parts of `REMOTE_BLOCK` bytes that came along with others. A question takes time even if the bytes are there.
     asked: Lock<Set<u64>>,
@@ -426,6 +430,7 @@ impl Store {
             careful: AtomicUsize::new(0),
             unchecked: AtomicU64::new(0),
             rewrites: AtomicU32::new(0),
+            waited: Lock::default(),
             structures: Lock::default(),
             asked: Lock::default(),
             changes_of_ours: None,
@@ -645,7 +650,7 @@ impl Store {
             return true;
         }
         // Whoever reads next should not see half of what somebody writes now.
-        *seen = version_at_rest(&disk).filter(|_| self.is_told);
+        *seen = if self.may_wait() { self.wait_for_rest(&disk) } else { None };
         self.measure(&disk, &seen);
         // Whoever read something before the first of these does not keep it, and whoever got something out of memory
         // before the second one reads it again.
@@ -657,6 +662,22 @@ impl Store {
         drop(seen);
         drop((blocks, structures, chunks));
         false
+    }
+
+    /// Its version once no write is under way, see [`version_at_rest`].
+    fn wait_for_rest(&self, disk: &fs::File) -> Option<Version> {
+        let start = Instant::now();
+        let version = version_at_rest(disk);
+        *self.waited.lock() = Some((Instant::now(), start.elapsed()));
+        version.filter(|_| self.is_told)
+    }
+
+    /// Whether a look should wait for the end of a write. If a program lets others read the file, a look can do without,
+    /// see [`follow`](Self::follow). Such a program may write all the time, and a server needs half a millisecond to say
+    /// whether somebody has locked the file. So only a tenth of the time goes into that.
+    fn may_wait(&self) -> bool {
+        !self.is_shared.load(SeqCst)
+            || self.waited.lock().is_none_or(|(end, took)| end.elapsed() >= (9 * took).min(LONGEST_REST))
     }
 
     /// Finds out how long the file is now. Another program can have made it longer or shorter. Only one thread at a time does
@@ -977,9 +998,13 @@ impl Store {
 
     /// We have written to these places of the file, so what was read of them before is out of date.
     pub fn wrote(&self, range: Range<u64>) {
-        self.size.fetch_max(range.end, SeqCst);
+        let old = self.size.fetch_max(range.end, SeqCst);
         let (first, end) = (range.start / BLOCK, range.end.div_ceil(BLOCK));
         let mut blocks = self.here.blocks.lock();
+        if range.end > old {
+            // The block in which the file ended was a short one.
+            blocks.map.remove(&(old / BLOCK));
+        }
         if end - first > blocks.map.len() as u64 {
             blocks.map.retain(|number, _| !(first..end).contains(number));
         } else {
@@ -1144,7 +1169,7 @@ impl Store {
         all: &[Arc<Again>],
         work: &mut impl FnMut() -> Result<T>,
     ) -> Option<(Result<T>, Vec<Option<u64>>)> {
-        // This waits for writes that are under way.
+        // This may wait for writes that are under way.
         stores.iter().for_each(|store| _ = store.is_unchanged());
         let before: Vec<_> = stores.iter().map(|store| (store.version(), *store.seen.lock())).collect();
         let eyes = stores.iter().zip(all).map(|(store, again)| (store.name(), Eye::Again(again.clone())));
@@ -1588,6 +1613,27 @@ mod tests {
             }
             store.size.store(whole, SeqCst);
         }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Whoever follows a file spends little time on the question whether somebody writes to it at this moment.
+    #[test]
+    fn a_look_does_not_wait_each_time() {
+        let path = std::env::temp_dir().join(format!("torchhdf5-store-waits-{}.h5", std::process::id()));
+        Writer::create(&path, true, None).unwrap().finish().unwrap();
+        let file = File::open(&path, Options::default()).unwrap();
+        let store = &file.store;
+        let waited = |took, ago| {
+            *store.waited.lock() = Instant::now().checked_sub(Duration::from_millis(ago)).map(|end| (end, took));
+            store.may_wait()
+        };
+        let (short, long) = (Duration::from_millis(100), Duration::from_secs(10));
+        assert!(waited(short, 0), "nobody else reads this file meanwhile, so it soon comes to an end");
+        store.is_shared.store(true, SeqCst);
+        assert!(!waited(short, 0) && waited(short, 1000));
+        assert!(!waited(long, 0) && waited(long, 1100), "the program may have gone meanwhile");
+        *store.waited.lock() = None;
+        assert!(store.may_wait());
         std::fs::remove_file(&path).unwrap();
     }
 }
