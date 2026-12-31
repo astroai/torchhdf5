@@ -151,13 +151,13 @@ mod tests {
     fn an_error_is_sure_if_it_comes_again_and_again() {
         let error = |text: &str| Error::File(text.into());
         let mut effort = Effort::new();
-        // Nobody needs less time than this for so many looks.
-        let mut tries = 0;
+        // Where a pause takes longer than asked for, the last of so many looks is enough.
+        let mut tries = 1;
         while !effort.is_sure_of(&error("one")) {
             tries += 1;
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(tries >= 12, "{tries}");
+        assert!(tries >= OFTEN.0, "{tries}");
         assert!(
             effort.is_sure_of(&error("one")) && !effort.is_sure_of(&error("two")) && !effort.is_sure_of(&error("one"))
         );

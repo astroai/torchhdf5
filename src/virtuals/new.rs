@@ -29,7 +29,6 @@ pub enum SourceFile {
 impl SourceFile {
     /// Its name in a virtual dataset of the file `path`.
     fn name(&self, path: Option<&Path>) -> Result<String> {
-        let real = |path: &Path| path.canonicalize().or_else(|_| std::path::absolute(path)).ok();
         let folder = path.and_then(|path| Some(real(path.parent()?).unwrap_or_default()));
         // The file itself may not be there yet.
         let own = path.and_then(|path| Some(folder.as_ref()?.join(path.file_name()?)));
@@ -47,7 +46,7 @@ impl SourceFile {
                 Ok(inside) => {
                     inside.iter().map(|part| part.to_str()).collect::<Option<Vec<_>>>().map(|parts| parts.join("/"))
                 }
-                Err(_) => other.to_str().map(usual),
+                Err(_) => other.to_str().map(String::from),
             },
             (SourceFile::Known(path), ..) => path.to_str().map(String::from),
         };
@@ -68,6 +67,19 @@ impl SourceFile {
             SourceFile::Known(_) => part(name),
         }
     }
+}
+
+/// The path without links, as far as it is there already.
+fn real(path: &Path) -> Option<PathBuf> {
+    let path = std::path::absolute(path).ok()?;
+    for folder in path.ancestors() {
+        if let Ok(there) = folder.canonicalize() {
+            let there = there.to_str().map(|there| usual(there).into()).unwrap_or(there);
+            let rest = path.strip_prefix(folder).ok().filter(|rest| !rest.as_os_str().is_empty());
+            return Some(rest.map_or(there.clone(), |rest| there.join(rest)));
+        }
+    }
+    Some(path)
 }
 
 /// A path of Windows as most programs know it. The system itself begins it with `\\?\`.
@@ -442,6 +454,11 @@ mod tests {
         assert_eq!([r"\\?\D:\a.h5", r"\\?\UNC\b\a.h5", "/a"].map(usual), [r"D:\a.h5", r"\\b\a.h5", "/a"]);
         assert_eq!(name(SourceFile::Known("/a/b/c.h5".into()), "/a/b/c.h5"), ".");
         assert_eq!(name(SourceFile::Named("c.h5".into()), "/a/b/c.h5"), ".");
+        // Here, a part of the path is there. On some systems it is behind a link, or gets another beginning.
+        let there = std::env::temp_dir();
+        let own = there.join("x.h5");
+        let new = SourceFile::Known(there.join("no such folder").join("c.h5"));
+        assert_eq!(name(new, own.to_str().unwrap()), "no such folder/c.h5");
         assert_eq!(name(SourceFile::Named("other/c.h5".into()), "/a/b/c.h5"), "other/c.h5");
         assert_eq!(name(SourceFile::Named("5%/%b%%b.h5".into()), "/a/b/c.h5"), "5%%/%b%%b.h5");
     }
