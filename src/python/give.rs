@@ -9,6 +9,7 @@ use pyo3::types::{PyBytes, PyDict, PyList, PySlice, PyString};
 
 use super::Reference;
 use super::goal::Delivery;
+use crate::error::has_room_for;
 use crate::values::{Part, Pointer, Values};
 
 /// Below this, asking costs more than a second thread is worth.
@@ -221,7 +222,7 @@ fn shaped<'py>(
     }
     // Python has no error for a list or text that finds no memory, but stops the program. A damaged file can ask for that.
     let count = shape.iter().fold(1, |all: usize, axis| all.saturating_mul(*axis));
-    if count > 1 << 20 && Vec::<[usize; 8]>::new().try_reserve_exact(count).is_err() {
+    if count > 1 << 20 && !has_room_for::<[usize; 8]>(count) {
         return Err(PyMemoryError::new_err(format!("there is no room for a list of {count} things")));
     }
     build(py, &mut things, shape)

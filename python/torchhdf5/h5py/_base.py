@@ -6,6 +6,7 @@ from collections.abc import ItemsView, KeysView, ValuesView
 
 import numpy as np
 
+from .. import _native
 from ._objects import ObjectInFile
 from ._types import Kind, check_string_dtype, check_vlen_dtype, is_list, opaque_dtype, string_dtype
 
@@ -259,6 +260,21 @@ def array_of_lists(data, dtype, base):
     for i, one in enumerate(data):
         array[i] = np.asarray(one, dtype=base)
     return array
+
+
+def type_for(dtype):
+    """What somebody wants as the type of something new: the type with a name in a file, or None, its kind, or None if it has
+    to come from the dtype, and the dtype.
+    """
+    if isinstance(dtype, Kind):
+        return None, dtype, dtype.dtype
+    low = dtype.id if isinstance(dtype, HLObject) else dtype
+    message = getattr(low, "_message", None)
+    if message is None:
+        return None, None, dtype
+    kind = Kind.of_message(bytes(message))
+    named = None if low._owner is None else low._owner._it
+    return named if isinstance(named, _native.Datatype) else None, kind, kind.dtype
 
 
 def kind_and_array(data, dtype):

@@ -100,7 +100,7 @@ impl New {
             }
             _ => {
                 let len = count * datatype.size as u64;
-                let address = if data.is_some() && len > 0 { out.aligned(len, unit(len)) } else { NOWHERE };
+                let address = if data.is_some() && len > 0 { out.for_numbers(len, unit(len)) } else { NOWHERE };
                 if address != NOWHERE {
                     out.write_long(&bytes, address, threads)?;
                 }

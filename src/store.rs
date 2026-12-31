@@ -568,6 +568,11 @@ impl Store {
         self.head().1.extension
     }
 
+    /// Where an old file says how its parts belong together.
+    pub fn address_of_parts(&self) -> Option<u64> {
+        self.head().1.parts
+    }
+
     /// How the file says that its parts belong together, if it has several.
     fn find_parts(&self) -> Result<Option<parts::Kind>> {
         /// No driver has so much to say.
@@ -1039,7 +1044,7 @@ impl Store {
 
     /// Calls `work` with what changes the file. Nobody else looks at it meanwhile.
     pub fn change<T>(&self, work: impl FnOnce(&mut Hand<'_>) -> Result<T>) -> Result<T> {
-        self.change_all(|changes| work(&mut changes.hand(self)?))
+        self.change_all(|changes| work(&mut changes.begin(self)?))
     }
 
     /// The same, also if the file is closed.
@@ -1106,6 +1111,12 @@ impl Store {
         let old = self.size.swap(len, SeqCst);
         // The block in which the file ended was a short one.
         self.here.blocks.lock().map.retain(|number, _| (number + 1) * BLOCK <= old.min(len));
+    }
+
+    /// The same for a file in parts of which another one than the last has a new length.
+    pub fn set_len_of_parts(&self, len: u64) {
+        self.size.store(len, SeqCst);
+        self.here.blocks.lock().map.clear();
     }
 
     /// We have changed the structures of the file.

@@ -54,7 +54,7 @@ pub use bolide_base::array::Shared;
 pub use bolide_base::{Array, DType, Error, Result, Source};
 /// Files on servers. Whoever can get their bytes is a [`far::Store`].
 pub use bolide_far as far;
-pub use change::{Copying, NewFile, Order};
+pub use change::{Copying, Habit, NewFile, Order, Rule, Strategy};
 pub use columns::{Column, Item};
 pub use dataset::{About, Ask, Dataset, whole};
 pub use datatype::{Class, Datatype};

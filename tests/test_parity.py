@@ -11,7 +11,7 @@ import pytest
 import torchhdf5 as h5
 from compare import compare
 from files import VERSIONS, WRITERS, write
-from real import paths
+from real import packed, paths, unpacked
 
 
 @pytest.mark.parametrize("version", VERSIONS)
@@ -29,7 +29,6 @@ def test_real_files(path):
 KNOWN = {
     "h5ex_d_bitgroom.h5": "h5py has no such filter",
     "h5ex_d_granularbr.h5": "h5py has no such filter",
-    "filter_fail.h5": "a filter that nobody has",
     "tcomplex_be.h5": "h5py does not turn around the bytes of numbers in lists",
     "tbfloat16.h5": "NumPy has no bfloat16",
     "tbfloat16_be.h5": "NumPy has no bfloat16",
@@ -71,6 +70,34 @@ def hdf_group():
 def test_files_of_the_hdf_group(path, monkeypatch):
     monkeypatch.chdir(path.parent)
     assert bool(compare(path.name)) == (path.name in KNOWN)
+
+
+# The same for the files with which other programs are tested.
+KNOWN_ARCHIVES = {
+    "gdalautotest": {},
+    "tables": {
+        "external_storage.h5": "a virtual dataset of a file that is not there, for which h5py gives zeros",
+        "float.h5": "floats of 128 bits",
+        "oddsize_int_table.h5": "h5py has no whole numbers of five bytes",
+        "smpl_f64vax.h5": "h5py has no floats of a VAX",
+        **dict.fromkeys(["time-table-vlarray-1_x.h5", "times-nested-be.h5"], "h5py does not know the type of times"),
+        **dict.fromkeys(["vlen_layouts.h5", "vlunicode_endian.h5"], "h5py does not turn around numbers in lists"),
+        "wide_enum_leaf.h5": "names of whole numbers of 16 bytes",
+    },
+    "pyfive": {"attr_datatypes.hdf5": "h5py does not turn around the bytes of numbers in lists"},
+    **dict.fromkeys(["yt-EAGLE", "yt-athenapk", "yt-c5", "yt-cm1", "yt-GDF"], {}),
+    "yt-ActiveParticle": {"DD0046.hierarchy.hdf5": "h5py looks for linked files in another folder"},
+}
+
+
+@pytest.mark.filterwarnings("ignore:invalid value encountered")
+@pytest.mark.parametrize("name", KNOWN_ARCHIVES)
+def test_files_with_which_others_test(tmp_path, name):
+    if packed(name) is None:
+        pytest.skip("needs the archive, see tests/real.py")
+    files = list(unpacked(name, tmp_path))
+    assert files
+    assert {path.name for path in files if compare(path)} == set(KNOWN_ARCHIVES[name])
 
 
 def test_the_comparison_finds_differences(tmp_path):

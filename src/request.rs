@@ -67,6 +67,16 @@ impl Axis {
         }
     }
 
+    /// It does not touch more chunks of this length than that.
+    pub(crate) fn most_chunks(&self, chunk: u64) -> u64 {
+        match self {
+            Axis::Range { step, count, .. } => {
+                (*count as u64).min((*count as u64).saturating_mul(*step).div_ceil(chunk).saturating_add(1))
+            }
+            Axis::List(list) => list.len() as u64,
+        }
+    }
+
     /// The chunks of this length that it touches, and which of its elements are in each of them.
     pub(crate) fn split(&self, chunk: u64) -> (Vec<u64>, Vec<Range<usize>>) {
         let (mut cells, mut parts) = (vec![], vec![]);

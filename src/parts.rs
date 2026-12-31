@@ -30,9 +30,26 @@ pub const LEAST: u64 = 8 << 10;
 pub enum Kind {
     /// Each has so many bytes, except for the last one.
     Family(u64),
-    /// The first address in each of them, and how its name ends.
-    Split(Vec<(u64, String)>),
+    /// Structures and numbers are in different ones.
+    Split(Split),
 }
+
+/// How the parts of a split file belong together.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Split {
+    /// The first address in each part, and its name, where `%s` stands for that of the whole.
+    pub parts: Vec<(u64, String)>,
+    /// Whether all structures are in the first part and all numbers in a second one, as with the driver `split` of h5py.
+    is_usual: bool,
+}
+
+/// Which kinds of structures the usual split file has in which part, by the number of the first kind there. The third and
+/// the fourth are elements of datasets and what comes from their lists.
+const USUAL: [u8; 6] = [1, 1, 3, 3, 1, 1];
+/// The first address of the second part, which is half of all.
+const HALF: u64 = u64::MAX / 2;
+/// Where the message about a split file says how long its two parts are.
+pub const ENDS: [usize; 2] = [16, 32];
 
 impl Kind {
     /// `name` says which driver of the library has made the file, and `body` is what that one has written.
@@ -49,7 +66,7 @@ impl Kind {
             },
             b"NCSAmult" => {
                 /// So many kinds of structures can have a part of their own.
-                const KINDS: u8 = 6;
+                const KINDS: u8 = USUAL.len() as u8;
                 let Some(map) = body.get(..usize::from(KINDS)) else {
                     return damaged("what says how a file is split ends too early");
                 };
@@ -74,11 +91,12 @@ impl Kind {
                     names += (name.len() + 1).next_multiple_of(8);
                     parts.push((number(8 + 16 * i)?, name.to_string()));
                 }
+                let is_usual = *map == USUAL && (parts[0].0, parts[1].0) == (0, HALF);
                 parts.sort_by_key(|part| part.0);
                 if parts[0].0 != 0 || parts.windows(2).any(|two| two[0].0 == two[1].0) {
                     return damaged("the parts of the file are not at different places");
                 }
-                Ok(Kind::Split(parts))
+                Ok(Kind::Split(Split { parts, is_usual }))
             }
             _ => unsupported(format!(
                 "a file that the driver {} of the HDF5 library has made",
@@ -90,6 +108,16 @@ impl Kind {
     /// The message about a family in the superblock of a new file.
     pub fn message_of_family(size: u64) -> Vec<u8> {
         Pen(vec![0]).put(b"NCSAfami").u16(8).u64(size).0
+    }
+
+    /// The same about a new split file whose first part has so many bytes, and whose second one has none. The names have
+    /// `%s` in the place of that of the whole.
+    pub fn message_of_split(names: &[String; 2], len: u64) -> Vec<u8> {
+        let mut body = Pen(USUAL.to_vec()).u16(0).all(&[0, len, HALF, 0]);
+        for name in names {
+            body = body.put(name.as_bytes()).put(&vec![0; 8 - name.len() % 8]);
+        }
+        Pen(vec![0]).put(b"NCSAmult").u16(body.0.len() as u16).put(&body.0).0
     }
 }
 
@@ -178,6 +206,35 @@ pub fn clear(path: &Path, replace: bool) -> Result<()> {
     Ok(())
 }
 
+/// How the name of a part ends. A file from somebody else must not lead to any file that it likes.
+fn end_of(name: &str) -> Result<&str> {
+    match name.strip_prefix("%s") {
+        Some(end) if !end.is_empty() && !end.contains(['/', '\\', '%', ':', '\0']) => Ok(end),
+        _ => unsupported(format!("this file is in several parts, and one of them has the name {name:?}")),
+    }
+}
+
+/// The path of the second part of a split file whose first part has this one.
+pub fn second_part(path: &Path, names: &[String; 2]) -> Result<PathBuf> {
+    let [first, second] = [end_of(&names[0])?, end_of(&names[1])?];
+    if first == second {
+        return Err(Error::Argument("both parts of the file have the same name".into()));
+    }
+    Ok(format!("{}{second}", without(path, first)?).into())
+}
+
+/// The path of the whole, from that of the part with this end.
+fn without<'a>(path: &'a Path, end: &str) -> Result<&'a str> {
+    path.to_str().and_then(|path| path.strip_suffix(end)).map_or_else(
+        || {
+            unsupported(format!(
+                "the numbers of this file are in another one. To find that, the name of this one has to end in {end}"
+            ))
+        },
+        Ok,
+    )
+}
+
 /// One of the files.
 #[derive(Clone)]
 struct Part {
@@ -208,6 +265,8 @@ pub struct Many {
     turn: Lock<()>,
     /// For a family, the name and the size of its parts.
     family: Option<(Pattern, u64)>,
+    /// Whether it is a split file that can change.
+    is_usual: bool,
 }
 
 /// How to open another part. The answer has the file, and what reads it.
@@ -225,12 +284,12 @@ impl Many {
     ) -> Result<Many> {
         match kind {
             Kind::Family(size) => Self::family(*size, path, first, others, open),
-            Kind::Split(parts) => Self::split(parts, path, first, others, open),
+            Kind::Split(split) => Self::split(split, path, first, others, open),
         }
     }
 
-    fn new(parts: Vec<Part>, family: Option<(Pattern, u64)>) -> Many {
-        Many { parts: Latest::new(Arc::new(parts)), turn: Lock::new(()), family }
+    fn new(parts: Vec<Part>, family: Option<(Pattern, u64)>, is_usual: bool) -> Many {
+        Many { parts: Latest::new(Arc::new(parts)), turn: Lock::new(()), family, is_usual }
     }
 
     fn family(
@@ -267,39 +326,22 @@ impl Many {
                 Err(error) => return Err(error),
             }
         }
-        Ok(Self::new(parts, Some((pattern, size))))
+        Ok(Self::new(parts, Some((pattern, size)), false))
     }
 
     fn split(
-        kinds: &[(u64, String)],
+        kind: &Split,
         path: &Path,
         first: (Arc<fs::File>, Arc<dyn Source>),
         others: Others,
         open: Open<'_>,
     ) -> Result<Many> {
         check(others)?;
-        let mut ends = vec![];
-        for (_, name) in kinds {
-            // A file from somebody else must not lead to any file that it likes.
-            match name.strip_prefix("%s") {
-                Some(end) if !end.is_empty() && !end.contains(['/', '\\', '%', ':']) => ends.push(end),
-                _ => {
-                    return unsupported(format!(
-                        "this file is in several parts, and one of them has the name {name:?}"
-                    ));
-                }
-            }
-        }
-        let whole = path.to_str().and_then(|path| path.strip_suffix(ends[0]));
-        let Some(whole) = whole else {
-            return unsupported(format!(
-                "the numbers of this file are in another one. To find that, the name of this one has to end in {}",
-                ends[0]
-            ));
-        };
-        let stops = kinds.iter().skip(1).map(|kind| kind.0).chain([u64::MAX]);
+        let ends = kind.parts.iter().map(|(_, name)| end_of(name)).collect::<Result<Vec<_>>>()?;
+        let whole = without(path, ends[0])?;
+        let stops = kind.parts.iter().skip(1).map(|part| part.0).chain([u64::MAX]);
         let (mut parts, mut first) = (vec![], Some(first));
-        for ((&(start, _), stop), end) in kinds.iter().zip(stops).zip(ends) {
+        for ((&(start, _), stop), end) in kind.parts.iter().zip(stops).zip(ends) {
             let path = PathBuf::from(format!("{whole}{end}"));
             let (file, source) = match first.take() {
                 Some(first) => first,
@@ -307,7 +349,7 @@ impl Many {
             };
             parts.push(Part { start, room: stop - start, path, file, source });
         }
-        Ok(Self::new(parts, None))
+        Ok(Self::new(parts, None, kind.is_usual))
     }
 
     /// The files, the first part first.
@@ -320,11 +362,19 @@ impl Many {
         self.family.as_ref().map(|family| family.1)
     }
 
+    /// Where the first byte of the second part is and how long both are, if this is a split file.
+    pub fn halves(&self) -> Option<(u64, [u64; 2])> {
+        let parts = self.parts.get();
+        let [first, second] = &parts[..] else { return None };
+        self.is_usual.then(|| (second.start, [first.len(), second.len()]))
+    }
+
     /// Whether somebody can change the file.
     pub fn check_changes(&self) -> Result<()> {
         match self.size_of_part() {
+            None if self.is_usual => Ok(()),
             None => unsupported(
-                "a file whose numbers are in another one can be read, but not be changed yet. Copies of its objects in a \
+                "a file whose structures are in several parts can be read, but not be changed. Copies of its objects in a \
                  new file can",
             ),
             Some(size) if size < LEAST => {
@@ -340,7 +390,9 @@ impl Many {
         if range.is_empty() {
             return Ok(());
         }
-        self.reach(range.end)?;
+        if self.family.is_some() {
+            self.reach(range.end)?;
+        }
         for part in self.parts.get().iter() {
             let share = part.share(&range);
             if !share.is_empty() {
@@ -379,8 +431,14 @@ impl Many {
         Ok(())
     }
 
-    /// Makes the whole as long as this. Parts without a byte go away, except for the first one.
+    /// Makes the whole as long as this. Parts without a byte go away, except for the first one. In a split file, only the
+    /// part changes that has this place.
     pub fn set_len(&self, len: u64) -> io::Result<()> {
+        if self.family.is_none() {
+            let parts = self.parts.get();
+            let part = parts.iter().rev().find(|part| part.start <= len);
+            return part.map_or(Ok(()), |part| part.file.set_len(len - part.start));
+        }
         self.reach(len)?;
         let _turn = self.turn.lock();
         let mut parts = Vec::clone(&self.parts.get());
@@ -488,11 +546,15 @@ mod tests {
         }
         body.extend(b"%s-m.h5\0%s-numbers.h5\0\0\0");
         let parts = vec![(0, "%s-m.h5".to_string()), (i64::MAX as u64, "%s-numbers.h5".to_string())];
-        assert_eq!(Kind::parse(b"NCSAmult", &body).unwrap(), Kind::Split(parts));
+        let kind = Kind::parse(b"NCSAmult", &body).unwrap();
+        assert_eq!(kind, Kind::Split(Split { parts: parts.clone(), is_usual: false }));
         for len in 0..body.len() - 3 {
             assert!(Kind::parse(b"NCSAmult", &body[..len]).is_err(), "{len}");
         }
         body[0] = 7;
         assert!(Kind::parse(b"NCSAmult", &body).is_err());
+        let ours = Kind::message_of_split(&[parts[0].1.clone(), parts[1].1.clone()], 2048);
+        assert_eq!(Kind::parse(&ours[1..9], &ours[11..]).unwrap(), Kind::Split(Split { parts, is_usual: true }));
+        assert_eq!((ours[9] as usize, ours.len() % 8), (ours.len() - 11, 3));
     }
 }

@@ -44,12 +44,15 @@ first, and `virtual_prefix` one for the files of virtual datasets.
 
 It is an error to read a file that another program has open to write, because what is in it may be incomplete. With
 `while_written` it can be read. h5py calls this `swmr`, which works as well. `locking=False` does not ask whether anybody
-has the file open. With `libver="latest"`, others can read a new file while it changes, see `share`. Other choices of h5py,
-such as `rdcc_nbytes`, change nothing here.
+has the file open. With `libver="latest"`, others can read a new file while it changes, see `share`.
+
+`fs_strategy`, `fs_persist`, `fs_threshold` and `fs_page_size` say how a new file uses its room, as in h5py, and
+`alignment_threshold`, `alignment_interval` and `meta_block_size` where new things go. Other choices of h5py, such as
+`rdcc_nbytes`, change nothing here.
 
 A file can be in several parts of `memb_size` bytes. Then `source` has a place for their numbers, such as
-"data-%05d.h5". One whose numbers are in a file of their own (`driver="split"` in h5py) can be read, and `source` is the
-path of the part with the structures.
+"data-%05d.h5". With `driver="split"`, the numbers are in a file of their own: "data" is then in "data-m.h5" and "data-r.h5".
+`meta_ext` and `raw_ext` change these ends. To read both, the path of the first one is enough.
 
 - **`filename: str | None`**  
   The path, or None if the file is only in memory.
@@ -93,7 +96,7 @@ A group of datasets and of other groups. It is used like a dict.
 - **`links() -> dict[str, str | tuple[str, str]]`**  
   Where the links that lead elsewhere lead: a path for each of their names, or a file and a path in it.
 - **`walk(*, all_names: bool=False) -> list[tuple[str, Group | Dataset | Datatype]]`**  
-  The paths of all groups and datasets below this one, each with its object, and those closer to it first. Links to other places are not followed. An object with several names comes once, or with `all_names` once for each name of a dataset.
+  The paths of all groups and datasets below this one, each with its object: a group before what is in it, and otherwise by name, as for `visititems`. Links to other places are not followed. An object with several names comes with the first of them. With `all_names`, a dataset also comes with the others.
 - **`load(paths: Sequence[str] | None=None, *, out: dict[str, Any] | None=None, threads: int | None=None) -> dict[str, Any]`**  
   Everything that `walk` finds, in memory: a dict for each group, with what `dataset[...]` is for each dataset. Many small datasets are read at the same time. A dataset with several names is the same tensor under each of them.
 - **`create_group(name: str, track_order: bool | None=None) -> Group`**  
@@ -126,7 +129,8 @@ A group of datasets and of other groups. It is used like a dict.
 Numbers, texts or lists in a file. Nothing is read before somebody asks for it: `dataset[0:10]` reads a tensor.
 
 An index has numbers, slices, an ellipsis and one list of numbers in any order, or a tensor of them, or one of bool.
-If the elements have several parts, the tensors come as a dict, and a name in the index reads only that part.
+If the elements have several parts, the tensors come as a dict, and a name in the index reads only that part. A list of
+names reads these parts as a dict, even if it has only one name.
 
 - **`name: str | None`**  
   The path of the dataset, or None if no name leads to it.
@@ -154,6 +158,8 @@ If the elements have several parts, the tensors come as a dict, and a name in th
   How many rows it has of each dataset, if `join` has made it of several. Otherwise it is None.
 - **`filters: list[tuple[str, list[int]]]`**  
   The filters of the chunks, each with its parameters.
+- **`filter_ids: list[int]`**  
+  The numbers of the filters, as the HDF Group gives them out.
 - **`compression: str | None`**  
   The name of the filter that makes the chunks smaller, such as "gzip", or None.
 - **`compression_opts: int | tuple[int, ...] | None`**  

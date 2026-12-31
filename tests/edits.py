@@ -5,7 +5,8 @@ As a program:
     python tests/edits.py kill FIRST COUNT STEPS       a program ends in the middle of a change, at each of its writes
     python tests/edits.py damage FIRST COUNT STEPS     torchhdf5 changes damaged copies of a file
 
-FIRST is the number of the first file, and each file gets STEPS changes. The second one needs a C compiler and Linux.
+FIRST is the number of the first file, and each file gets STEPS changes. The second one needs a C compiler and Linux. The
+first two are there for files with their numbers in another one too, as `compare-split` and `kill-split`.
 """
 
 import ctypes
@@ -39,6 +40,10 @@ OPTIONS = [
 if "szip" in h5py.filters.encode:
     OPTIONS += [{"compression": "szip"}, {"compression": "szip", "compression_opts": ("ec", 4), "fletcher32": True}]
 TABLE = np.dtype([("time", "f8"), ("place", "f4", (3,)), ("count", "i4")])
+# How files can use their room. With lists of what is free in pages, the HDF5 library itself sometimes hangs in `close`, so
+# only `test_room.py` has such files.
+ROOMS = [{"fs_strategy": name, "fs_persist": keep} for name in ("fsm", "aggregate", "none") for keep in (0, 1)]
+ROOMS += [{"fs_strategy": "page", "fs_page_size": size} for size in (512, 2048, 4096, 5000, 1 << 16)]
 LETTERS = "abcdefghijklmnopqrstuvwxyz"
 
 
@@ -468,6 +473,10 @@ class Edits:
         dice = self.dice
         block = dice.choice([0, 0, 0, 512, 4096])
         options = {"libver": dice.choice(VERSIONS), "track_order": dice.random() < 0.3, "userblock_size": block}
+        if dice.random() < 0.4 and "v108" not in str(options["libver"]):
+            options |= {**dice.choice(ROOMS), "fs_threshold": dice.choice([1, 1, 100])}
+            if block % options.get("fs_page_size", 512):
+                options["userblock_size"] = block = 0
         many = dice.random()
         settings = settings_of_c(dice) if dice.random() < 0.5 else nullcontext({})
         with settings as settings, h5py.File(path, "w", **options) as file:
@@ -503,20 +512,21 @@ def make(change, file):
 
 def same_edits(seed, steps, folder, start=None, part=None):
     """h5py changes one file, and torchhdf5 another one. Then h5py goes on with both. `start` is a file that they copy. With
-    `part`, both files are in parts of so many bytes."""
+    `part`, both files are in parts of so many bytes, or have their numbers in another file if it is "split"."""
     edits = Edits(seed)
     dice = edits.dice
-    number = "-%d" if part else ""
+    is_family = part and part != "split"
+    number = "-%d" if is_family else ""
     theirs, ours = (Path(folder) / f"{seed}_{name}{number}.h5" for name in ("theirs", "ours"))
-    how = {"driver": "family", "memb_size": part} if part else {}
+    how = {"driver": "family", "memb_size": part} if is_family else {"driver": "split"} if part else {}
     mode = "w"
     if part:
-        edits.log.append(f"parts of {part} bytes")
+        edits.log.append(f"parts of {part} bytes" if is_family else "a split file")
         if dice.random() < 0.6:
             with h5py.File(theirs, "w", libver=dice.choice(VERSIONS), **how) as file:
                 for _ in range(10):
                     make(edits.next(file)[1], file)
-            for path in Path(folder).glob(f"{seed}_theirs-*.h5"):
+            for path in Path(folder).glob(f"{seed}_theirs*.h5"):
                 shutil.copy(path, str(path).replace("theirs", "ours"))
             mode = "r+"
     elif start:
@@ -553,7 +563,7 @@ def same_edits(seed, steps, folder, start=None, part=None):
             raise Fault from error
         with h5py.File(ours, **how) as file:
             compare(right, contents(file))
-        if part:
+        if is_family:
             sizes = [os.path.getsize(str(ours) % i) for i in range(len(list(Path(folder).glob(f"{seed}_ours-*.h5"))))]
             while not sizes[-1]:
                 sizes.pop()  # h5py leaves empty ones
@@ -645,44 +655,56 @@ def in_a_child(work, stop):
     return os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), int(writes or 0)
 
 
-def killed_edits(seed, steps, folder):
+def killed_edits(seed, steps, folder, part=None):
     """Kills programs that change a file. Then h5py has to find everything, as it was before the change or after it, and
-    the next program has to be able to go on. The answer is how many there were."""
+    the next program has to be able to go on. The answer is how many there were. With `part`, the numbers are in another
+    file."""
     edits = Edits(seed)
     dice = edits.dice
     start, end, killed = (Path(folder) / f"{seed}_{name}.h5" for name in ("start", "end", "killed"))
-    edits.start(start)
+    how = {"driver": "split"} if part else {}
+    if part:
+        with h5py.File(start, "w", libver=dice.choice(VERSIONS), **how) as file:
+            for _ in range(10):
+                make(edits.next(file)[1], file)
+    else:
+        edits.start(start)
+
+    def copy(path, other):
+        for end in ("-m.h5", "-r.h5") if part else ("",):
+            shutil.copy(f"{path}{end}", f"{other}{end}")
+
     count = 0
     for _ in range(steps):
-        with h5py.File(start) as file:
+        with h5py.File(start, **how) as file:
             before = contents(file)
             step, change = edits.next(file)
 
         def work(path, change=change):
-            with h5.File(path, "r+", threads=1) as file:
+            with h5.File(path, "r+", threads=1, **how) as file:
                 change(file)
 
-        shutil.copy(start, end)
+        copy(start, end)
         code, writes = in_a_child(lambda _: work(end), -1)
         if code == 2:
             continue
-        with h5py.File(end) as file:
+        with h5py.File(end, **how) as file:
             after = contents(file)
         for stop in sorted(dice.sample(range(writes), min(writes, 60))):
-            shutil.copy(start, killed)
+            copy(start, killed)
             code, _ = in_a_child(lambda _: work(killed), stop)
             try:
                 if code != 9:
                     raise Different(f"it ended with {code}")
-                with h5py.File(killed) as file:
+                with h5py.File(killed, **how) as file:
                     now = contents(file)
                 for path in set(before) | set(after) | set(now):
                     if not is_known(now.get(path), before.get(path), after.get(path)):
                         raise Different(f"{path} is neither old nor new")
-                with h5.File(killed, "r+") as file:
+                with h5.File(killed, "r+", **how) as file:
                     file["the next one"] = np.arange(3000)
                     file["the next one"].attrs["a"] = "b"
-                with h5py.File(killed) as file:
+                with h5py.File(killed, **how) as file:
                     later = contents(file)
                     if (file["the next one"][...] != np.arange(3000)).any():
                         raise Different("the next program cannot write")
@@ -692,9 +714,9 @@ def killed_edits(seed, steps, folder):
             except Exception as error:
                 raise Different(f"seed {seed}, write {stop} of {writes} of: {step}\n{error}") from error
             count += 1
-        shutil.move(end, start)
-    for path in (start, end, killed):
-        path.unlink(missing_ok=True)
+        copy(end, start)
+    for path in Path(folder).glob(f"{seed}_*.h5"):
+        path.unlink()
     return count
 
 
@@ -706,7 +728,7 @@ def damaged_edits(seed, steps, folder):
     edits.start(path)
     whole = path.read_bytes()
     # What is behind these says where everything is.
-    names = rb"\x89HDF|TREE|SNOD|HEAP|OHDR|OCHK|FRHP|FHDB|BTHD|BTLF|GCOL|FAHD|EAHD"
+    names = rb"\x89HDF|TREE|SNOD|HEAP|OHDR|OCHK|FRHP|FHDB|BTHD|BTLF|GCOL|FAHD|EAHD|FSHD|FSSE"
     places = [match.start() for match in re.finditer(names, whole)]
     for _ in range(10):
         data = bytearray(whole)
@@ -723,7 +745,7 @@ def damaged_edits(seed, steps, folder):
             with h5.File(damaged, "r+", threads=1) as file:
                 for change in changes:
                     make(change, file)
-        except (AttributeError, OSError, ValueError, NotImplementedError):
+        except (AttributeError, MemoryError, OSError, ValueError, NotImplementedError):
             pass  # an AttributeError where a dataset has become a type
         if damaged.stat().st_size > len(whole) + (64 << 20):
             raise Different(f"seed {seed}: a damaged file became very long")
@@ -735,12 +757,13 @@ def main():
     way = sys.argv[1]
     first, count, steps = map(int, sys.argv[2:5])
     with tempfile.TemporaryDirectory() as folder:
-        if way == "kill" and "LD_PRELOAD" not in os.environ:
+        if way.startswith("kill") and "LD_PRELOAD" not in os.environ:
             environment = {**os.environ, "LD_PRELOAD": str(stopper(folder))}
             sys.exit(subprocess.run([sys.executable, *sys.argv], env=environment).returncode)
-        work = {"compare": same_edits, "kill": killed_edits, "damage": damaged_edits}[way]
-        done = [work(seed, steps, folder) for seed in range(first, first + count)]
-    killed = f", {sum(done)} programs killed" if way == "kill" else ""
+        work = {"compare": same_edits, "kill": killed_edits, "damage": damaged_edits}[way.removesuffix("-split")]
+        more = {"part": "split"} if "split" in way else {}
+        done = [work(seed, steps, folder, **more) for seed in range(first, first + count)]
+    killed = f", {sum(done)} programs killed" if way.startswith("kill") else ""
     print(f"{count} files{killed}: no difference")
 
 

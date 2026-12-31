@@ -237,7 +237,7 @@ def test_load(tmp_path):
     found = h5.File(path, library="jax")["many"].load()
     assert isinstance(found["7"], jax.Array) and found["7"].shape == (7,)
     order = [name for name, _ in file.walk()]
-    assert order[:6] == list(data) and order.index("deep/er/x") > order.index("many/299")
+    assert [name for name in order if "/" not in name] == sorted(data) and order == sorted(order)
     with h5py.File(path, "r+") as theirs:
         theirs["again"] = theirs["deep"]
         theirs["deep/er/up"] = theirs["/"]

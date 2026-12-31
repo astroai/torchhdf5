@@ -94,6 +94,31 @@ def test_visit(files):
     assert names(ours["group"]) == names(theirs["group"])
 
 
+def test_names_of_things_with_several_names(tmp_path):
+    """Datasets and groups that are in several groups, in themselves and in the root have the names of h5py."""
+    path = tmp_path / "names.h5"
+    with h5py.File(path, "w") as file:
+        for name in ("p/system/position/step", "p/b", "z/last", "m"):
+            file[name] = 1
+        for edges in ("p/box/edges", "a/first", "z/again"):
+            file[edges] = file["p/system/position"]
+        file["p/box/step"], file["a/z"], file["z/root"], file["p/up"] = file["m"], file["z"], file["/"], file["p"]
+        file["type"], file["p/a type"] = np.dtype("f4"), h5py.SoftLink("/type")
+        file["a/type"] = file["type"]
+    with h5py.File(path) as theirs, h5.File(path) as ours:
+        for start in ("/", "p", "z", "z/again"):
+            group, wanted, found, links = theirs[start], [], [], []
+            group.visititems(lambda *item, wanted=wanted: wanted.append((item[0], item[1].name)))
+            assert [(name, thing.name) for name, thing in ours[start].walk()] == wanted
+            ours[start].visititems(lambda *item, found=found: found.append((item[0], item[1].name)))
+            assert found == wanted
+            group.visititems_links(lambda *item, links=links: links.append(item))
+            datasets = [name for name, link in links if type(link) is h5py.HardLink]
+            datasets = [name for name in datasets if isinstance(group[name], h5py.Dataset)]
+            every = [name for name, thing in ours[start].walk(all_names=True) if isinstance(thing, h5.Dataset)]
+            assert every == datasets
+
+
 def test_visit_ends_with_an_answer(files):
     for file in files:
         assert file.visit(lambda name: name.upper() if "deep" in name else None) == "GROUP/DEEP"
@@ -258,3 +283,14 @@ def test_rows_that_another_program_adds(tmp_path):
             ours.refresh()
             assert ours.shape == (count, 2) and len(ours) == count
             assert np.array_equal(ours[...], rows[...])
+
+
+def test_a_list_with_one_name_gives_a_table(files):
+    theirs, ours = (file["table"] for file in files)
+    for names in (["a"], ["place"], ["a", "place"]):
+        wanted, found = theirs.fields(names)[...], ours.read(names)
+        assert list(found) == list(wanted.dtype.names) == names
+        assert all(np.array_equal(found[name], wanted[name]) for name in names)
+        assert list(ours[names]) == names
+    assert torch.equal(ours.read("a"), ours.read(["a"])["a"])
+    assert torch.equal(ours["a", :2], ours["a"][:2])

@@ -1,7 +1,6 @@
 //! Files, and the objects in them.
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::ffi::OsStr;
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -13,7 +12,7 @@ use bolide_base::slow::wait_for_all;
 use bolide_base::{Error, Source, steady};
 
 use crate::attribute::{self, Attribute, Pieces};
-use crate::change::claim;
+use crate::change::{Rule, claim};
 use crate::dataset::{About, Dataset};
 use crate::door::{Disk, Door};
 use crate::error::{Result, damaged, unsupported};
@@ -51,6 +50,8 @@ pub struct Options {
     pub locks: bool,
     /// Where to look first for the other files of a dataset.
     pub folders: Folders,
+    /// Where new things go, if the file changes.
+    pub rule: Rule,
 }
 
 /// Folders where the other files of a dataset can be, if they are not next to its own one. The HDF5 library calls that a
@@ -72,6 +73,7 @@ impl Default for Options {
             while_written: false,
             locks: true,
             folders: Folders::default(),
+            rule: Rule::default(),
         }
     }
 }
@@ -150,7 +152,7 @@ type Somewhere = Option<(Arc<File>, u64)>;
 type Links = Option<Arc<HashMap<Vec<u8>, Target>>>;
 
 /// A group, a dataset, or a datatype with a name.
-#[derive(Hash)]
+#[derive(Clone, Hash)]
 pub enum Object {
     Group(Group),
     Dataset(Dataset),
@@ -372,17 +374,8 @@ impl File {
             }
             let version = self.store.lasting();
             let root = self.root();
-            let mut names = Map::from_iter([(root.address_now()?, "/".to_string())]);
-            let (found, others) = root.walk_all()?;
-            let found = found.into_iter().map(|(path, object)| (object.address(), path));
-            for (address, path) in found.chain(others.into_iter().map(|again| (again.address, again.path))) {
-                let path = format!("/{path}");
-                match names.entry(address) {
-                    Entry::Vacant(place) => _ = place.insert(path),
-                    Entry::Occupied(mut known) if path.split('/').lt(known.get().split('/')) => _ = known.insert(path),
-                    Entry::Occupied(_) => {}
-                }
-            }
+            let found = root.walk(false)?.into_iter().map(|(path, object)| (object.address(), format!("/{path}")));
+            let names: Map<_, _> = std::iter::once((root.address_now()?, "/".into())).chain(found).collect();
             let answer = names.get(&address).cloned();
             self.keep(version, |known| known.names = Some(Arc::new(names)));
             Ok(answer)
@@ -707,11 +700,41 @@ impl Group {
         }))
     }
 
-    /// All objects below this group with their paths, and those closer to it first. Links to other places are not
-    /// followed, and an object with several names comes once.
-    pub fn walk(&self) -> Result<Vec<(String, Object)>> {
-        let (found, _) = self.walk_all()?;
-        Ok(found.into_iter().map(|(path, object)| (path.clone(), self.named(&path, object))).collect())
+    /// All objects below this group with their paths: each group before what is in it, and otherwise by name. Links to
+    /// other places are not followed. An object with several names comes with the first of them. With `all_names`, a
+    /// dataset also comes with the others.
+    pub fn walk(&self, all_names: bool) -> Result<Vec<(String, Object)>> {
+        let (found, others) = self.walk_all()?;
+        let numbers: Map<u64, usize> = found.iter().enumerate().map(|(i, (_, object))| (object.address(), i)).collect();
+        // The names in each group, which has the path here that is the shortest.
+        let mut links: Map<&str, Vec<(&str, usize)>> = Map::default();
+        let first = found.iter().enumerate().map(|(i, (path, _))| (path, i));
+        for (path, i) in
+            first.chain(others.iter().filter_map(|again| Some((&again.path, *numbers.get(&again.address)?))))
+        {
+            let (group, name) = path.rsplit_once('/').unwrap_or(("", path));
+            links.entry(group).or_default().push((name, i));
+        }
+        links.values_mut().for_each(|names| names.sort_unstable());
+        let below = |path: &str| links.get(path).into_iter().flatten().rev();
+        let mut all: Vec<(String, Object)> = Vec::with_capacity(found.len());
+        let mut is_known = vec![false; found.len()];
+        // The number of the group in `all`, the name in it and the number of the object. The next one is the last.
+        let mut next: Vec<(Option<usize>, &str, usize)> = below("").map(|&(name, i)| (None, name, i)).collect();
+        while let Some((group, name, i)) = next.pop() {
+            let (first, object) = &found[i];
+            let is_again = std::mem::replace(&mut is_known[i], true);
+            if is_again && !(all_names && matches!(object, Object::Dataset(_))) {
+                continue;
+            }
+            let path = group.map_or_else(|| name.to_string(), |group| format!("{}/{name}", all[group].0));
+            if matches!(object, Object::Group(_)) {
+                next.extend(below(first).map(|&(name, i)| (Some(all.len()), name, i)));
+            }
+            let object = self.named(&path, object.clone());
+            all.push((path, object));
+        }
+        Ok(all)
     }
 
     /// The path from the root to what is at a path below this group, if somebody knows it.
@@ -729,7 +752,8 @@ impl Group {
         }
     }
 
-    /// The same, and the other names of objects that have several.
+    /// All objects below this group with their paths, and those closer to it first, and the other names of objects that
+    /// have several.
     pub(crate) fn walk_all(&self) -> Result<Found> {
         self.file.store.look(|| self.walk_once(self.address_now()?))
     }

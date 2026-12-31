@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
@@ -11,7 +12,7 @@ use bolide_base::system::FileExt;
 
 use super::data::Elements;
 use super::header::{Draft, Line};
-use super::{Changes, Hand, Live};
+use super::{Changes, Habit, Hand, Live};
 use crate::attribute::{self, InHeap};
 use crate::columns::Column;
 use crate::dataset::{About, Dataset};
@@ -58,7 +59,7 @@ impl Order {
 }
 
 /// What a new file is like.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct NewFile {
     /// Whether it takes the place of what is in a file with the same name.
     pub replace: bool,
@@ -71,6 +72,11 @@ pub struct NewFile {
     /// It is a family of files with so many bytes each, except for the last one. Its name has a place for their numbers,
     /// such as `data-%05d.h5`.
     pub part: Option<u64>,
+    /// Its numbers are in a second file. These are the names of both, where `%s` stands for that of the whole, such as
+    /// `%s-m.h5` and `%s-r.h5`. The path is that of the first one.
+    pub split: Option<[String; 2]>,
+    /// How it uses its room, and whether it has lists of what is free. Only newer programs know something else than usual.
+    pub habit: Habit,
 }
 
 /// The files that this process changes.
@@ -87,14 +93,31 @@ impl NewFile {
                 parts::LEAST.max(2 * self.user_block)
             ));
         }
-        if self.part.is_some() && self.is_shared {
+        let is_split = self.split.is_some();
+        if is_split && self.part.is_some() {
+            return argument("the parts of a file cannot be a family too");
+        }
+        if is_split && (self.habit.pages().is_some() || self.habit.has_lists) {
+            return argument("a file with its numbers in another one has no pages and no lists of what is free");
+        }
+        if (self.part.is_some() || is_split) && self.is_shared {
             return argument("nobody else can read a file in several parts while it changes");
         }
-        Ok(())
+        if self.habit.pages().is_some_and(|page| !self.user_block.is_multiple_of(page)) {
+            return argument("the bytes in front of a file in pages are some of its pages");
+        }
+        self.habit.check_new()
     }
 
-    /// The path of the file, or of the first part. Parts of an old file that it replaces go away.
+    /// The path of the file, or of the first part. It is an error if there are others already, and nobody wants to replace
+    /// them.
     fn first(&self, path: &Path) -> Result<PathBuf> {
+        if let Some(names) = &self.split {
+            let second = parts::second_part(path, names)?;
+            if !self.replace && second.exists() {
+                return Err(Error::io(&second, &ErrorKind::AlreadyExists.into()));
+            }
+        }
         if self.part.is_none() {
             return Ok(path.into());
         }
@@ -104,12 +127,22 @@ impl NewFile {
                  must be no file with this very name",
             );
         };
-        parts::clear(path, self.replace)?;
+        if !self.replace {
+            parts::clear(path, false)?;
+        }
         Ok(first)
     }
 
-    /// Makes an HDF5 file without anything in it.
+    /// Makes an HDF5 file without anything in it. The other parts of an old one go away, or get empty.
     fn start(&self, disk: &fs::File, path: &Path) -> Result<()> {
+        if self.part.is_some() {
+            parts::clear(path, self.replace)?;
+        }
+        if let Some(names) = &self.split {
+            let second = parts::second_part(path, names)?;
+            let made = OpenOptions::new().write(true).create(true).truncate(self.replace).open(&second);
+            made.map_err(|error| Error::io(&second, &error))?;
+        }
         let bytes = [vec![0; self.user_block as usize], self.empty()].concat();
         let done = disk.set_len(0).and_then(|()| disk.write_all_at(&bytes, 0));
         done.map_err(|error| Error::io(path, &error))
@@ -124,14 +157,25 @@ impl NewFile {
         let root = [(kind::LINK_INFO, info), (kind::GROUP_INFO, vec![0, 0]), (0, vec![0; 512])];
         let root = if order.attributes { pen::object(&root) } else { pen::object_by_name(&root) };
         // What belongs to the whole file comes behind the root.
-        let extension =
-            self.part.map(|size| pen::object_by_name(&[(kind::PARTS, parts::Kind::message_of_family(size))]));
-        let at = extension.as_ref().map_or(NOWHERE, |_| SUPERBLOCK + root.len() as u64);
-        let extension = extension.unwrap_or_default();
+        let parts = |end: u64| match (&self.split, self.part) {
+            (Some(names), _) => Some(parts::Kind::message_of_split(names, self.user_block + end)),
+            (None, size) => size.map(parts::Kind::message_of_family),
+        };
+        let end_of = |habit: &Habit, end: u64| habit.pages().map_or(end, |page| end.next_multiple_of(page));
+        let extension = |end: u64| {
+            let habit = (!self.habit.is_usual()).then(|| (kind::FREE_ROOM, self.habit.message(end)));
+            let messages: Vec<_> = parts(end).map(|message| (kind::PARTS, message)).into_iter().chain(habit).collect();
+            if messages.is_empty() { vec![] } else { pen::object_by_name(&messages) }
+        };
+        let end = end_of(&self.habit, SUPERBLOCK + (root.len() + extension(0).len()) as u64);
+        let extension = extension(end);
+        let at = if extension.is_empty() { NOWHERE } else { SUPERBLOCK + root.len() as u64 };
         let version = if self.is_shared { 3 } else { 2 };
         let pen = Pen(b"\x89HDF\r\n\x1a\n".to_vec()).put(&[version, 8, 8, 0]);
-        let end = self.user_block + SUPERBLOCK + (root.len() + extension.len()) as u64;
-        pen.all(&[self.user_block, at, end, SUPERBLOCK]).check().put(&root).put(&extension).0
+        let all = pen.all(&[self.user_block, at, self.user_block + end, SUPERBLOCK]).check().put(&root).put(&extension);
+        let mut all = all.0;
+        all.resize(end as usize, 0);
+        all
     }
 }
 
@@ -195,11 +239,11 @@ impl File {
                 store = Store::of_parts(Place::Near(near), None)?;
             }
             let change = |store: &mut Store| {
-                let changes = Changes::open(store, claim, disk, path.to_path_buf(), threads)?;
+                let changes = Changes::open(store, claim, disk, path.to_path_buf(), options.rule, threads)?;
                 store.allow_changes(changes, door);
                 Ok(())
             };
-            File::over(store, Some(path.to_path_buf()), options, change)
+            File::over(store, Some(path.to_path_buf()), options.clone(), change)
         };
         let file = open().map_err(|error| error.at(path.display()))?;
         let mut open = OPEN.lock();
@@ -227,7 +271,27 @@ impl File {
     /// Writes what is in memory to the file.
     pub fn flush(&self) -> Result<()> {
         self.store.check_open()?;
-        if self.can_change() { self.store.change(|hand| hand.flush()) } else { Ok(()) }
+        if !self.can_change() {
+            return Ok(());
+        }
+        self.store.change_all(|changes| changes.hand(&self.store)?.flush())
+    }
+
+    /// How the file uses its room.
+    pub fn habit(&self) -> Result<Habit> {
+        self.store.look(|| {
+            let Some(extension) = self.store.extension() else { return Ok(Habit::default()) };
+            Ok(Habit::of(&Header::read(&self.store, extension)?)?.unwrap_or_default())
+        })
+    }
+
+    /// How many bytes of the file are free, as far as it says so, or as this program knows.
+    pub fn free_room(&self) -> Result<u64> {
+        if self.can_change() {
+            return self.store.change_all(|changes| Ok(changes.free_room()));
+        }
+        let habit = self.habit()?;
+        self.store.look(|| Ok(habit.read(&self.store).free_room()))
     }
 
     /// Lets other programs read the file while this one changes it (SWMR).

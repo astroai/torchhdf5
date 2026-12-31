@@ -37,7 +37,7 @@ datasets, however deep they are:
 
 ```python
 [name for name, thing in file.walk() if isinstance(thing, h5.Dataset)]
-# ['images', 'labels', 'info/names', 'info/table', 'info/lists']
+# ['images', 'info/lists', 'info/names', 'info/table', 'labels']
 ```
 
 A file closes when nobody uses it or something in it any more. `file.close()` closes it at once, and so does the end of
@@ -111,6 +111,7 @@ table = file["info/table"]
 table.fields  # ['x', 'mark']
 table[:3]  # {'x': tensor([0., 1., 2.]), 'mark': ['a', 'b', 'a']}
 table["x", :3]  # tensor([0., 1., 2.])
+table.read(["x"]).keys()  # dict_keys(['x'])
 file["info/names"][2:4]  # ['image 2', 'image 3']
 
 lists = file["info/lists"][:]
@@ -178,8 +179,17 @@ with h5.File("run-%05d.h5") as file:  # run-00000.h5, run-00001.h5 and so on
 ```
 
 The path of the first part works too. The numbers of a dataset can also be in one file and all that describes them in
-another one, as with `driver="split"` of h5py. The path of the one with the description opens both, such as `run-m.h5`. These
-files can only be read.
+another one, so that the second one can be on a disk where it is quick to find things:
+
+```python
+with h5.File("run", "w", driver="split") as file:
+    file["images"] = torch.zeros(1000, 28, 28)
+
+with h5.File("run-m.h5") as file:  # and run-r.h5, which has to be next to it
+    images = file["images"][:]
+```
+
+`meta_ext` and `raw_ext` are other ends for the names of the two, as in h5py.
 
 ## Memory
 

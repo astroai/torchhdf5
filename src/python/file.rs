@@ -4,7 +4,8 @@ use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyNotImplementedError;
 
 use super::*;
-use crate::parts::{Kind, first_part};
+use crate::Rule;
+use crate::parts::{Kind, first_part, second_part};
 
 /// An HDF5 file.
 ///
@@ -26,12 +27,15 @@ use crate::parts::{Kind, first_part};
 ///
 /// It is an error to read a file that another program has open to write, because what is in it may be incomplete. With
 /// `while_written` it can be read. h5py calls this `swmr`, which works as well. `locking=False` does not ask whether anybody
-/// has the file open. With `libver="latest"`, others can read a new file while it changes, see `share`. Other choices of h5py,
-/// such as `rdcc_nbytes`, change nothing here.
+/// has the file open. With `libver="latest"`, others can read a new file while it changes, see `share`.
+///
+/// `fs_strategy`, `fs_persist`, `fs_threshold` and `fs_page_size` say how a new file uses its room, as in h5py, and
+/// `alignment_threshold`, `alignment_interval` and `meta_block_size` where new things go. Other choices of h5py, such as
+/// `rdcc_nbytes`, change nothing here.
 ///
 /// A file can be in several parts of `memb_size` bytes. Then `source` has a place for their numbers, such as
-/// "data-%05d.h5". One whose numbers are in a file of their own (`driver="split"` in h5py) can be read, and `source` is the
-/// path of the part with the structures.
+/// "data-%05d.h5". With `driver="split"`, the numbers are in a file of their own: "data" is then in "data-m.h5" and "data-r.h5".
+/// `meta_ext` and `raw_ext` change these ends. To read both, the path of the first one is enough.
 #[pyclass(name = "File", module = "torchhdf5", frozen, extends = PyGroup)]
 pub struct PyFile;
 
@@ -65,7 +69,7 @@ impl PyFile {
         let source = more.place(source)?;
         let goal = Goal::new(library, device)?;
         let (others, locks, folders) = (others_of(other_files)?, more.locks, more.folders.clone());
-        let options = Options { cache, others, fill_missing, while_written, locks, folders };
+        let options = Options { cache, others, fill_missing, while_written, locks, folders, rule: more.rule };
         let file = if mode == Mode::Read {
             open_file(source.py(), Given::of(&source)?, &options)?
         } else {
@@ -75,10 +79,10 @@ impl PyFile {
             (Some(Kind::Family(own)), More { part: Some(size), .. }) if size != own => {
                 return Err(PyOSError::new_err(format!("the parts of this file have {own} bytes, and not {size}")));
             }
-            (Some(Kind::Split(parts)), More { ends: Some([_, end]), .. })
-                if !parts.iter().any(|(_, name)| *name == name_in_split("%s", end)) =>
+            (Some(Kind::Split(split)), More { ends: Some([_, end]), .. })
+                if !split.parts.iter().any(|(_, name)| *name == name_in_split("%s", end)) =>
             {
-                let text = format!("this file says that its numbers are in {:?}, and not in {end:?}", parts[1].1);
+                let text = format!("this file says that its numbers are in {:?}, and not in {end:?}", split.parts[1].1);
                 return Err(PyOSError::new_err(text));
             }
             _ => {}
@@ -104,6 +108,22 @@ impl PyFile {
     #[getter]
     fn _size(this: PyRef<'_, Self>) -> u64 {
         this.as_super().group.file.store.source().size()
+    }
+
+    /// How it uses its room: the strategy, whether it has lists of free parts, how long these are at least, and how long its
+    /// pages are.
+    #[getter]
+    fn _habit(slf: &Bound<'_, Self>) -> PyResult<(u8, bool, u64, u64)> {
+        let file = slf.as_super().get().group.file.clone();
+        let habit = away(slf.py(), || file.habit())?;
+        Ok((habit.strategy as u8, habit.has_lists, habit.least, habit.page))
+    }
+
+    /// How many bytes of it are free, as far as somebody knows.
+    #[getter]
+    fn _free_room(slf: &Bound<'_, Self>) -> PyResult<u64> {
+        let file = slf.as_super().get().group.file.clone();
+        away(slf.py(), || file.free_room())
     }
 
     /// "r" if the file is open to be read, and "r+" if it can change.
@@ -197,16 +217,22 @@ impl Mode {
             Mode::Add => !first.exists(),
             mode => mode != Mode::Change,
         };
+        let split = more.ends.as_ref().map(|ends| ends.each_ref().map(|end| name_in_split("%s", end)));
         if self == Mode::First {
             check_new(first)?;
+            let second = split.as_ref().map(|names| second_part(&path, names)).transpose();
+            second.map_err(|error| of_system(&path, error))?.map_or(Ok(()), |second| check_new(&second))?;
         }
         let options = options.clone();
         let new = NewFile {
             replace: self == Mode::New,
             order: more.order,
             user_block: more.user_block,
-            is_shared: more.is_shared,
+            // The library lets nobody read a file in parts while it changes, and takes older structures too.
+            is_shared: more.is_shared && more.ends.is_none() && !more.is_family,
             part: more.part.or(more.is_family.then_some(USUAL_PART)),
+            split,
+            habit: more.habit,
         };
         let open = || {
             if is_new {
@@ -249,6 +275,10 @@ struct More {
     is_shared: bool,
     /// Where to look first for the other files of a dataset.
     folders: Folders,
+    /// How a new file uses its room.
+    habit: Habit,
+    /// Where new things go.
+    rule: Rule,
 }
 
 impl Default for More {
@@ -263,25 +293,34 @@ impl Default for More {
             user_block: 0,
             is_shared: false,
             folders: folders_of(None, None),
+            habit: Habit::default(),
+            rule: Rule::default(),
         }
     }
+}
+
+/// A number of bytes, which cannot be larger than any file.
+fn bytes_of(name: &str, value: &Bound<'_, PyAny>, least: u64) -> PyResult<u64> {
+    value
+        .extract()
+        .ok()
+        .filter(|size| (least..=1 << 48).contains(size))
+        .ok_or_else(|| PyValueError::new_err(format!("{name} is a number of bytes, from {least} on")))
+}
+
+/// How a file uses its room, by the names that h5py has for it.
+fn strategy_of(name: &str) -> PyResult<Strategy> {
+    let place = ["fsm", "page", "aggregate", "none"].iter().position(|known| *known == name);
+    place.map(|place| Strategy::ALL[place]).ok_or_else(|| {
+        PyValueError::new_err(format!("fs_strategy is \"fsm\", \"page\", \"aggregate\" or \"none\", not {name:?}"))
+    })
 }
 
 impl More {
     /// The others say how h5py works, and not what comes out.
     fn of(options: &Bound<'_, PyDict>) -> PyResult<Self> {
-        const TUNING: [&str; 10] = [
-            "rdcc_nslots",
-            "rdcc_nbytes",
-            "rdcc_w0",
-            "track_times",
-            "page_buf_size",
-            "min_meta_keep",
-            "min_raw_keep",
-            "alignment_threshold",
-            "alignment_interval",
-            "meta_block_size",
-        ];
+        const TUNING: [&str; 7] =
+            ["rdcc_nslots", "rdcc_nbytes", "rdcc_w0", "track_times", "page_buf_size", "min_meta_keep", "min_raw_keep"];
         let mut more = Self::default();
         let driver = options.get_item("driver")?.filter(|driver| !driver.is_none());
         let driver = driver.map(|driver| driver.extract::<String>()).transpose()?;
@@ -315,7 +354,15 @@ impl More {
                 "efile_prefix" => more.folders.raw = folders_of(value.extract()?, None).raw,
                 "virtual_prefix" => more.folders.virtuals = folders_of(None, value.extract()?).virtuals,
                 "track_order" => more.order = order_of(value.extract()?),
-                "userblock_size" if value.is_none() => {}
+                "fs_strategy" | "fs_page_size" | "userblock_size" | "meta_block_size" if value.is_none() => {}
+                "alignment_threshold" => more.rule.long = value.extract()?,
+                "alignment_interval" => more.rule.unit = bytes_of(&name, &value, 1)?,
+                // The usual size asks for nothing.
+                "meta_block_size" => more.rule.block = Some(bytes_of(&name, &value, 0)?).filter(|&size| size > 2048),
+                "fs_strategy" => more.habit.strategy = strategy_of(&value.extract::<String>()?)?,
+                "fs_persist" => more.habit.has_lists = value.is_truthy()?,
+                "fs_threshold" => more.habit.least = value.extract()?,
+                "fs_page_size" => more.habit.page = value.extract()?,
                 "userblock_size" => more.user_block = value.extract()?,
                 name if TUNING.contains(&name) => {}
                 _ => return Err(PyTypeError::new_err(format!("File has no argument {name:?}"))),

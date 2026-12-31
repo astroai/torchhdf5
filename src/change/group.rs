@@ -523,7 +523,7 @@ impl Hand<'_> {
             }
             let middle = if is_last { node.children.len() - 1 } else { node.children.len() / 2 };
             let len = 32 + 32 * half as u64;
-            let addresses = [self.take(len, 8).0, self.take(len, 8).0];
+            let addresses = [self.aligned(len, 8), self.aligned(len, 8)];
             let part = |address, left, right, keys: &[u64], children: &[u64]| {
                 let (keys, children) = (keys.to_vec(), children.to_vec());
                 Node { address, level: node.level, left, right, keys, children }

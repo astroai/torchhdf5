@@ -416,6 +416,23 @@ def test_load_filters(tmp_path):
         torchhdf5.load_filters(torchhdf5._native.__file__)
 
 
+def test_a_filter_that_no_chunk_uses(tmp_path):
+    """What nobody has done with these bytes needs no undoing. PyTables has such files."""
+    path = tmp_path / "x.h5"
+    made = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+    made.set_chunk((4,))
+    made.set_filter(32768, h5py.h5z.FLAG_OPTIONAL, tuple(range(40)))
+    with h5py.File(path, "w") as file:
+        x = h5py.h5d.create(file.id, b"x", h5py.h5t.NATIVE_INT32, h5py.h5s.create_simple((12,)), made)
+        x.write_direct_chunk((0,), np.arange(4, dtype="i4").tobytes(), 1)
+        x.write_direct_chunk((4,), np.arange(4, 8, dtype="i4").tobytes(), 0)
+    with torchhdf5.File(path) as file:
+        assert file["x"][:4].tolist() == [0, 1, 2, 3] and file["x"][8:].tolist() == [0] * 4
+        for part in slice(4, 8), slice(3, 5), slice(None):
+            with pytest.raises(NotImplementedError, match="number 32768"):
+                file["x"][part]
+
+
 def test_functions_of_h5py():
     h5z = ours_h5py.h5z
     assert Path(h5z.__file__) == Path(h5py.h5z.__file__)

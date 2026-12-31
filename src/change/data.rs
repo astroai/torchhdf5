@@ -9,9 +9,10 @@ use bolide_base::pool;
 use super::Hand;
 use super::header::Draft;
 use super::index::{Entry, Tree};
+use super::room::Use;
 use crate::columns::Item;
 use crate::dataset::About;
-use crate::error::{Result, argument, damaged, unsupported};
+use crate::error::{Error, Result, argument, damaged, has_room_for, unsupported};
 use crate::filters::{Desk, Packed, Pipeline, Room};
 use crate::index::{self, Cells, Every, Wanted};
 use crate::layout::{Chunks, Index, Layout};
@@ -104,7 +105,7 @@ impl Form {
         let Some(bytes) = bytes.filter(|&bytes| u32::try_from(bytes).is_ok()) else {
             return unsupported("chunks of more than 4 GB cannot be written");
         };
-        about.pipeline.check()?;
+        about.pipeline.check(0)?;
         Ok(Self {
             chunk: chunks.shape.clone(),
             size,
@@ -311,7 +312,7 @@ impl Hand<'_> {
         }
         let count = shape.iter().product::<u64>() as usize;
         let bytes = (count * size) as u64;
-        let (address, is_clean) = self.take(bytes, unit(bytes));
+        let (address, is_clean) = self.take(bytes, unit(bytes), Use::Numbers);
         if !(is_clean && about.fill().is_empty() || elements.fill(&patch, count)) {
             self.fill(address, bytes, about.fill())?;
         }
@@ -354,6 +355,7 @@ impl Hand<'_> {
     fn chunked(&mut self, about: &About, chunks: &Chunks, tray: &mut Tray, elements: &Elements<'_>) -> Result<()> {
         let (store, shape) = (self.store, about.shape());
         let form = tray.form.clone();
+        check_room(elements.request, &form.chunk)?;
         let grid = Grid::new(elements.request, &form.chunk);
         let threads = self.threads();
         let at_once = (BATCH / form.bytes).max(threads).min(1 << 12);
@@ -408,7 +410,7 @@ impl Hand<'_> {
                         Some(place) => place.address,
                         None => {
                             let bytes = form.bytes as u64;
-                            let (address, is_clean) = self.take(bytes, 8);
+                            let (address, is_clean) = self.take(bytes, 8, Use::Numbers);
                             if !is_whole && !(is_clean && form.fill.is_empty())
                                 || is_whole && patch.extent().0 * form.size != form.bytes
                             {
@@ -444,7 +446,7 @@ impl Hand<'_> {
                     Some(place) => TABLE.with_borrow_mut(|table| form.load(store, &place, &mut table.room))?,
                 };
                 elements.put(&patch, &mut plain);
-                Ok::<_, crate::error::Error>((cell, plain))
+                Ok::<_, Error>((cell, plain))
             })?;
             for (cell, plain) in loaded {
                 self.state.waiting += plain.len();
@@ -665,7 +667,7 @@ impl Hand<'_> {
         let half = self.state.halves.chunks;
         let tree = Tree { store: self.store, half, chunk: grid.chunk, element: grid.size as u64 };
         let rooms = &mut self.state.rooms;
-        let (root, mut change) = tree.change(root, new, &mut |bytes| rooms.take(bytes, UNIT))?;
+        let (root, mut change) = tree.change(root, new, &mut |bytes| rooms.take(bytes, UNIT, Use::Structure))?;
         change.finish(&tree, &mut |bytes, address| self.write_at(bytes, address))?;
         Ok((pen::chunked(root, grid.chunk, grid.size), change))
     }
@@ -737,6 +739,9 @@ impl Hand<'_> {
                 .set(kind::LAYOUT, pen::flat(pen::NOWHERE, shape.iter().product::<u64>() * about.datatype.size as u64));
             return self.put(draft);
         }
+        if !about.pipeline.is_empty() && self.chunks_of(&draft, about.datatype.size)?.1.is_edge_plain {
+            self.say_which_are_plain(about)?;
+        }
         if shape.iter().zip(&old).all(|(new, old)| new >= old) {
             self.store.keep_shape(about.address, Some(shape));
             return Ok(());
@@ -758,6 +763,22 @@ impl Hand<'_> {
         draft.set_shape(&space);
         self.put(draft)?;
         self.cut(about.address, tray, cut)
+    }
+
+    /// A dataset can say that its chunks at the end have no filters. With another shape, others are at the end. So this says
+    /// for each chunk whether it has filters, and no longer for all of them.
+    fn say_which_are_plain(&mut self, about: &About) -> Result<()> {
+        self.settle(Some(about.address))?;
+        let draft = Draft::read(self.store, about.address)?;
+        let (space, chunks) = self.chunks_of(&draft, about.datatype.size)?;
+        if !chunks.is_edge_plain {
+            return Ok(());
+        }
+        let form = Form::new(about, &chunks)?;
+        let all = self.entries(&chunks, &form, &space.shape)?;
+        let mut gone = vec![];
+        self.list_index(&chunks, &form, &mut gone)?;
+        self.change_index(draft, &form, None, &all, gone)
     }
 
     /// Looks for the chunks of a dataset that are outside of its new shape, and takes the elements out of others that are.
@@ -925,6 +946,15 @@ fn spread(flat: &mut dyn Flat, patch: &Patch<'_>, elements: &Elements<'_>) -> Re
     flat.get(&mut band, at)?;
     elements.put(&Patch { from: 0, ..patch.clone() }, &mut band);
     flat.put(&band, at)
+}
+
+/// One number can go to all elements of a dataset, and a damaged file can say that these are more than any computer has.
+fn check_room(request: &Request, chunk: &[u64]) -> Result<()> {
+    let most =
+        request.axes.iter().zip(chunk).fold(0, |sum: u64, (axis, &chunk)| sum.saturating_add(axis.most_chunks(chunk)));
+    // The grid has the number of each chunk, and which elements go there.
+    let has_room = most < 1 << 20 || usize::try_from(most).is_ok_and(has_room_for::<[usize; 3]>);
+    if has_room { Ok(()) } else { Err(Error::Memory(format!("there is no room for a list of {most} chunks"))) }
 }
 
 /// A selection of an array that is in one piece.

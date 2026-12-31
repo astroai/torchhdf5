@@ -67,8 +67,9 @@ def test_many_rows(tmp_path, dtype):
     twice = dice.integers(0, count, count)
     columns = dice.permutation(width)
     some = [most, half, twice, (slice(None), slice(None, -1)), (most, slice(3, None)), (slice(None), slice(1, None, 2))]
+    some += [(slice(count // 2), columns), (slice(count // 2), dice.integers(0, width, 2 * width))]
     for name in "flat", "chunks", "wide":
-        for where in (*some, (slice(count // 2), columns)):
+        for where in some:
             assert np.array_equal(file[name].read(where, threads=1).numpy(), values[where]), (name, where)
 
 

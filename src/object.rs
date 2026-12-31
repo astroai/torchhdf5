@@ -31,6 +31,8 @@ pub mod kind {
     pub const ATTRIBUTE_INFO: u16 = 0x15;
     /// How many names an object has, if that is not one.
     pub const REFERENCE_COUNT: u16 = 0x16;
+    /// How the file uses its room, and where it has lists of what is free.
+    pub const FREE_ROOM: u16 = 0x17;
     pub const CACHE_IMAGE: u16 = 0x18;
 }
 
@@ -52,6 +54,11 @@ pub struct Message {
 impl Message {
     pub fn data(&self) -> &[u8] {
         &self.block[self.start..self.end]
+    }
+
+    /// Where it begins in its block.
+    pub fn start(&self) -> usize {
+        self.start
     }
 
     pub fn is_shared(&self) -> bool {

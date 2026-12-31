@@ -44,6 +44,11 @@ impl Disk {
         if let Disk::Many(parts) = self { parts.size_of_part() } else { None }
     }
 
+    /// Where the first byte of the second part is and how long both are, if this is a split file.
+    pub fn halves(&self) -> Option<(u64, [u64; 2])> {
+        if let Disk::Many(parts) = self { parts.halves() } else { None }
+    }
+
     fn files(&self) -> Vec<Arc<fs::File>> {
         match self {
             Disk::One(file) => vec![file.clone()],

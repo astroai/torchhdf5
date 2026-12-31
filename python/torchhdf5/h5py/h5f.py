@@ -68,7 +68,8 @@ class FileID(GroupID):
         return ACC_RDWR | (ACC_SWMR_WRITE if self._owner.swmr_mode else 0)
 
     def get_freespace(self):
-        return 0
+        """How many bytes of it are free, as far as somebody knows."""
+        return self._owner._it._free_room
 
     def get_access_plist(self):
         from .h5p import PropFAID
@@ -85,6 +86,8 @@ class FileID(GroupID):
         found = PropFCID()
         found._values.update(_group_settings(self._owner)._values)
         found._values["userblock"] = self._owner.userblock_size
+        *room, found._values["file_space_page_size"] = self._owner._it._habit
+        found._values["file_space_strategy"] = tuple(room)
         return found
 
     def start_swmr_write(self):
@@ -133,6 +136,13 @@ def _options(fapl):
         options |= {"driver": "split", **fapl._values["fapl_split"]}
     if fapl._values.get("driver") == CORE:
         options |= {"driver": "core", "backing_store": fapl.get_fapl_core()[1]}
+    if "page_buffer_size" in fapl._values:
+        size, structures, numbers = fapl._values["page_buffer_size"]
+        options |= {"page_buf_size": size, "min_meta_keep": structures, "min_raw_keep": numbers}
+    if "alignment" in fapl._values:
+        options["alignment_threshold"], options["alignment_interval"] = fapl._values["alignment"]
+    if "meta_block_size" in fapl._values:
+        options["meta_block_size"] = fapl._values["meta_block_size"]
     if "file_locking" in fapl._values:
         options["locking"] = bool(fapl._values["file_locking"][0])
     return options
@@ -153,13 +163,16 @@ def open(name, flags=ACC_RDWR, fapl=None):
 
 def create(name, flags=ACC_TRUNC, fcpl=None, fapl=None):
     """Makes a new file. With ACC_EXCL there may be none with this name."""
-    from ._files import File
+    from ._files import STRATEGIES, File
     from .h5p import CRT_ORDER_TRACKED
 
     options = _options(fapl)
     if fcpl is not None:
         options["userblock_size"] = fcpl.get_userblock() or None
         options["track_order"] = bool(fcpl.get_link_creation_order() & CRT_ORDER_TRACKED)
+        strategy, keep, least = fcpl.get_file_space_strategy()
+        options |= {"fs_strategy": next(name for name, number in STRATEGIES.items() if number == strategy)}
+        options |= {"fs_persist": keep, "fs_threshold": least, "fs_page_size": fcpl.get_file_space_page_size()}
     return File(os.fsdecode(name), "x" if flags & ACC_EXCL else "w", **options).id
 
 

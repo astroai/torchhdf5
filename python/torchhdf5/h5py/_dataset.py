@@ -107,7 +107,7 @@ class Dataset(HLObject):
     def _filters(self):
         """The options of each filter, by its name, or by its number if h5py has no name for it."""
         found = {}
-        for name, options in self._it.filters:
+        for number, (name, options) in zip(self._it.filter_ids, self._it.filters, strict=True):
             if name == "gzip":
                 options = options[0]
             elif name == "szip":
@@ -116,7 +116,7 @@ class Dataset(HLObject):
                 options = None
             else:
                 options = tuple(options)
-            found[name if name in NAMED else str(FILTERS.get(name, name))] = options
+            found[name if name in NAMED else str(number)] = options
         return found
 
     @property
@@ -146,7 +146,7 @@ class Dataset(HLObject):
 
     @property
     def filter_ids(self):
-        return tuple(FILTERS.get(name, name) for name, _ in self._it.filters)
+        return tuple(self._it.filter_ids)
 
     @property
     def filter_names(self):
@@ -246,8 +246,9 @@ class Dataset(HLObject):
                 raise ValueError(f"Field {name} does not appear in this type.")
         if len(names) == 1:
             _, _, part = next(one for one in kind.parts if one[0] == names[0])
-            if part.is_usual and not native.is_virtual:
-                array = _of_numpy(native.read((_quoted(names[0]), *args)), part.dtype)
+            # A pair of numbers that torchhdf5 reads as one complex number has no parts there.
+            if part.is_usual and not native.is_virtual and not _is_mask(args) and names[0] in native.fields:
+                array = _of_numpy(native.read((names[0], *args)), part.dtype)
                 return array if new_dtype is None else convert(array, np.dtype(new_dtype))
         if native.is_virtual and not kind.is_plain and not _is_mask(args):
             array = self._assembled(kind, native.read(args), args)
@@ -420,7 +421,7 @@ class Dataset(HLObject):
         is_known = kind.is_plain and array.dtype.itemsize <= (16 if array.dtype.kind == "c" else 8)
         value = array if is_known and not names else raw_of(kind, array, native.file)
         try:
-            native[(*args, *map(_quoted, names))] = value
+            native[(*args, *names)] = value
         except ValueError as error:
             if "values with the shape" in str(error):
                 selected = tuple(json.loads(str(error).rsplit("do not fit ", 1)[1]))
@@ -478,13 +479,8 @@ class Dataset(HLObject):
 
 NO_COPY = "A new array is needed, so a memory allocation cannot be avoided"
 
-# The filters for which h5py has names, and the numbers of filters.
+# The filters for which h5py has names.
 NAMED = ("gzip", "lzf", "szip", "shuffle", "fletcher32", "scaleoffset")
-FILTERS = {
-    "gzip": 1, "shuffle": 2, "fletcher32": 3, "szip": 4, "nbit": 5, "scaleoffset": 6, "lzf": 32000, "blosc": 32001,
-    "lz4": 32004, "bitshuffle": 32008, "zfp": 32013, "zstd": 32015, "fcidecomp": 32018, "blosc2": 32026, "bzip2": 307,
-    "bitgroom": 32022, "granular bitround": 32023, "bitround": 32032,
-}  # fmt: skip
 
 
 class AbstractView:
@@ -702,10 +698,6 @@ def _one_field(found, dtype):
 
 def _name(name):
     return name.decode() if isinstance(name, bytes) else name
-
-
-def _quoted(name):
-    return name
 
 
 def _is_bool(thing):

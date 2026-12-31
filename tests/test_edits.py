@@ -47,10 +47,10 @@ def test_random_changes(part, tmp_path):
         edits.same_edits(seed, 25, tmp_path)
 
 
-@pytest.mark.parametrize("part", [8192, 10_007, 65536, 300_001])
+@pytest.mark.parametrize("part", [8192, 10_007, 65536, 300_001, "split"])
 def test_random_changes_of_files_in_parts(part, tmp_path):
     for seed in range(15):
-        edits.same_edits(1000 * part + seed, 20, tmp_path, part=part)
+        edits.same_edits(1000 * (7 if part == "split" else part) + seed, 20, tmp_path, part=part)
 
 
 def files_of_others():
@@ -59,8 +59,17 @@ def files_of_others():
     files = sorted(Path(folder).glob("**/*.h5")) if folder else []
     # The HDF5 library itself crashes with the damaged ones and the references, and makes gigabytes of a few. What zfp
     # leaves of a number depends on how often a chunk is packed, and NumPy has no bfloat16. With other seeds, there are wrong
-    # numbers where a chunk has had no gzip, and gets as many bytes with it: the HDF5 library does not say so then.
-    known = ("bad_", "h5repack_attr_refs", "h5diff_hyper", "tbigdims", "h5ex_d_zfp", "tbfloat16")
+    # numbers where a chunk has had no gzip, and gets as many bytes with it: the HDF5 library does not say so then. And it
+    # cannot change a file that has its list of free parts behind its end.
+    known = (
+        "h5clear_fsm_persist_user_less",
+        "bad_",
+        "h5repack_attr_refs",
+        "h5diff_hyper",
+        "tbigdims",
+        "h5ex_d_zfp",
+        "tbfloat16",
+    )
     return [path for path in files if not path.name.startswith(known) and path.stat().st_size < 3_000_000]
 
 
@@ -398,20 +407,6 @@ def test_threads(path):
             assert not thread.is_alive()
         if errors:
             raise errors[0]
-
-
-def test_files_of_others(path):
-    """A file that this library does not know well enough stays as it is."""
-    with h5py.File(path, "w", libver="latest", fs_strategy="page") as file:
-        file["x"] = np.arange(3)
-    before = path.read_bytes()
-    try:
-        with h5.File(path, "r+") as file:
-            file["y"] = 1
-    except (ValueError, NotImplementedError, OSError):
-        assert path.read_bytes() == before
-    with h5py.File(path) as file:
-        assert file["x"][...].tolist() == [0, 1, 2]
 
 
 def test_a_file_that_is_no_hdf5(path):
@@ -805,6 +800,43 @@ def test_shorter_with_plain_edges(tmp_path, most, chunks):
             np.testing.assert_array_equal(file[f"new/{i}"][()], np.full(20, 1000 + i))
 
 
+@pytest.mark.parametrize("waits", [False, True])
+@pytest.mark.parametrize("most", [(100, 100), (None, 100), (None, None)])
+@pytest.mark.parametrize("shapes", [[(63, 8)], [(54, 8), (55, 9)], [(30, 8)], [(63, 2), (90, 10)], [(41, 3)]])
+def test_other_shapes_with_plain_edges(tmp_path, shapes, most, waits):
+    """The dataset only says that chunks at the edge have no filters, and not which ones. With a new shape, others are there."""
+    library = edits.h5py_library()
+    if library is None:
+        pytest.skip("there is no library of h5py to call")
+    theirs, ours = tmp_path / "theirs.h5", tmp_path / "ours.h5"
+    with h5py.File(theirs, "w", libver="latest") as file:
+        plan = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+        plan.set_chunk((27, 4))
+        plan.set_deflate(4)
+        plan.set_fletcher32()
+        assert library.H5Pset_chunk_opts(ctypes.c_int64(plan.id), ctypes.c_uint(2)) >= 0
+        limits = tuple(h5py.h5s.UNLIMITED if length is None else length for length in most)
+        space = h5py.h5s.create_simple((40, 3), limits)
+        x = h5py.Dataset(h5py.h5d.create(file.id, b"x", h5py.h5t.NATIVE_DOUBLE, space, plan))
+        x[()] = np.arange(120).reshape(40, 3)
+    shutil.copy(theirs, ours)
+    with h5py.File(theirs, "r+") as a, h5.File(ours, "r+", "numpy") as b:
+        for shape in shapes:
+            for file in (a, b):
+                if waits:
+                    file["x"][29:32, 1] = -5.0
+                file["x"].resize(shape)
+                file["x"][20:40:3, -1] = 7.0
+            np.testing.assert_array_equal(b["x"][()], a["x"][()])
+        right = a["x"][()]
+    with h5py.File(ours, "r+") as file:
+        np.testing.assert_array_equal(file["x"][()], right)
+        file["x"].resize((95, 11))
+        file["x"][90:] = 3
+        np.testing.assert_array_equal(file["x"][: len(right), : right.shape[1]][:90], right[:90])
+    assert h5.File(ours, library="numpy")["x"][90:].tolist() == [[3.0] * 11] * 5
+
+
 @pytest.mark.parametrize("half", [5, 64])
 @pytest.mark.parametrize("version", [1, 2, 3])
 def test_other_sizes_of_nodes(tmp_path, version, half):
@@ -849,14 +881,12 @@ def test_other_sizes_of_nodes(tmp_path, version, half):
         assert set(file["links"]) == links and len(file["other links"]) == 101
 
 
-@pytest.mark.parametrize("kind", ["table", "free", "addresses"])
+@pytest.mark.parametrize("kind", ["table", "addresses"])
 def test_files_that_stay_as_they_are(tmp_path, kind):
     path, copy = tmp_path / "a.h5", tmp_path / "b.h5"
     library, made = edits.h5py_library(), h5py.h5p.create(h5py.h5p.FILE_CREATE)
     number = ctypes.c_int64(made.id)
-    if kind == "free":
-        made.set_file_space_strategy(h5py.h5f.FSPACE_STRATEGY_FSM_AGGR, True, 1)
-    elif library is None:
+    if library is None:
         pytest.skip("the HDF5 library of h5py is somewhere else")
     elif kind == "table":
         assert library.H5Pset_shared_mesg_nindexes(number, 1) >= 0

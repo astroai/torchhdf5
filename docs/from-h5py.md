@@ -31,7 +31,7 @@ with h5py.File("data.h5", "r", library="numpy") as file:
 The module `torchhdf5.h5py` has the classes, functions and errors of h5py 3.16, and gives the same arrays of NumPy, with
 the same types. It also has most of the functions that few programs call directly, in `h5py.h5d`, `h5py.h5s` and so on.
 
-The tests of h5py itself run with it: 808 pass, and `tests/h5py_own.py` has a reason for each of the 37 that are left out.
+The tests of h5py itself run with it: 828 pass, and `tests/h5py_own.py` has a reason for each of the 23 that are left out.
 So do the tests of other packages, which call h5py in all kinds of ways. `tests/packages.py` runs them:
 
 | Package | Tests that pass | with h5py itself |
@@ -105,21 +105,21 @@ Each process needs its own call, also one that a `DataLoader` starts with "spawn
   length.
 - `create_dataset(data=...)` takes a dict, which becomes a table. `file[name] = dict` makes a group.
 - Files that are open to be changed are written in single steps, so a program that is killed does not damage them. Every
-  HDF5 library since 1.8 can read new files, and only virtual datasets need 1.10. With `libver="latest"`, all of a new
+  HDF5 library since 1.8 can read new files, and only virtual datasets and `fs_strategy` need 1.10. With `libver="latest"`, all of a new
   file needs 1.10, and other programs can read it while it changes.
 
 ## What is not there
 
 In both:
 
-- Parallel HDF5 with MPI. Files with their numbers in a file of their own (`driver="split"`) can only be read.
-- New numbers of forms that no processor has, such as floats of 24 bits.
-- Changes of files with an image of the metadata cache, a table of shared messages or a list of free parts. They can be read.
+- Parallel HDF5 with MPI, and drivers of one's own that are written in C.
+- Changes of files with an image of the metadata cache or a table of shared messages. They can be read.
 - SZ, SZ3, SPERR and HTJ2K need the package hdf5plugin, see [Other filters](writing.md#other-filters).
 
 With tensors, these are missing too, and the module `torchhdf5.h5py` has them:
 
 - The low-level API (`h5py.h5d`, `h5py.h5s` and so on), and `dataset.id`.
+- New numbers of forms that no processor has, such as floats of 24 bits, and new bit fields.
 - New files in memory (`driver="core"`, or an open file of Python), and new references to a region.
 
 Each of these is an error that says so.

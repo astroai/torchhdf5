@@ -14,15 +14,19 @@ pub struct Selection {
     pub shape: Vec<usize>,
     /// Parts of the elements. If there are none, all are wanted.
     pub fields: Vec<String>,
+    /// Whether the parts come in a dict, as those of a list do even if it has one name.
+    pub is_table: bool,
 }
 
 pub fn select<'py>(key: &Bound<'py, PyAny>, lengths: &[u64]) -> PyResult<Selection> {
     let mut fields = vec![];
     // What is no name of a part. A list of names stands for these parts.
     let mut others = None;
+    let mut is_table = false;
     let is_name = |item: &Bound<'_, PyAny>| item.is_instance_of::<PyString>();
     if is_name(key) || key.cast::<PyList>().is_ok_and(|items| !items.is_empty() && items.iter().all(|i| is_name(&i))) {
-        fields = key.extract().or_else(|_| Ok::<_, PyErr>(vec![key.extract()?]))?;
+        is_table = !is_name(key);
+        fields = if is_table { key.extract()? } else { vec![key.extract()?] };
         others = Some(PyTuple::empty(key.py()));
     } else if let Ok(items) = key.cast::<PyTuple>()
         && items.iter().any(|item| is_name(&item))
@@ -49,7 +53,7 @@ pub fn select<'py>(key: &Bound<'py, PyAny>, lengths: &[u64]) -> PyResult<Selecti
         }
     });
     let axes = axes.collect();
-    Ok(Selection { requests: vec![Request::new(axes)], shape, fields })
+    Ok(Selection { requests: vec![Request::new(axes)], shape, fields, is_table })
 }
 
 /// Whether an index is a mask with several axes, such as `dataset[...] > 5` for an image.
@@ -121,6 +125,7 @@ pub fn crops(starts: &Bound<'_, PyAny>, sizes: &[usize], lengths: &[u64]) -> PyR
             requests: vec![Request::of_pieces(starts, *size, inner.collect())],
             shape,
             fields: vec![],
+            is_table: false,
         });
     }
     let mut requests = vec![];
@@ -143,7 +148,7 @@ pub fn crops(starts: &Bound<'_, PyAny>, sizes: &[usize], lengths: &[u64]) -> PyR
         let base = requests.len() * request.count();
         requests.push(Request { base, ..request });
     }
-    Ok(Selection { requests, shape, fields: vec![] })
+    Ok(Selection { requests, shape, fields: vec![], is_table: false })
 }
 
 /// Pieces of the first axis one after the other, and where each of them begins in the result and the last one ends.
@@ -185,5 +190,5 @@ pub fn ranges(starts: &Bound<'_, PyAny>, stops: &Bound<'_, PyAny>, lengths: &[u6
     };
     let requests = pieces.into_iter().map(|piece| Request::new(axes(piece))).collect();
     let shape = std::iter::once(all).chain(inner.iter().map(|&length| length as usize)).collect();
-    Ok((Selection { requests, shape, fields: vec![] }, offsets))
+    Ok((Selection { requests, shape, fields: vec![], is_table: false }, offsets))
 }

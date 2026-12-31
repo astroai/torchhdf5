@@ -45,12 +45,15 @@ pub struct Copying {
     pub follows_paths: bool,
     /// The same for a link to another file.
     pub follows_files: bool,
+    /// What a reference leads to is copied as well, and the references of the copy lead there. If it is not in what is
+    /// copied, the copy of it gets the name that the HDF5 library gives it, in the first group of the file.
+    pub follows_references: bool,
     pub has_no_attributes: bool,
 }
 
 impl Group {
     /// Copies an object, which can be in another file, and gives it this name. References to objects outside of the copy lead
-    /// nowhere if it is in another file than the original.
+    /// nowhere if it is in another file than the original, unless it follows them.
     pub fn copy(&self, source: &Object, name: &str, how: Copying) -> Result<()> {
         let (file, address) = match source {
             Object::Group(group) => (&group.file, group.address_now()?),
@@ -77,8 +80,12 @@ impl Group {
             let mut copier = Copier::new(file, std::ptr::eq(&raw const file.store, &raw const self.file.store), how);
             let new = copier.object(hand, address, 0)?;
             *copier.names.entry(new).or_default() += 1;
-            copier.finish(hand)?;
-            hand.insert(&way, Target::Object(new))
+            let others = copier.finish(hand)?;
+            hand.insert(&way, Target::Object(new))?;
+            for other in others {
+                hand.insert(&self.file.root().way(&format!("~obj_pointed_by_{other}"))?, Target::Object(other))?;
+            }
+            Ok(())
         })
     }
 }
@@ -99,6 +106,8 @@ struct Copier<'a> {
     loops: Vec<(u64, String, u64)>,
     /// What has references, which can only be copied when it is known where everything is.
     late: Vec<(u64, Late)>,
+    /// The copies of objects that only references lead to.
+    others: Vec<u64>,
     heaps: GlobalHeaps,
 }
 
@@ -127,12 +136,32 @@ impl<'a> Copier<'a> {
             names: BTreeMap::new(),
             loops: vec![],
             late: vec![],
+            others: vec![],
             heaps: GlobalHeaps::default(),
         }
     }
 
     fn store(&self) -> &'a Store {
         &self.file.store
+    }
+
+    /// Whether references lead to the same places as before.
+    fn keeps_references(&self) -> bool {
+        self.is_same && !self.how.follows_references
+    }
+
+    /// Where a reference to an object leads in the copy, or 0 if it is not there.
+    fn led_to(&mut self, hand: &mut Hand<'_>, address: u64) -> Result<u64> {
+        if let Some(&new) = self.done.get(&address) {
+            return Ok(new);
+        }
+        if address == 0 || !self.how.follows_references {
+            return Ok(0);
+        }
+        let new = self.object(hand, address, 0)?;
+        *self.names.entry(new).or_default() += 1;
+        self.others.push(new);
+        Ok(new)
     }
 
     /// Copies an object, and says where the copy is.
@@ -220,7 +249,7 @@ impl<'a> Copier<'a> {
                         let mut other = Copier::new(&file, false, self.how);
                         let new = other.object(hand, address, level + 1)?;
                         *other.names.entry(new).or_default() += 1;
-                        other.finish(hand)?;
+                        self.others.extend(other.finish(hand)?);
                         found.push((name, Ok(Target::Object(new))));
                         continue;
                     }
@@ -261,7 +290,7 @@ impl<'a> Copier<'a> {
             let order = if header.has_attribute_order { order } else { i as u16 };
             let mut pieces = Pieces::of(store, &message)?;
             let datatype = Datatype::parse(&pieces.datatype)?;
-            if !self.is_same && has_references(&datatype) {
+            if !self.keeps_references() && has_references(&datatype) {
                 late.push(Late::Attribute(order, pieces));
                 continue;
             }
@@ -289,7 +318,7 @@ impl<'a> Copier<'a> {
             }
         }
         if let Some(files) = header.find(kind::EXTERNAL_FILES) {
-            if !self.is_same && has_slots(&datatype) {
+            if !self.is_same && has_slots(&datatype) || !self.keeps_references() && has_references(&datatype) {
                 return unsupported(
                     "texts, lists and references in files without any format cannot be copied to another file",
                 );
@@ -299,7 +328,7 @@ impl<'a> Copier<'a> {
             lines.push(Line::new(kind::LAYOUT, layout_of(header)?.to_vec()));
             return Ok(None);
         }
-        if !self.is_same && has_references(&datatype) {
+        if !self.keeps_references() && has_references(&datatype) {
             let empty = match self.layout(header, &datatype)?.1 {
                 Layout::Compact(bytes) => pen::compact(&vec![0; bytes.len()]),
                 Layout::Chunked(chunks) => hand.index_of(&self.grid(header, &chunks, &datatype), &[])?,
@@ -391,15 +420,15 @@ impl<'a> Copier<'a> {
         };
         let mut all = entries(store, chunks, bytes, &pipeline, &space.shape)?;
         if has_slots(datatype) {
-            pipeline.check()?;
+            pipeline.check(0)?;
             let (mut room, mut desk, mut packed) = (Room::default(), Desk::default(), Packed::default());
             for (_, place) in &mut all {
                 let known = index::Place { address: place.address, len: place.len.into(), mask: place.mask };
                 let mut plain = load(store, &pipeline, bytes, &known, &mut room)?;
                 self.bring(hand, datatype, &mut plain)?;
                 pipeline.apply(&plain, false, &mut desk, &mut packed)?;
-                *place =
-                    Place { address: hand.add(packed.bytes())?, len: packed.bytes().len() as u32, mask: packed.mask };
+                let (address, len) = (hand.add_numbers(packed.bytes())?, packed.bytes().len() as u32);
+                *place = Place { address, len, mask: packed.mask };
             }
             return Ok(all);
         }
@@ -422,7 +451,7 @@ impl<'a> Copier<'a> {
             }
             raw.resize((end - start) as usize, 0);
             store.read_into(&mut raw, start)?;
-            let new = hand.add(&raw)?;
+            let new = hand.add_numbers(&raw)?;
             let (run, others) = rest.split_at(count.max(1));
             run.iter().for_each(|&i| all[i].1.address = all[i].1.address - start + new);
             rest = others;
@@ -445,10 +474,16 @@ impl<'a> Copier<'a> {
                 let number = |at: usize| u32::from_le_bytes([0, 1, 2, 3].map(|i| elements[place + at + i]));
                 let address = |at: usize| u64::from(number(at)) | u64::from(number(at + 4)) << 32;
                 let base = match slot {
-                    Slot::Reference(..) if self.is_same => continue,
+                    Slot::Reference(..) if self.keeps_references() => continue,
                     Slot::Reference(0, 8) => {
-                        let new = self.done.get(&address(0)).copied().unwrap_or(0);
+                        let new = self.led_to(hand, address(0))?;
                         elements[place..place + 8].copy_from_slice(&new.to_le_bytes());
+                        continue;
+                    }
+                    // The heap has the address of the dataset, and which part of it that is.
+                    Slot::Reference(1, 12) => {
+                        let new = self.part_of_dataset(hand, address(0), number(8))?;
+                        elements[place..place + 12].copy_from_slice(&new);
                         continue;
                     }
                     &Slot::Reference(_, size) => {
@@ -482,8 +517,38 @@ impl<'a> Copier<'a> {
         Ok(())
     }
 
-    /// Does what had to wait until everything was copied.
-    fn finish(mut self, hand: &mut Hand<'_>) -> Result<()> {
+    /// Copies what a reference to a part of a dataset has in the heap, and gives back the reference to it.
+    fn part_of_dataset(&mut self, hand: &mut Hand<'_>, address: u64, index: u32) -> Result<[u8; 12]> {
+        let mut new = [0; 12];
+        if address == 0 {
+            return Ok(new);
+        }
+        let mut part = self.heaps.object(self.store(), address, index)?.to_vec();
+        let Some(dataset) = part.first_chunk_mut::<8>() else { return damaged("a reference leads nowhere") };
+        let to = self.led_to(hand, u64::from_le_bytes(*dataset))?;
+        if to != 0 {
+            *dataset = to.to_le_bytes();
+            new.copy_from_slice(&heap(hand, std::iter::once((1, &part[..])))?[4..16]);
+        }
+        Ok(new)
+    }
+
+    /// Does what had to wait until everything was copied. The answer is what has no name yet.
+    fn finish(mut self, hand: &mut Hand<'_>) -> Result<Vec<u64>> {
+        // References can lead to more of both.
+        while !self.loops.is_empty() || !self.late.is_empty() {
+            self.finish_once(hand)?;
+        }
+        // Each object has one name from the beginning.
+        for (object, names) in std::mem::take(&mut self.names) {
+            if names > 1 {
+                hand.count_names(object, names as i32 - 1)?;
+            }
+        }
+        Ok(self.others)
+    }
+
+    fn finish_once(&mut self, hand: &mut Hand<'_>) -> Result<()> {
         for (group, name, target) in std::mem::take(&mut self.loops) {
             let Some(&new) = self.done.get(&target) else { return damaged("a group is missing") };
             *self.names.entry(new).or_default() += 1;
@@ -511,12 +576,6 @@ impl<'a> Copier<'a> {
                 draft.lines.push(line)
             }
             hand.put(draft)?;
-        }
-        // Each object has one name from the beginning.
-        for (object, names) in std::mem::take(&mut self.names) {
-            if names > 1 {
-                hand.count_names(object, names as i32 - 1)?;
-            }
         }
         Ok(())
     }

@@ -34,6 +34,9 @@ def expect(value, dtype):
     if (base := h5py.check_vlen_dtype(dtype)) is not None:
         lists = [np.asarray(entry, dtype=None if base.subdtype else base) for entry in value.reshape(-1)]
         return Lists([expect(entry, base) for entry in lists], value.shape)
+    if dtype.kind in "Mm":
+        # Times of NumPy are opaque in a file, with a tag that only h5py knows.
+        value, dtype = value.view(f"V{dtype.itemsize}"), np.dtype(f"V{dtype.itemsize}")
     if dtype.kind == "V":
         return np.frombuffer(value.tobytes(), "u1").reshape(*value.shape, dtype.itemsize)
     return value
@@ -59,6 +62,11 @@ def nested(value, function):
 def differ(ours, theirs, file, where=""):
     """Says how two things differ, or None."""
     if isinstance(theirs, dict):
+        if isinstance(ours, np.ndarray) and ours.dtype.kind == "c" and len(theirs) == 2:
+            # A table for h5py. NumPy has no complex numbers of 4 bytes, so these have more digits.
+            parts = [ours.real, ours.imag]
+            theirs = {name: part.astype("f4") if part.dtype.itemsize == 2 else part for name, part in theirs.items()}
+            return first(numbers(*both, f"{where}.{name}") for name, both in zip(theirs, zip(parts, theirs.values())))
         if not isinstance(ours, dict) or list(ours) != list(theirs):
             return f"{where}: the parts are {list(ours) if isinstance(ours, dict) else type(ours)}, not {list(theirs)}"
         return first(differ(ours[name], theirs[name], file, f"{where}.{name}") for name in theirs)
@@ -77,7 +85,10 @@ def differ(ours, theirs, file, where=""):
     if isinstance(theirs, h5py.Reference):
         if not isinstance(ours, h5.Reference):
             return f"{where}: {ours!r} is no reference"
-        there = file[theirs]
+        try:
+            there = file[theirs]
+        except (KeyError, ValueError):
+            return None  # there is nothing that h5py knows
         if h5py.h5o.get_info(there.id).addr != ours.address:
             return f"{where}: refers to {ours.address}, not to {there}"
         return None

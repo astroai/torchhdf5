@@ -110,7 +110,7 @@ impl PyGroup {
     /// Calls a function with the path of everything below this group, until it returns something else than None, which is
     /// the answer. A group comes before what is in it, and otherwise the names are in order. See `walk` for the rest.
     fn visit<'py>(&self, py: Python<'py>, work: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
-        for (path, _) in self.in_order(py)? {
+        for (path, _) in away(py, || self.group.walk(false))? {
             let answer = work.call1((path,))?;
             if !answer.is_none() {
                 return Ok(Some(answer));
@@ -121,7 +121,7 @@ impl PyGroup {
 
     /// Does what `visit` does, for a function that also gets the group or the dataset itself.
     fn visititems<'py>(&self, py: Python<'py>, work: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
-        for (path, object) in self.in_order(py)? {
+        for (path, object) in away(py, || self.group.walk(false))? {
             let way = self.join(&path);
             let answer = work.call1((path, wrap(py, self.home.clone(), object, way)?))?;
             if !answer.is_none() {
@@ -145,29 +145,16 @@ impl PyGroup {
         Ok(links)
     }
 
-    /// The paths of all groups and datasets below this one, each with its object, and those closer to it first. Links to
-    /// other places are not followed. An object with several names comes once, or with `all_names` once for each name of a
-    /// dataset.
+    /// The paths of all groups and datasets below this one, each with its object: a group before what is in it, and
+    /// otherwise by name, as for `visititems`. Links to other places are not followed. An object with several names comes
+    /// with the first of them. With `all_names`, a dataset also comes with the others.
     #[pyo3(signature = (*, all_names=false))]
     fn walk(&self, py: Python<'_>, all_names: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
-        let (mut found, others) = away(py, || self.group.walk_all())?;
-        if all_names && !others.is_empty() {
-            let datasets = found.iter().filter_map(|(_, object)| match object {
-                Object::Dataset(dataset) => Some((dataset.about.address, dataset.clone())),
-                _ => None,
-            });
-            let datasets: HashMap<u64, Dataset> = datasets.collect();
-            let others =
-                others.into_iter().filter_map(|again| Some((again.path, datasets.get(&again.address)?.clone())));
-            found.extend(others.map(|(path, dataset)| (path, Object::Dataset(dataset))));
-        }
-        found
-            .into_iter()
-            .map(|(path, object)| {
-                let (way, object) = (self.join(&path), self.group.named(&path, object));
-                Ok((path, wrap(py, self.home.clone(), object, way)?))
-            })
-            .collect()
+        let give = |(path, object): (String, Object)| {
+            let way = self.join(&path);
+            Ok((path, wrap(py, self.home.clone(), object, way)?))
+        };
+        away(py, || self.group.walk(all_names))?.into_iter().map(give).collect()
     }
 
     /// Everything that `walk` finds, in memory: a dict for each group, with what `dataset[...]` is for each dataset.
@@ -423,7 +410,8 @@ impl PyGroup {
     /// this `name`. Chunks are copied as they are, without unpacking.
     ///
     /// With `shallow`, groups in a group are empty. With `expand_soft`, what a link to a path leads to is copied, and not the
-    /// link, and with `expand_external` the same for a link to another file.
+    /// link, and with `expand_external` the same for a link to another file. With `expand_refs`, what references lead to is
+    /// copied too, and gets a name such as `~obj_pointed_by_800` in the root if it is not in the copy anyway.
     #[pyo3(signature = (source, dest, name=None, shallow=false, expand_soft=false, expand_external=false,
                         expand_refs=false, without_attrs=false))]
     #[expect(clippy::too_many_arguments)]
@@ -439,13 +427,11 @@ impl PyGroup {
         expand_refs: bool,
         without_attrs: bool,
     ) -> PyResult<()> {
-        if expand_refs {
-            return Err(Error::Unsupported("copies of what references lead to are not made yet".into()).into());
-        }
         let how = Copying {
             is_shallow: shallow,
             follows_paths: expand_soft,
             follows_files: expand_external,
+            follows_references: expand_refs,
             has_no_attributes: without_attrs,
         };
         let path = source.extract::<String>().ok();
@@ -469,7 +455,8 @@ impl PyGroup {
         match (object, &path) {
             (Some(object), _) => away(py, || group.copy(&object, &name, how))?,
             (None, Some(path)) => {
-                if away(py, || self.group.target(path))?.is_none() {
+                // The path of a group itself, such as "/", ends without a link.
+                if away(py, || Ok(self.group.target(path)?.is_none() && self.group.place_of(path)?.is_none()))? {
                     return Err(PyKeyError::new_err(path.clone()));
                 }
                 away(py, || group.copy_path(&self.group, path, &name, how))?;
@@ -534,30 +521,6 @@ impl PyGroup {
             None => return Err(PyKeyError::new_err(name.to_string())),
         };
         PyAttributes { home: self.home.clone(), attributes }.update(Some(attrs), None)
-    }
-
-    /// What is below this group: each group before what is in it, and otherwise by name.
-    fn in_order(&self, py: Python<'_>) -> PyResult<Vec<(String, Object)>> {
-        let (mut found, others) = away(py, || self.group.walk_all())?;
-        // A dataset with several names comes with the first one of them in this order.
-        let mut first: HashMap<u64, String> = HashMap::new();
-        for Again { path, address, .. } in others {
-            match first.entry(address) {
-                Entry::Occupied(mut known) if path.split('/').lt(known.get().split('/')) => _ = known.insert(path),
-                Entry::Occupied(_) => {}
-                Entry::Vacant(place) => _ = place.insert(path),
-            }
-        }
-        for (path, object) in &mut found {
-            if let Object::Dataset(dataset) = object
-                && let Some(other) = first.remove(&dataset.about.address)
-                && other.split('/').lt(path.split('/'))
-            {
-                *path = other;
-            }
-        }
-        found.sort_by(|(one, _), (other, _)| one.split('/').cmp(other.split('/')));
-        Ok(found.into_iter().map(|(path, object)| (path.clone(), self.group.named(&path, object))).collect())
     }
 
     pub fn want(&self, path: Option<String>) -> Wanted {

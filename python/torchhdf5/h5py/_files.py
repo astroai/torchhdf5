@@ -225,19 +225,28 @@ class File(Group):
             raise ValueError("Invalid mode; must be one of r, r+, w, w-, x, a")
         if locking not in (None, True, False, "true", "false", "best-effort"):
             raise ValueError(f"Unsupported locking value: {locking}")
-        if fs_strategy not in (None, "fsm", "page", "aggregate", "none"):
+        if fs_strategy is not None and fs_strategy not in STRATEGIES:
             raise ValueError("Invalid file space strategy type")
         if fs_strategy is not None and (mode in ("r", "r+") or mode == "a" and os.path.exists(name)):
             raise ValueError("Unable to set file space strategy of an existing file")
         _check_userblock(userblock_size, mode)
         is_object = hasattr(name, "read") and hasattr(name, "seek")
         _check_driver(driver, is_object, kwds)
+        is_new = mode in ("w", "x") or mode == "a" and not is_object and not os.path.exists(name)
+        if is_new and page_buf_size and fs_strategy != "page":
+            raise OSError('Unable to synchronously create file (only files with fs_strategy="page" have pages)')
         in_parts = {"driver": driver, **kwds} if driver in ("family", "split") else {}
         if driver == "family":
             in_parts.setdefault("memb_size", USUAL_PART)
         swmr = bool(swmr) and mode == "r"
         order = _config.track_order if track_order is None else track_order
         new = {"track_order": bool(order), "userblock_size": userblock_size or 0, "libver": _versions(libver)}
+        if fs_strategy is not None:
+            new |= {"fs_strategy": fs_strategy, "fs_persist": bool(fs_persist), "fs_threshold": fs_threshold}
+            new |= {"fs_page_size": fs_page_size} if fs_page_size and fs_strategy == "page" else {}
+        # Where new things go, in an old file as well.
+        new |= {"alignment_threshold": alignment_threshold, "alignment_interval": alignment_interval}
+        new |= {"meta_block_size": meta_block_size}
         new = new if mode != "r" else {}
         path = name if is_object else os.fsdecode(name)
         first = _first_part(path, **in_parts) if in_parts else path
@@ -273,6 +282,10 @@ class File(Group):
         access = {"cache": (0, *cache), "file_locking": LOCKING[locking]}
         access["alignment"] = alignment_threshold, alignment_interval
         access["meta_block_size"] = 2048 if meta_block_size is None else meta_block_size
+        strategy, _, _, page = shared.native._habit
+        if page_buf_size and strategy == STRATEGIES["page"]:
+            # A program that keeps pages in memory has room for whole ones, and for one at least.
+            access["page_buffer_size"] = max(page_buf_size // page, 1) * page, min_meta_keep, min_raw_keep
         if driver == "family":
             access["fapl_family"] = kwds.get("memb_size", USUAL_PART), None
         shared.notes.setdefault("access", access)
@@ -362,6 +375,8 @@ class File(Group):
 
 # How many chunks the HDF5 library would keep for each dataset, how many bytes, and which of them go first.
 CACHE = (8191, 1 << 23, 0.75)
+# How a file can use its room.
+STRATEGIES = {"fsm": 0, "page": 1, "aggregate": 2, "none": 3}
 # How many bytes are in each part of a family.
 USUAL_PART = 2**31 - 1
 # Whether a file is locked, and whether it is fine if the system cannot do that.

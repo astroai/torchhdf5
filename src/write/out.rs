@@ -31,8 +31,18 @@ pub trait Out {
         OF_CHUNKS
     }
 
+    /// Whether the file has pages, so that no structure may be on two of them if it is shorter than one.
+    fn has_pages(&self) -> bool {
+        false
+    }
+
     /// Room for so many bytes at a multiple of `unit`. The answer is where that is.
     fn aligned(&mut self, bytes: u64, unit: u64) -> u64;
+
+    /// The same for the elements of a dataset, which some files keep apart from everything else.
+    fn for_numbers(&mut self, bytes: u64, unit: u64) -> u64 {
+        self.aligned(bytes, unit)
+    }
 
     fn write_at(&mut self, bytes: &[u8], at: u64) -> Result<()>;
 

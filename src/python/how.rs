@@ -41,6 +41,7 @@ pub struct More {
     raw: Option<Vec<Part>>,
     /// Where to look first for other files.
     folders: Folders,
+    allows_unknown: bool,
 }
 
 impl How<'_> {
@@ -65,7 +66,8 @@ impl How<'_> {
         };
         let most = self.most.as_ref().map(|most| most.iter().map(|most| most.map(|most| most as u64)).collect());
         let How { shuffle, checksum, forgets_order, .. } = *self;
-        let (codec, More { fill_time, time, scale, raw, folders }) = (self.codec.clone(), self.more.clone());
+        let (codec, More { fill_time, time, scale, raw, folders, allows_unknown }) =
+            (self.codec.clone(), self.more.clone());
         if scale == Some(None) && matches!(Datatype::parse(&kind.message())?.class, Class::Float(_)) {
             return Err(PyValueError::new_err("scaleoffset for floats is the number of decimal places that stay"));
         }
@@ -73,6 +75,7 @@ impl How<'_> {
         let (kind, parts) = (Some(kind), None);
         Ok(Packing {
             codec,
+            allows_unknown,
             split,
             shuffle,
             scale,
@@ -297,7 +300,7 @@ pub fn codec(name: Option<&Bound<'_, PyAny>>, more: Option<&Bound<'_, PyAny>>) -
 
 /// What h5py also takes for a new dataset. Some of it changes nothing here.
 pub fn more_of_h5py(options: Option<&Bound<'_, PyDict>>) -> PyResult<More> {
-    const TUNING: [&str; 4] = ["rdcc_nbytes", "rdcc_nslots", "rdcc_w0", "allow_unknown_filter"];
+    const TUNING: [&str; 3] = ["rdcc_nbytes", "rdcc_nslots", "rdcc_w0"];
     let mut more = More { folders: folders_of(None, None), ..More::default() };
     for (name, value) in options.into_iter().flatten() {
         let name: String = name.extract()?;
@@ -322,6 +325,7 @@ pub fn more_of_h5py(options: Option<&Bound<'_, PyDict>>) -> PyResult<More> {
                     Err(_) => value.extract::<Option<i32>>()?.map(Some),
                 }
             }
+            "allow_unknown_filter" => more.allows_unknown = value.extract::<Option<bool>>()?.unwrap_or(false),
             name if TUNING.contains(&name) => {}
             "external" => more.raw = parts_of(&value)?,
             "efile_prefix" => more.folders.raw = folders_of(value.extract()?, None).raw,
