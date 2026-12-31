@@ -196,12 +196,18 @@ mod tests {
                 }
                 Ok(())
             };
-            until_sure(&[&file], work, result).unwrap();
-            count.get()
+            let done = until_sure(&[&file], work, result);
+            (done, count.get())
         };
-        assert_eq!(tries(&[1]), 1);
-        assert_eq!(tries(&[10, 1]), 2);
-        assert!(tries(&[10, 11]) >= 4);
+        assert!(matches!(tries(&[1]), (Ok(()), 1)));
+        assert!(matches!(tries(&[10, 1]), (Ok(()), 2)));
+        let start = Instant::now();
+        let (done, count) = tries(&[10, 11]);
+        // macOS and Windows can make pauses that are a lot longer than they should be, and then the time is over first.
+        let is_over = |error: Error| {
+            !cfg!(target_os = "linux") && start.elapsed() >= PATIENCE && error.text() == changes_all_the_time().text()
+        };
+        assert!(count >= 4 && done.err().is_none_or(is_over), "{count} tries in {:?}", start.elapsed());
         fs::remove_file(&path).unwrap();
     }
 }
