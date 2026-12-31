@@ -7,7 +7,8 @@ how to work on it, and [docs/safety.md](docs/safety.md) what it promises.
   and NumPy. It knows nothing about astronomy. It stands on [bolide](https://github.com/astroai/bolide) at `0f38c1bb`,
   which is in its `main`.
 - **State.** 2,276 tests for Python pass on Linux with the two sets of files below, and 52 for Rust. h5py's own tests and
-  those of eleven packages that use h5py run on it. It answers 6 times as fast as h5py. It is not on PyPI.
+  those of eleven packages that use h5py run on it. GitHub runs all tests that need no other files on Linux with x86 and
+  ARM, on macOS and on Windows. It answers 6 times as fast as h5py. It is not on PyPI.
 - **What is new.** Files in several parts, as the drivers `family` and `split` of h5py write them, can be read, written and
   changed. So can virtual datasets of any form that the HDF5 library allows. It writes szip. It reads files with an image of
   the metadata cache, some of which HDF5 2.0 itself refuses. `device=` also takes the devices and shardings of JAX.
