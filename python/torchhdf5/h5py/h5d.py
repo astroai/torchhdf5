@@ -284,7 +284,8 @@ def create(loc, name, tid, space, dcpl=None, lcpl=None, dapl=None, gcpl=None):
         for vspace, file, dataset, source in dcpl._sources:
             # The source may get longer than it was when somebody looked at it.
             part = VirtualSource(file, dataset, shape=source._least(), maxshape=source._most)
-            layout[vspace._index()] = part[source._index()]
+            for here, there in h5s.pairs(vspace, source):
+                layout[here] = part[there]
         return group.create_virtual_dataset(path_of(name), layout, options.get("fillvalue")).id
     if space.shape is not None and space._most != space.shape:
         options["maxshape"] = space._most

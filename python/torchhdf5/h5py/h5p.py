@@ -355,6 +355,10 @@ class PropDCID(PropOCID):
 
     def set_virtual(self, vspace, src_file, src_dset, src_space):
         """Says which elements of a new virtual dataset are where in another one."""
+        if h5s.SEL_POINTS in (vspace.get_select_type(), src_space.get_select_type()):
+            raise ValueError(
+                "Invalid mapping selections (point selections not currently supported with virtual datasets)"
+            )
         self._values["layout"] = h5d.VIRTUAL
         self._sources.append(VDSmap(vspace.copy(), os.fsdecode(src_file), path_of(src_dset), src_space.copy()))
 

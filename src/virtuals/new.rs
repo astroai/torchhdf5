@@ -270,6 +270,7 @@ impl Selection {
             Selection::Nothing => return pen.u32(0).u32(1).u64(0),
             Selection::All => return pen.u32(3).u32(1).u64(0),
             Selection::Slabs(slabs) => slabs,
+            Selection::Blocks(blocks) => return write_blocks(blocks, pen),
         };
         // Version 2 has eight bytes for each number, and all programs know it that know virtual datasets.
         let pen = pen.u32(2).u32(2).put(&[1]).u32(4 + 32 * slabs.len() as u32).u32(slabs.len() as u32);
@@ -278,6 +279,24 @@ impl Selection {
             pen.u64(slab.count.unwrap_or(u64::MAX)).u64(slab.block.unwrap_or(u64::MAX))
         })
     }
+}
+
+/// Blocks as a list of their first and last elements. Version 1 has four bytes for each number, and version 3, which came
+/// with HDF5 1.12, as many as they need.
+fn write_blocks(blocks: &[Block], pen: Pen) -> Pen {
+    let axes = blocks.first().map_or(0, Vec::len);
+    let numbers = |block: &Block| {
+        let firsts = block.iter().map(|side| side.0);
+        firsts.chain(block.iter().map(|side| side.0 + side.1 - 1)).collect::<Vec<_>>()
+    };
+    let numbers: Vec<u64> = blocks.iter().flat_map(numbers).collect();
+    if let Some(small) = numbers.iter().map(|&number| u32::try_from(number).ok()).collect::<Option<Vec<_>>>() {
+        let bytes = 8 + 4 * small.len();
+        let pen = pen.u32(2).u32(1).u32(0).u32(bytes as u32).u32(axes as u32).u32(blocks.len() as u32);
+        return small.into_iter().fold(pen, Pen::u32);
+    }
+    let pen = pen.u32(2).u32(3).put(&[0, 8]).u32(axes as u32).u64(blocks.len() as u64);
+    numbers.into_iter().fold(pen, Pen::u64)
 }
 
 /// These elements of a dataset, as the heap of a file has them for a reference to a part of it.
@@ -315,13 +334,8 @@ pub fn region(requests: &[Request], shape: &[u64]) -> Result<Vec<u8>> {
     if boxes.is_empty() {
         return Ok(Selection::Nothing.write(Pen::default()).0);
     }
-    let bytes = 8 + boxes.len() * shape.len() * 8;
-    let pen = Pen::default().u32(2).u32(1).u32(0).u32(bytes as u32).u32(shape.len() as u32).u32(boxes.len() as u32);
-    let corner = |pen: Pen, one: &Vec<Range<u64>>| {
-        let pen = one.iter().fold(pen, |pen, side| pen.u32(side.start as u32));
-        one.iter().fold(pen, |pen, side| pen.u32(side.end as u32 - 1))
-    };
-    Ok(boxes.iter().fold(pen, corner).0)
+    let block = |one: &Vec<Range<u64>>| one.iter().map(|side| (side.start, side.end - side.start)).collect();
+    Ok(write_blocks(&boxes.iter().map(block).collect::<Vec<Block>>(), Pen::default()).0)
 }
 
 /// Elements of an axis as pieces without gaps.
@@ -408,7 +422,8 @@ mod tests {
     fn what_is_written_can_be_read() {
         let slab = Slab { start: 3, stride: 5, count: Some(4), block: Some(2) };
         let slabs = vec![slab.clone(), Slab { count: None, ..slab }];
-        for source in [Selection::Nothing, Selection::All, Selection::Slabs(slabs.clone())] {
+        let blocks = |far| Selection::Blocks(vec![vec![(0, 2), (1, 3)], vec![(far, 1), (0, 9)]]);
+        for source in [Selection::Nothing, Selection::All, Selection::Slabs(slabs.clone()), blocks(5), blocks(1 << 40)] {
             let one = Mapping { file: ".".into(), path: "/x".into(), source, here: Selection::Slabs(slabs.clone()) };
             let found = Mapping::parse(&pack(&[one.clone(), one.clone()]), Sizes { offset: 8, length: 8 }).unwrap();
             assert_eq!(format!("{found:?}"), format!("{:?}", [one.clone(), one]));

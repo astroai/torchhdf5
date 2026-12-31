@@ -116,10 +116,24 @@ class SpaceID(ObjectID):
             return tuple(map(self._chosen.index, range(len(self.shape))))
         axes = self._axes()
         if axes is None:
-            raise NotImplementedError("points, or parts of several forms, as a part of a virtual dataset")
+            return None
         return tuple(
             slice(0, length) if self._chosen is None else places.tolist() for length, places in zip(self.shape, axes)
         )
+
+    def _rows(self):
+        """The first element of each run of elements along the last axis, in their order, and how many are in each run."""
+        axes = self._axes()
+        if axes is None:
+            points = self._points()
+            is_next = (np.diff(points, axis=0) == [0] * (len(self.shape) - 1) + [1]).all(1)
+            starts = np.concatenate([[0], np.flatnonzero(~is_next) + 1])
+            return points[starts], np.diff([*starts, len(points)])
+        if not axes:
+            return np.zeros((1, 0), int), np.ones(1, int)
+        runs = np.array(_runs(axes[-1]), dtype=np.int64).reshape(-1, 2)
+        firsts = np.stack(np.meshgrid(*axes[:-1], runs[:, 0], indexing="ij"), -1).reshape(-1, len(axes))
+        return firsts, np.resize(runs[:, 1] - runs[:, 0] + 1, len(firsts))
 
     def _least(self):
         """The shape, or a longer one if the selection goes beyond it."""
@@ -133,6 +147,14 @@ class SpaceID(ObjectID):
         """A space for an index as torchhdf5 has it for a virtual dataset. If nobody knows the shape, it is just large enough."""
         if index is Ellipsis:
             return cls(() if shape is None else shape, maxshape)
+        if isinstance(index, list):
+            # One for each block.
+            found = cls(tuple(max(side.stop for side in sides) for sides in zip(*index)) if shape is None else shape)
+            found._most = maxshape or found.shape
+            found._chosen = np.zeros(found.shape, bool)
+            for block in index:
+                found._chosen[block] = True
+            return found
         ends = [side.stop if isinstance(side, slice) else max(side) + 1 for side in index]
         found = cls(tuple(1 if end == UNLIMITED else end for end in ends) if shape is None else shape, maxshape)
         if any(isinstance(side, list) for side in index):
@@ -340,6 +362,47 @@ def _blocks_of(mask):
             for first, last in _blocks_of(mask[rows[start]]):
                 yield (int(rows[start]), *first), (int(rows[end - 1]), *last)
             start = end
+
+
+def pairs(here, there):
+    """Indexes for two selections of as many elements, which belong together in their order. If both have the same form, it is
+    one index for each, and otherwise there is one for each piece of a row.
+    """
+    ours, theirs = here._index(), there._index()
+    if ours is not None and theirs is not None:
+        sizes = _sizes(ours)
+        if UNLIMITED in sizes or sizes == _sizes(theirs):
+            return [(ours, theirs)]
+    (ours, some), (theirs, others) = here._rows(), there._rows()
+    ends, other_ends = some.cumsum(), others.cumsum()
+    if ends[-1:].tolist() != other_ends[-1:].tolist():
+        raise ValueError("the two sides have a different number of elements")
+    cuts = np.union1d([0], np.concatenate([ends, other_ends]))
+    starts, lengths = cuts[:-1], np.diff(cuts)
+
+    def pieces(firsts, some, ends):
+        rows = ends.searchsorted(starts, "right")
+        places = firsts[rows]
+        places[:, -1:] += (starts - ends[rows] + some[rows])[:, None]
+        for place, length in zip(places.tolist(), lengths.tolist()):
+            yield tuple(slice(first, first + 1) for first in place[:-1]) + tuple(
+                slice(first, first + length) for first in place[-1:]
+            )
+
+    return list(zip(pieces(ours, some, ends), pieces(theirs, others, other_ends)))
+
+
+def _sizes(index):
+    """How many elements an index has along the axes where it has not just one."""
+    sizes = [
+        len(side)
+        if isinstance(side, list)
+        else UNLIMITED
+        if side.stop == UNLIMITED
+        else len(range(*side.indices(side.stop)))
+        for side in index
+    ]
+    return [size for size in sizes if size != 1]
 
 
 def _limits(maxshape):

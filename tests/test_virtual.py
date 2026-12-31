@@ -10,6 +10,7 @@ import pytest
 import torch
 
 import torchhdf5 as h5
+import torchhdf5.h5py as mine
 from compare import compare
 
 LIBRARIES = {"ours": h5, "theirs": h5py}
@@ -95,8 +96,8 @@ def test_many_parts(folder, version):
         for name in ("stacked", "joined", "some/steps", "endless", "rows", "numbers", "from_own"):
             one, other = ours[name].virtual_sources(), theirs[name].virtual_sources()
             assert len(one) == len(other), name
-            for ours_, theirs_, mine in zip(one, other, again[name].virtual_sources(), strict=True):
-                assert ours_[1:3] == theirs_[1:3] == mine[1:3]
+            for ours_, theirs_, native in zip(one, other, again[name].virtual_sources(), strict=True):
+                assert ours_[1:3] == theirs_[1:3] == native[1:3]
                 assert elements(ours_.vspace) == elements(theirs_.vspace)
                 if theirs_.src_space.get_select_type() != h5py.h5s.SEL_ALL:
                     assert elements(ours_.src_space) == elements(theirs_.src_space)
@@ -306,3 +307,105 @@ def test_errors(folder):
         assert list(file) == ["empty", "plain"]
     assert read(folder / "new.h5", "empty").tolist() == [[8, 8], [8, 8]]
     assert os.path.getsize(folder / "new.h5") < 20_000
+
+
+def selections(dice, shape, count=None):
+    """Some elements of a dataset, as several hyperslabs that can be anywhere, or as a single box of so many elements."""
+    space = h5py.h5s.create_simple(shape)
+    if count is not None:
+        sides = [(rows, count // rows) for rows in range(1, count + 1) if count % rows == 0]
+        sides = [(rows, columns) for rows, columns in sides if rows <= shape[0] and columns <= shape[1]]
+        if not sides:
+            return None
+        rows, columns = dice.choice(sides)
+        space.select_hyperslab((dice.randint(0, shape[0] - rows), dice.randint(0, shape[1] - columns)), (rows, columns))
+        return space
+    for i in range(dice.randint(1, 4)):
+        size = [dice.randint(1, length) for length in shape]
+        start = [dice.randint(0, length - many) for length, many in zip(shape, size, strict=True)]
+        how = dice.choice([h5py.h5s.SELECT_OR, h5py.h5s.SELECT_XOR]) if i else h5py.h5s.SELECT_SET
+        space.select_hyperslab(tuple(start), tuple(size), op=how)
+    return space
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_parts_of_any_form(folder, seed):
+    """Those that only the HDF5 library writes: elements that are no regular blocks, and in another shape than here."""
+    dice = random.Random(seed)
+    with h5py.File(folder / "source.h5", "w") as file:
+        file["image"], file["row"] = np.arange(7 * 9).reshape(7, 9), np.arange(63) + 100
+        file["room"] = np.arange(3 * 4 * 5).reshape(3, 4, 5) + 200
+    made = 0
+    for library in (h5py, mine):
+        dice.seed(seed)
+        with library.File(folder / f"{library.__name__}.h5", "w", libver="latest") as file:
+            for i in range(12):
+                there_name = dice.choice(["image", "row", "room"])
+                there = selections(dice, {"image": (7, 9), "row": (63,), "room": (3, 4, 5)}[there_name])
+                count = there.get_select_npoints()
+                here = selections(dice, (8, 10), count) if dice.random() < 0.5 else there.copy()
+                if not count or here is None:
+                    continue
+                shape = here.shape
+                made += 1
+                spaces = here, there
+                if library is not h5py:
+                    spaces = [library.h5s.create_simple(space.shape) for space in spaces]
+                    for space, known in zip(spaces, (here, there), strict=True):
+                        space.select_none()
+                        for first, last in known.get_select_hyper_blocklist():
+                            size = tuple((last - first + 1).tolist())
+                            space.select_hyperslab(tuple(first.tolist()), size, op=library.h5s.SELECT_OR)
+                about = library.h5p.create(library.h5p.DATASET_CREATE)
+                about.set_fill_value(np.array(-1))
+                about.set_virtual(spaces[0], b"source.h5", there_name.encode(), spaces[1])
+                kind = library.h5t.py_create(np.dtype("i8"))
+                library.h5d.create(file.id, f"v{i}".encode(), kind, library.h5s.create_simple(shape), about)
+    assert made > 8
+    assert compare(folder / "h5py.h5") == []
+    assert compare(folder / "torchhdf5.h5py.h5") == []
+    assert compare(folder / "torchhdf5.h5py.h5", against=folder / "h5py.h5") == []
+    with h5.File(folder / "h5py.h5") as file, h5py.File(folder / "h5py.h5") as theirs:
+        for name, data in file.items():
+            whole = theirs[name][()]
+            for _ in range(5):
+                index = tuple(slice(dice.randrange(length), None, dice.randint(1, 3)) for length in whole.shape)
+                assert np.array_equal(data[index], whole[index])
+            rows = [dice.randrange(len(whole)) for _ in range(4)]
+            assert np.array_equal(data[rows], whole[rows])
+        first = next(iter(file))
+        with h5.File(folder / "copy.h5", "w") as copy:
+            file.copy(first, copy, "v")
+        assert np.array_equal(read(folder / "copy.h5"), theirs[first][()])
+        with mine.File(folder / "h5py.h5") as ours:
+            for name in ours:
+                (one,), (other,) = ours[name].virtual_sources(), theirs[name].virtual_sources()
+                assert one[1:3] == other[1:3]
+                assert one.vspace._mask().tolist() == chosen(other.vspace, one.vspace.shape).tolist()
+                assert one.src_space._mask().tolist() == chosen(other.src_space, one.src_space.shape).tolist()
+
+
+def chosen(space, shape):
+    """Which elements of a dataset a space of h5py selects."""
+    mask = np.zeros(shape, bool)
+    for first, last in space.get_select_hyper_blocklist():
+        mask[tuple(slice(a, b + 1) for a, b in zip(first, last, strict=True))] = True
+    return mask
+
+
+def test_a_place_of_another_shape(folder):
+    with h5py.File(folder / "source.h5", "w") as file:
+        file["row"], file["image"] = np.arange(24), np.arange(24).reshape(2, 12)
+    for library in (h5py, mine):
+        with library.File(folder / f"{library.__name__}.h5", "w") as file:
+            layout = library.VirtualLayout((9, 6), "i4")
+            layout[1:5] = library.VirtualSource("source.h5", "row", (24,))
+            layout[5:7, ::2] = library.VirtualSource("source.h5", "row", (24,))[3:9]
+            layout[[0, 7, 8], 1:3] = library.VirtualSource("source.h5", "image", (2, 12))[:, 2:5]
+            with pytest.raises(ValueError, match="numbers? of elements"):
+                layout[1:5] = library.VirtualSource("source.h5", "row", (24,))[1:]
+            file.create_virtual_dataset("v", layout, fillvalue=-1)
+        assert np.array_equal(read(folder / "h5py.h5"), read(folder / f"{library.__name__}.h5"))
+    layout = h5.VirtualLayout((9, 6), "i4")
+    with pytest.raises(ValueError, match="do not fit"):
+        layout[1:5] = h5.VirtualSource("source.h5", "row", (24,))
