@@ -228,7 +228,8 @@ impl File {
     /// the numbers of the parts, such as `data-%05d.h5`.
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Arc<File>> {
         let path = path.as_ref();
-        let first = bolide_base::File::open(parts::first_part(path).as_deref().unwrap_or(path))?;
+        let part = parts::first_part(path);
+        let first = bolide_base::File::open(part.as_deref().unwrap_or(path))?;
         if !options.while_written {
             claim::check(first.file(), path, options.locks)?;
         }
@@ -237,7 +238,7 @@ impl File {
         let (disk, source) = of(first);
         let open = || {
             let (door, near) = Door::new(Disk::One(disk.clone()), source.clone());
-            let store = Store::open(Place::Near(near), Some(door), seen)?;
+            let store = Store::open_first(Place::Near(near), Some(door), seen, part.is_some())?;
             let whole_path = Some(path.to_path_buf());
             let Some(kind) = store.parts() else { return Self::over(store, whole_path, options, |_| Ok(())) };
             let open = |path: &Path| Ok(of(bolide_base::File::open(path)?));
@@ -266,14 +267,6 @@ impl File {
         if store.parts().is_some() && !store.has_parts {
             return unsupported(
                 "this is the first part of a file in several parts, and only a path leads to the others",
-            );
-        }
-        let has_image =
-            |extension| store.look(|| Ok(Header::read(&store, extension)?.find(kind::CACHE_IMAGE).is_some()));
-        if store.extension().map_or(Ok(false), has_image)? {
-            return unsupported(
-                "the structures of this file are in an image of a cache, which cannot be read yet. The image goes away \
-                 when the HDF5 library opens the file to write and closes it",
             );
         }
         // Windows only tells of changes when the other program closes the file.

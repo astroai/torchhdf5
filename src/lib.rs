@@ -18,6 +18,7 @@ mod flow;
 mod glance;
 mod hash;
 mod heap;
+mod image;
 mod index;
 mod join;
 mod layout;

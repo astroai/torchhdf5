@@ -70,8 +70,8 @@ zstd, bzip2, bitshuffle, blosc and blosc2, and those of some fields: ZFP (simula
 satellites) and VBZ (signals of nanopores). It writes gzip, zstd, lz4, lzf, szip, bzip2, bitshuffle, blosc and scaleoffset.
 Others can be [functions in Python, or plugins](docs/writing.md#other-filters) for the HDF5 library, such as SZ and SPERR.
 
-It does not read floats of more than 64 bits unless you ask for `dtype="float64"`,
-selections of single points in virtual datasets, and files with an image of the metadata cache.
+It also reads files in several parts and those with an image of the metadata cache. It does not read floats of more than 64
+bits unless you ask for `dtype="float64"`.
 
 ## Work on it
 

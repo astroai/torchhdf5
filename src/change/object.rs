@@ -181,7 +181,7 @@ impl File {
             let (file, live) = of(claim.disk.clone());
             let mut disk = Disk::One(file.clone());
             let (mut door, near) = Door::new(disk.clone(), live.clone());
-            let mut store = Store::open(Place::Near(near), None, None)?;
+            let mut store = Store::open_first(Place::Near(near), None, None, parts::first_part(path).is_some())?;
             if let Some(kind) = store.parts() {
                 let more = |path: &Path| {
                     let file = OpenOptions::new().read(true).write(true).open(path);

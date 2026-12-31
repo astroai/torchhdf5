@@ -21,6 +21,7 @@ use crate::door::{Door, Held};
 use crate::error::{Error, Result, damaged, unsupported};
 use crate::glance::{self, Kind as Glance};
 use crate::hash::{Map, Set};
+use crate::image::Image;
 use crate::look::{self, Again, Eye, Look, Within};
 use crate::near::{Coming, Part, Parts, part_of};
 use crate::object::{Header, kind};
@@ -376,6 +377,8 @@ pub struct Store {
     /// Another program has the file open to write, or ended without closing it.
     pub is_open_elsewhere: bool,
     parts: Option<parts::Kind>,
+    /// Structures that are somewhere else than their address says.
+    image: Option<Image>,
     /// All of these parts are here.
     pub has_parts: bool,
     /// The file says that a program writes to it in the order in which others can read it (SWMR).
@@ -409,6 +412,12 @@ pub struct Store {
 impl Store {
     /// `disk` is the same file, if the system has it, and `seen` its version, see [`Held::version_at_rest`].
     pub fn open(place: Place, disk: Option<Arc<Door>>, seen: Option<Version>) -> Result<Self> {
+        Self::open_first(place, disk, seen, false)
+    }
+
+    /// The same, and `is_part` says that the name of the file is that of a family of files. Those of HDF5 1.6 do not say so
+    /// themselves.
+    pub fn open_first(place: Place, disk: Option<Arc<Door>>, seen: Option<Version>, is_part: bool) -> Result<Self> {
         let here: Arc<Here> = Arc::default();
         let place = match place {
             Place::Near(source) => Origin::Near(Arc::new(Timed(source))),
@@ -428,6 +437,7 @@ impl Store {
             head: Lock::default(),
             is_open_elsewhere: false,
             parts: None,
+            image: None,
             has_parts: false,
             is_shared: AtomicBool::new(false),
             is_told: true,
@@ -445,7 +455,7 @@ impl Store {
             changes_of_ours: None,
         };
         store.ask_for_ends();
-        let may_have_parts = |head: &Head| head.parts.is_some() || head.extension.is_some();
+        let may_have_parts = |head: &Head| is_part || head.parts.is_some() || head.extension.is_some();
         let (head, is_open_elsewhere) = store.look(|| {
             let (head, end, is_open_elsewhere) = store.read_head()?;
             if !may_have_parts(&head) {
@@ -457,9 +467,12 @@ impl Store {
         (store.base, store.sizes, store.is_open_elsewhere) = (head.base, head.sizes, is_open_elsewhere);
         store.head = Lock::new((0, head));
         if may_have_parts(&head) {
-            store.parts = store.look(|| store.find_parts())?;
+            // All parts but the last one are as long as the first.
+            let usual = is_part.then_some(parts::Kind::Family(len));
+            store.parts = store.look(|| store.find_parts())?.or(usual);
             if store.parts.is_none() {
                 store.check_whole()?;
+                store.image = store.look(|| store.find_image())?;
             }
         }
         // The first reads may have shown that it is slow.
@@ -469,8 +482,9 @@ impl Store {
 
     /// The same for a file whose parts are all in this place.
     pub fn of_parts(place: Place, disk: Option<Arc<Door>>) -> Result<Self> {
-        let store = Self { has_parts: true, ..Self::open(place, disk, None)? };
+        let mut store = Self { has_parts: true, ..Self::open(place, disk, None)? };
         store.check_whole()?;
+        store.image = store.look(|| store.find_image())?;
         Ok(store)
     }
 
@@ -576,6 +590,17 @@ impl Store {
         }
     }
 
+    fn find_image(&self) -> Result<Option<Image>> {
+        let Some(extension) = self.extension() else { return Ok(None) };
+        let header = Header::read(self, extension)?;
+        header.find(kind::CACHE_IMAGE).map(|message| Image::read(self, message.data())).transpose()
+    }
+
+    /// Whether some structures are not where they belong.
+    pub fn has_image(&self) -> bool {
+        self.image.is_some()
+    }
+
     /// How the parts of the file belong together, if this is one that has several.
     pub fn parts(&self) -> Option<&parts::Kind> {
         self.parts.as_ref()
@@ -611,6 +636,12 @@ impl Store {
         let head = self.read_head()?.0;
         if (head.base, head.sizes) != (self.base, self.sizes) {
             return Err(Error::File("another program has written a new file into this one. Open it again".into()));
+        }
+        // Whoever changes such a file puts all structures where they belong.
+        if let Some(image) = &self.image
+            && !image.is_there(self)?
+        {
+            return Err(Error::File("another program has changed this file. Open it again".into()));
         }
         match again {
             Some(again) => *again.head.lock() = head,
@@ -1332,6 +1363,10 @@ impl Store {
 
     /// Reads long bytes of a structure to where they belong.
     pub fn read_into(&self, out: &mut [u8], address: u64) -> Result<()> {
+        if self.image.is_some() {
+            out.copy_from_slice(&self.bytes(address, out.len() as u64)?);
+            return Ok(());
+        }
         let start = self.position(address, out.len() as u64)?;
         self.read_elements();
         self.read_surely(out, start)
@@ -1355,6 +1390,15 @@ impl Store {
 
     /// The same for a place in the source. `are_checked` says whether these bytes have a checksum.
     fn raw(&self, start: u64, len: u64, are_checked: bool) -> Result<Bytes> {
+        let bytes = self.raw_there(start, len, are_checked)?;
+        match (&self.image, start.checked_sub(self.base)) {
+            (Some(image), Some(address)) => Ok(image.patch(address, bytes)),
+            _ => Ok(bytes),
+        }
+    }
+
+    /// What is in this place, which can be out of date if the file has an image of a cache.
+    fn raw_there(&self, start: u64, len: u64, are_checked: bool) -> Result<Bytes> {
         if !are_checked {
             self.note_unchecked();
         }

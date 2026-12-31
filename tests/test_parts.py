@@ -96,6 +96,38 @@ def test_a_family_that_h5py_reads(tmp_path, size):
         same(ours, theirs)
 
 
+@pytest.mark.parametrize("size", [1000, 10_007])
+def test_an_old_family_does_not_say_so(tmp_path, size):
+    """HDF5 1.6 wrote nothing about its parts. The name alone has to be enough."""
+    name = str(tmp_path / "x%d.h5")
+    with h5py.File(name, "w", driver="family", memb_size=size, libver="earliest") as file:
+        fill(file)
+    first = bytearray(Path(name % 0).read_bytes())
+    assert first[8] == 0 and first[48:56] != b"\xff" * 8
+    first[48:56] = b"\xff" * 8  # where the superblock has the address of what says so
+    Path(name % 0).write_bytes(first)
+    with h5py.File(name, driver="family", memb_size=size) as theirs, h5.File(name, library="numpy") as ours:
+        same(ours, theirs)
+    with pytest.raises(OSError, match="a part of it is missing"):
+        h5.File(name % 0)
+    if size > 8192:
+        with h5.File(name, "r+") as file:
+            file["more"] = torch.arange(10_000)
+        with h5py.File(name, driver="family", memb_size=size) as file:
+            assert file["more"][9999] == 9999
+
+
+@pytest.mark.skipif("TORCHHDF5_HDF_GROUP" not in os.environ, reason="needs the source code of the HDF5 library")
+def test_families_of_the_hdf_group():
+    """The first two are of HDF5 1.6."""
+    for name in "family_v16-%06d.h5", "tfamily%05d.h5", "family_file%05d.h5":
+        path = next(Path(os.environ["TORCHHDF5_HDF_GROUP"]).rglob(name % 0))
+        whole = path.with_name(name)
+        with h5py.File(whole, driver="family", memb_size=path.stat().st_size) as theirs:
+            with h5.File(whole, library="numpy") as ours:
+                same(ours, theirs)
+
+
 def test_a_family_gets_shorter(tmp_path):
     name = str(tmp_path / "x%d.h5")
     with h5.File(name, "w", memb_size=10_000) as file:

@@ -193,6 +193,12 @@ impl Changes {
         let (front, halves) = Front::read(store)?;
         let mut halves =
             halves.unwrap_or(Halves { list: tree::HALVES.0, group: tree::HALVES.1, chunks: tree::OF_CHUNKS });
+        if store.has_image() {
+            return unsupported(
+                "some structures of this file are in an image of a cache, so it cannot be changed yet. Copies of its objects \
+                 in a new file can",
+            );
+        }
         if let Some(extension) = store.extension() {
             let header = Header::read(store, extension)?;
             if let Some(message) = header.find(HALVES) {
