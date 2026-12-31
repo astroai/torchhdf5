@@ -164,6 +164,23 @@ h5.File(Path("data.h5").read_bytes())["labels"][:3]  # tensor([0, 1, 2])
 Every question to a server takes a while, however short the answer is. So one question about many rows is much quicker
 than many questions about one row each, and `h5.Samples` asks for the same rows of all its datasets at the same time.
 
+### Files in parts
+
+The HDF5 library can cut a file after every so many bytes, for disks that cannot hold long files. The name of such a family
+has a place for the number of each part, as in C, and that is all it takes to open one:
+
+```python
+with h5.File("run-%05d.h5", "w", memb_size=1_000_000) as file:
+    file["images"] = torch.zeros(1000, 28, 28)
+
+with h5.File("run-%05d.h5") as file:  # run-00000.h5, run-00001.h5 and so on
+    images = file["images"][:]
+```
+
+The path of the first part works too. The numbers of a dataset can also be in one file and all that describes them in
+another one, as with `driver="split"` of h5py. The path of the one with the description opens both, such as `run-m.h5`. These
+files can only be read.
+
 ## Memory
 
 Decoded chunks stay in memory, for whoever wants another part of the same ones. Those of all files together take up to

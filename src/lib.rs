@@ -29,6 +29,7 @@ mod nodes;
 mod object;
 mod outside;
 mod packed;
+mod parts;
 mod patch;
 mod places;
 #[cfg(feature = "python")]

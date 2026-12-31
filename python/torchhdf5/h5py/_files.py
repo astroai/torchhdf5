@@ -232,11 +232,15 @@ class File(Group):
         _check_userblock(userblock_size, mode)
         is_object = hasattr(name, "read") and hasattr(name, "seek")
         _check_driver(driver, is_object, kwds)
+        in_parts = {"driver": driver, **kwds} if driver in ("family", "split") else {}
+        if driver == "family":
+            in_parts.setdefault("memb_size", USUAL_PART)
         swmr = bool(swmr) and mode == "r"
         order = _config.track_order if track_order is None else track_order
         new = {"track_order": bool(order), "userblock_size": userblock_size or 0, "libver": _versions(libver)}
         new = new if mode != "r" else {}
         path = name if is_object else os.fsdecode(name)
+        first = _first_part(path, **in_parts) if in_parts else path
         in_memory = driver == "core" and not kwds.get("backing_store", True)
 
         def open_it(source, mode):
@@ -244,7 +248,9 @@ class File(Group):
             choices = {"swmr": swmr, "locking": locking, "other_files": "anywhere", "fill_missing": True}
             # Files without any format are first looked for in the folder where the program is.
             choices["efile_prefix"] = ""
-            is_empty = mode in ("a", "r+") and os.path.exists(source) and os.path.getsize(source) == 0
+            choices |= in_parts
+            start = first if in_parts else source
+            is_empty = mode in ("a", "r+") and os.path.exists(start) and os.path.getsize(start) == 0
             return torchhdf5.File(source, mode, "numpy", **choices, **({"track_order": False} if is_empty else new))
 
         with Shared.lock:
@@ -253,18 +259,22 @@ class File(Group):
             elif is_object or in_memory:
                 shared = _in_memory(name if is_object else None, path, mode, open_it)
             else:
-                shared = _on_disk(path, mode, locking, lambda: open_it(path, mode))
-                if swmr and shared.native.mode == "r" and _changes_alone(path, shared.native.userblock_size):
+                shared = _on_disk(first, mode, locking, lambda: open_it(path, mode))
+                if swmr and shared.native.mode == "r" and _changes_alone(first, shared.native.userblock_size):
                     raise OSError("Unable to synchronously open file (file is not already open for SWMR writing)")
             self._native = shared.native
             shown = repr(name) if is_object else path
             self._home = Home(shared, shown, driver or ("fileobj" if is_object else "sec2"))
+            if not is_object:
+                shared.notes.setdefault("first", first)
         for key, value in {"libver": _versions(libver), "swmr": swmr, "locking": locking}.items():
             shared.notes.setdefault(key, value)
         cache = tuple(usual if own is None else own for own, usual in zip((rdcc_nslots, rdcc_nbytes, rdcc_w0), CACHE))
         access = {"cache": (0, *cache), "file_locking": LOCKING[locking]}
         access["alignment"] = alignment_threshold, alignment_interval
         access["meta_block_size"] = 2048 if meta_block_size is None else meta_block_size
+        if driver == "family":
+            access["fapl_family"] = kwds.get("memb_size", USUAL_PART), None
         shared.notes.setdefault("access", access)
         if userblock_size and self.userblock_size != userblock_size:
             self.close()
@@ -284,8 +294,8 @@ class File(Group):
 
     @property
     def driver(self):
-        """How its bytes are read."""
-        return self._home.driver
+        """How its bytes are read. The name for a file whose numbers are in another one is that of h5py."""
+        return "unknown" if self._home.driver == "split" else self._home.driver
 
     @property
     def mode(self):
@@ -352,6 +362,8 @@ class File(Group):
 
 # How many chunks the HDF5 library would keep for each dataset, how many bytes, and which of them go first.
 CACHE = (8191, 1 << 23, 0.75)
+# How many bytes are in each part of a family.
+USUAL_PART = 2**31 - 1
 # Whether a file is locked, and whether it is fine if the system cannot do that.
 LOCKING = {None: (True, True), "best-effort": (True, True)}
 LOCKING |= {True: (True, False), "true": (True, False), False: (False, False), "false": (False, False)}
@@ -453,7 +465,8 @@ def _check_userblock(size, mode):
 def _check_driver(driver, is_object, options):
     known = {None: (), "sec2": (), "stdio": (), "fileobj": ("fileobj",), "ros3": None}
     known["core"] = ("backing_store", "block_size")
-    if driver in ("mpio", "split", "family", "direct"):
+    known |= {"family": ("memb_size",), "split": ("meta_ext", "raw_ext")}
+    if driver in ("mpio", "direct"):
         raise NotImplementedError(f"the driver {driver!r}")
     if driver not in known:
         raise ValueError(f"Unknown driver type {driver!r}")
@@ -462,6 +475,17 @@ def _check_driver(driver, is_object, options):
     wrong = [name for name in options if known[driver] is not None and name not in known[driver]]
     if wrong:
         raise TypeError(f"File() got an unexpected keyword argument {wrong[0]!r}")
+
+
+def _first_part(path, driver, meta_ext="-m.h5", **_):
+    """The file with the beginning, if there are several."""
+    if driver == "split":
+        end = text_of(meta_ext)
+        return end.replace("%s", path) if "%s" in end else path + end
+    try:
+        return path % 0
+    except (TypeError, ValueError):
+        raise OSError("Unable to synchronously open file (file names not unique)") from None
 
 
 VERSIONS = ("earliest", "v108", "v110", "v112", "v114", "v200")

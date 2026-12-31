@@ -2,9 +2,10 @@
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
+use bolide_base::Source;
 use bolide_base::lock::Lock;
 use bolide_base::system::FileExt;
 
@@ -15,12 +16,13 @@ use crate::attribute::{self, InHeap};
 use crate::columns::Column;
 use crate::dataset::{About, Dataset};
 use crate::datatype::Datatype;
-use crate::door::Door;
+use crate::door::{Disk, Door};
 use crate::error::{Error, Result, argument, damaged};
 use crate::file::{Attributes, File, Folders, Group, NamedType, Object, Options};
 use crate::link::{self, Target};
 use crate::object::{Header, kind};
 use crate::outside::Writer;
+use crate::parts::{self, Many};
 use crate::request::{Axis, Request};
 use crate::store::{Place, Store};
 use crate::write::dataset::New;
@@ -66,6 +68,9 @@ pub struct NewFile {
     pub user_block: u64,
     /// Others can read it while it changes (SWMR). Then, only the HDF5 library from 1.10 on can read it at all.
     pub is_shared: bool,
+    /// It is a family of files with so many bytes each, except for the last one. Its name has a place for their numbers,
+    /// such as `data-%05d.h5`.
+    pub part: Option<u64>,
 }
 
 /// The files that this process changes.
@@ -76,7 +81,31 @@ impl NewFile {
         if self.user_block != 0 && (self.user_block < 512 || !self.user_block.is_power_of_two()) {
             return argument("the bytes in front of a file are 512 or more, and a power of 2");
         }
+        if self.part.is_some_and(|size| size < parts::LEAST.max(2 * self.user_block)) {
+            return argument(format!(
+                "the parts of a file have {} bytes or more",
+                parts::LEAST.max(2 * self.user_block)
+            ));
+        }
+        if self.part.is_some() && self.is_shared {
+            return argument("nobody else can read a file in several parts while it changes");
+        }
         Ok(())
+    }
+
+    /// The path of the file, or of the first part. Parts of an old file that it replaces go away.
+    fn first(&self, path: &Path) -> Result<PathBuf> {
+        if self.part.is_none() {
+            return Ok(path.into());
+        }
+        let Some(first) = parts::first_part(path) else {
+            return argument(
+                "a file in several parts needs a name with a place for their numbers, such as data-%05d.h5, and there \
+                 must be no file with this very name",
+            );
+        };
+        parts::clear(path, self.replace)?;
+        Ok(first)
     }
 
     /// Makes an HDF5 file without anything in it.
@@ -94,10 +123,15 @@ impl NewFile {
         let info = if order.links { info.u64(0) } else { info }.all(&[NOWHERE; 2]).0;
         let root = [(kind::LINK_INFO, info), (kind::GROUP_INFO, vec![0, 0]), (0, vec![0; 512])];
         let root = if order.attributes { pen::object(&root) } else { pen::object_by_name(&root) };
+        // What belongs to the whole file comes behind the root.
+        let extension =
+            self.part.map(|size| pen::object_by_name(&[(kind::PARTS, parts::Kind::message_of_family(size))]));
+        let at = extension.as_ref().map_or(NOWHERE, |_| SUPERBLOCK + root.len() as u64);
+        let extension = extension.unwrap_or_default();
         let version = if self.is_shared { 3 } else { 2 };
         let pen = Pen(b"\x89HDF\r\n\x1a\n".to_vec()).put(&[version, 8, 8, 0]);
-        let end = self.user_block + SUPERBLOCK + root.len() as u64;
-        pen.all(&[self.user_block, NOWHERE, end, SUPERBLOCK]).check().put(&root).0
+        let end = self.user_block + SUPERBLOCK + (root.len() + extension.len()) as u64;
+        pen.all(&[self.user_block, at, end, SUPERBLOCK]).check().put(&root).put(&extension).0
     }
 }
 
@@ -112,7 +146,8 @@ impl File {
     ) -> Result<Arc<File>> {
         let path = path.as_ref();
         new.check()?;
-        let claim = super::open(path, OpenOptions::new().create(new.replace).create_new(!new.replace), &options)?;
+        let how = &mut OpenOptions::new();
+        let claim = super::open(&new.first(path)?, how.create(new.replace).create_new(!new.replace), &options)?;
         new.start(&claim.disk, path)?;
         Self::change(claim, path, options, threads)
     }
@@ -131,7 +166,8 @@ impl File {
         threads: Option<usize>,
     ) -> Result<Arc<File>> {
         let path = path.as_ref();
-        let claim = super::open(path, &mut OpenOptions::new(), &options)?;
+        let first = parts::first_part(path);
+        let claim = super::open(first.as_deref().unwrap_or(path), &mut OpenOptions::new(), &options)?;
         if claim.disk.metadata().is_ok_and(|about| about.is_file() && about.len() == 0) {
             new.check()?;
             new.start(&claim.disk, path)?;
@@ -140,15 +176,32 @@ impl File {
     }
 
     fn change(claim: super::Claim, path: &Path, options: Options, threads: Option<usize>) -> Result<Arc<File>> {
-        let (disk, live) = Door::new(claim.disk.clone(), Arc::new(Live(claim.disk.clone())));
-        let place = Place::Near(live);
-        let change = |store: &mut Store| {
-            let changes = Changes::open(store, claim, path.to_path_buf(), threads)?;
-            store.allow_changes(changes, disk);
-            Ok(())
+        let of = |file: Arc<fs::File>| (file.clone(), Arc::new(Live(file)) as Arc<dyn Source>);
+        let open = || {
+            let (file, live) = of(claim.disk.clone());
+            let mut disk = Disk::One(file.clone());
+            let (mut door, near) = Door::new(disk.clone(), live.clone());
+            let mut store = Store::open(Place::Near(near), None, None)?;
+            if let Some(kind) = store.parts() {
+                let more = |path: &Path| {
+                    let file = OpenOptions::new().read(true).write(true).open(path);
+                    file.map(|file| of(Arc::new(file))).map_err(|error| Error::io(path, &error))
+                };
+                let all = Arc::new(Many::find(kind, path, (file, live), options.others, &more)?);
+                all.check_changes()?;
+                disk = Disk::Many(all.clone());
+                let near;
+                (door, near) = Door::new(disk.clone(), all);
+                store = Store::of_parts(Place::Near(near), None)?;
+            }
+            let change = |store: &mut Store| {
+                let changes = Changes::open(store, claim, disk, path.to_path_buf(), threads)?;
+                store.allow_changes(changes, door);
+                Ok(())
+            };
+            File::over(store, Some(path.to_path_buf()), options, change)
         };
-        let file = File::with(place, Some(path.to_path_buf()), options, change);
-        let file = file.map_err(|error| error.at(path.display()))?;
+        let file = open().map_err(|error| error.at(path.display()))?;
         let mut open = OPEN.lock();
         open.retain(|file| file.strong_count() > 0);
         open.push(Arc::downgrade(&file));

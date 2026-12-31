@@ -26,6 +26,8 @@ pub mod kind {
     pub const SHARED_TABLE: u16 = 0x0f;
     /// When it was changed last.
     pub const TIME: u16 = 0x12;
+    /// How the parts of a file in several parts belong together.
+    pub const PARTS: u16 = 0x14;
     pub const ATTRIBUTE_INFO: u16 = 0x15;
     /// How many names an object has, if that is not one.
     pub const REFERENCE_COUNT: u16 = 0x16;

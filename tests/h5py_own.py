@@ -97,7 +97,7 @@ REASONS = {
         test_file.py::TestPageBuffering
         test_file.py::TestSpaceStrategy::test_create_with_space_strategy
     """,
-    "files of the drivers `split` and `family`, and drivers of one's own": """
+    "new files of the driver `split`, and drivers of one's own": """
         test_file.py::TestDrivers::test_split
         test_file2.py::TestDriverRegistration::test_register_driver
         test_file2.py::TestDriverRegistration::test_unregister_driver

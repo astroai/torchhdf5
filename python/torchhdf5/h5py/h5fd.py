@@ -7,4 +7,12 @@ CORE, FAMILY, LOG, MULTI, SEC2, STDIO, fileobj_driver = (_FIRST + one for one in
 MPIO = MPIPOSIX = DIRECT = ROS3D = WINDOWS = -1
 
 # The numbers of the drivers by their names.
-DRIVERS = {"sec2": SEC2, "stdio": STDIO, "core": CORE, "fileobj": fileobj_driver, "ros3": ROS3D}
+DRIVERS = {
+    "sec2": SEC2,
+    "stdio": STDIO,
+    "core": CORE,
+    "family": FAMILY,
+    "split": MULTI,
+    "fileobj": fileobj_driver,
+    "ros3": ROS3D,
+}

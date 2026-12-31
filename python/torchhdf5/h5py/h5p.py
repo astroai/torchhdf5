@@ -13,7 +13,7 @@ from .._native import _describe, _fill_of, _have_order
 from . import h5d, h5s, h5t, h5z
 from ._dataset import VDSmap
 from ._objects import ObjectID, path_of
-from .h5fd import CORE, SEC2, STDIO
+from .h5fd import CORE, FAMILY, MULTI, SEC2, STDIO
 
 CRT_ORDER_TRACKED, CRT_ORDER_INDEXED = 1, 2
 DEFAULT = 0
@@ -176,6 +176,17 @@ class PropFAID(PropInstanceID):
 
     def get_fapl_core(self):
         return self._values["fapl_core"]
+
+    def set_fapl_family(self, memb_size=2**31 - 1, memb_fapl=None):
+        """The file is in parts of so many bytes."""
+        self._values |= {"driver": FAMILY, "fapl_family": (memb_size, memb_fapl)}
+
+    def get_fapl_family(self):
+        return self._values["fapl_family"]
+
+    def set_fapl_split(self, meta_ext="-m.h5", raw_ext="-r.h5"):
+        """The structures of the file are in one file, and the numbers in another one."""
+        self._values |= {"driver": MULTI, "fapl_split": {"meta_ext": meta_ext, "raw_ext": raw_ext}}
 
     def set_file_image(self, image):
         self._values["file_image"] = bytes(image)

@@ -10,18 +10,19 @@ use std::sync::{Arc, LazyLock};
 
 use bolide_base::lock::Lock;
 use bolide_base::slow::wait_for_all;
-use bolide_base::{Error, Version, steady};
+use bolide_base::{Error, Source, steady};
 
 use crate::attribute::{self, Attribute, Pieces};
 use crate::change::claim;
 use crate::dataset::{About, Dataset};
-use crate::door::Door;
+use crate::door::{Disk, Door};
 use crate::error::{Result, damaged, unsupported};
 use crate::glance::{self, go_on};
 use crate::hash::{Map, Set};
 use crate::link::{self, Link, Target};
 use crate::look::share;
 use crate::object::{Header, kind};
+use crate::parts::{self, Many};
 use crate::raw::RawAttribute;
 use crate::store::{Needs, Origin, Place, Store};
 use crate::values::Part;
@@ -223,44 +224,37 @@ fn is_local(path: &Path, folders: &[PathBuf]) -> bool {
 }
 
 impl File {
+    /// Opens a file to read it. If it is in several parts, this is the path of the first one, or a name with a place for
+    /// the numbers of the parts, such as `data-%05d.h5`.
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Arc<File>> {
         let path = path.as_ref();
-        let source = bolide_base::File::open(path)?;
+        let first = bolide_base::File::open(parts::first_part(path).as_deref().unwrap_or(path))?;
         if !options.while_written {
-            claim::check(source.file(), path, options.locks)?;
+            claim::check(first.file(), path, options.locks)?;
         }
-        let seen = (!source.is_young()).then(|| source.opened());
-        let (door, source) = Door::new(source.file().clone(), Arc::new(source));
-        let file = Self::of(Place::Near(source), Some((door, seen)), Some(path.to_path_buf()), options);
-        file.map_err(|error| error.at(path.display()))
+        let seen = (!first.is_young()).then(|| first.opened());
+        let of = |file: bolide_base::File| (file.file().clone(), Arc::new(file) as Arc<dyn Source>);
+        let (disk, source) = of(first);
+        let open = || {
+            let (door, near) = Door::new(Disk::One(disk.clone()), source.clone());
+            let store = Store::open(Place::Near(near), Some(door), seen)?;
+            let whole_path = Some(path.to_path_buf());
+            let Some(kind) = store.parts() else { return Self::over(store, whole_path, options, |_| Ok(())) };
+            let open = |path: &Path| Ok(of(bolide_base::File::open(path)?));
+            let parts = Arc::new(Many::find(kind, path, (disk.clone(), source.clone()), options.others, &open)?);
+            let (door, near) = Door::new(Disk::Many(parts.clone()), parts);
+            Self::over(Store::of_parts(Place::Near(near), Some(door))?, whole_path, options, |_| Ok(()))
+        };
+        open().map_err(|error| error.at(path.display()))
     }
 
     /// A file that is somewhere else, for example in memory. Without a path, it leads to no other files.
     pub fn new(place: Place, path: Option<PathBuf>, options: Options) -> Result<Arc<File>> {
-        Self::of(place, None, path, options)
+        Self::over(Store::open(place, None, None)?, path, options, |_| Ok(()))
     }
 
-    fn of(
-        place: Place,
-        disk: Option<(Arc<Door>, Option<Version>)>,
-        path: Option<PathBuf>,
-        options: Options,
-    ) -> Result<Arc<File>> {
-        let (disk, seen) = disk.unzip();
-        Self::over(Store::open(place, disk, seen.flatten())?, path, options, |_| Ok(()))
-    }
-
-    /// A file in this place, and `change` can add something to the store.
-    pub(crate) fn with(
-        place: Place,
-        path: Option<PathBuf>,
-        options: Options,
-        change: impl FnOnce(&mut Store) -> Result<()>,
-    ) -> Result<Arc<File>> {
-        Self::over(Store::open(place, None, None)?, path, options, change)
-    }
-
-    fn over(
+    /// The file of this store, to which `change` can add something.
+    pub(crate) fn over(
         mut store: Store,
         path: Option<PathBuf>,
         options: Options,
@@ -268,6 +262,11 @@ impl File {
     ) -> Result<Arc<File>> {
         if store.is_open_elsewhere && !options.while_written {
             return is_written();
+        }
+        if store.parts().is_some() && !store.has_parts {
+            return unsupported(
+                "this is the first part of a file in several parts, and only a path leads to the others",
+            );
         }
         let has_image =
             |extension| store.look(|| Ok(Header::read(&store, extension)?.find(kind::CACHE_IMAGE).is_some()));

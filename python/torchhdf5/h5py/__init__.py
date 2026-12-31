@@ -83,7 +83,7 @@ unregister_driver = register_driver
 
 
 def registered_drivers():
-    return frozenset({"core", "fileobj", "ros3", "sec2", "stdio"})
+    return frozenset({"core", "family", "fileobj", "ros3", "sec2", "split", "stdio"})
 
 
 def _module(name, **parts):

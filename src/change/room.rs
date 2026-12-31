@@ -28,13 +28,15 @@ pub struct Rooms {
     next: u64,
     /// What comes in front of address 0. Pages count from there.
     base: u64,
+    /// After how many bytes another file begins, if there are several.
+    part: Option<u64>,
     /// Others may still read what is free now.
     is_read: bool,
 }
 
 impl Rooms {
-    pub fn new(end: u64, base: u64) -> Self {
-        Self { end, clean: end, next: SMALL.0, base, ..Self::default() }
+    pub fn new(end: u64, base: u64, part: Option<u64>) -> Self {
+        Self { end, clean: end, next: SMALL.0, base, part, ..Self::default() }
     }
 
     /// Room for so many bytes at a multiple of `unit`.
@@ -48,17 +50,18 @@ impl Rooms {
         if bytes >= SMALL.1 / 4 || unit > 64 {
             return self.take_end(bytes, unit);
         }
-        if let Some(start) = fit(&self.small, bytes, unit, self.base) {
+        if let Some(start) = self.fit(&self.small, bytes, unit) {
             self.cut(start, bytes);
             return start;
         }
         let rest = std::mem::take(&mut self.small);
         self.free(rest);
-        let len = self.next.max(bytes.next_multiple_of(PAGE) + PAGE);
+        // There can be a border of both kinds in it.
+        let len = self.next.max(bytes.next_multiple_of(PAGE) + 2 * PAGE);
         self.next = (2 * self.next).min(SMALL.1);
         let start = self.take_end(len, 8);
         self.small = start..start + len;
-        let start = fit(&self.small, bytes, unit, self.base).expect("a new piece has a page more than it needs");
+        let start = self.fit(&self.small, bytes, unit).expect("a new piece has two pages more than it needs");
         self.cut(start, bytes);
         start
     }
@@ -77,8 +80,7 @@ impl Rooms {
 
     fn take_free(&mut self, bytes: u64, unit: u64) -> Option<u64> {
         let near = self.by_len.range((bytes, 0)..).take(TRIES);
-        let mut fits =
-            near.filter_map(|&(len, at)| Some((at..at + len, fit(&(at..at + len), bytes, unit, self.base)?)));
+        let mut fits = near.filter_map(|&(len, at)| Some((at..at + len, self.fit(&(at..at + len), bytes, unit)?)));
         let (piece, start) = fits.next()?;
         self.by_start.remove(&piece.start);
         self.by_len.remove(&(piece.end - piece.start, piece.start));
@@ -160,6 +162,19 @@ impl Rooms {
         self.is_read
     }
 
+    /// Where so many bytes can begin in a free piece.
+    fn fit(&self, piece: &Range<u64>, bytes: u64, unit: u64) -> Option<u64> {
+        let mut start = piece.start.next_multiple_of(unit);
+        // Behind the border of a page, there can be one of a part of the file.
+        while bytes <= PAGE && unit > 1 && start + bytes <= piece.end {
+            let at = self.base + start;
+            let borders = [Some(PAGE), self.part].into_iter().flatten().map(|size| at.next_multiple_of(size));
+            let Some(border) = borders.filter(|&border| at < border && border < at + bytes).min() else { break };
+            start = (border - self.base).next_multiple_of(unit);
+        }
+        (start + bytes <= piece.end).then_some(start)
+    }
+
     /// Gives back what is free at the end of the file.
     pub fn trim(&mut self) {
         let rest = std::mem::take(&mut self.small);
@@ -174,15 +189,6 @@ impl Rooms {
     }
 }
 
-/// Where so many bytes can begin in a free piece.
-fn fit(piece: &Range<u64>, bytes: u64, unit: u64, base: u64) -> Option<u64> {
-    let mut start = piece.start.next_multiple_of(unit);
-    if bytes <= PAGE && unit > 1 && (base + start) / PAGE != (base + start + bytes - 1) / PAGE {
-        start = ((base + start).next_multiple_of(PAGE) - base).next_multiple_of(unit);
-    }
-    (start + bytes <= piece.end).then_some(start)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,7 +196,12 @@ mod tests {
     /// A few hundred pieces come and go. No two of them may share a byte, and nothing may get lost.
     #[test]
     fn pieces_come_and_go() {
-        let mut rooms = Rooms::new(1000, 512);
+        pieces_with(None);
+        pieces_with(Some((1 << 15) - 1));
+    }
+
+    fn pieces_with(part: Option<u64>) {
+        let mut rooms = Rooms::new(1000, 512, part);
         let mut used: Vec<Range<u64>> = vec![];
         let mut random = 7u64;
         let mut next = |most: u64| {
@@ -206,7 +217,9 @@ mod tests {
                 assert!(start >= 1000 && start + bytes <= rooms.end);
                 assert!(used.iter().all(|other| start + bytes <= other.start || other.end <= start));
                 let end = start + bytes - 1;
-                assert!(bytes > PAGE || unit != 8 || (512 + start) / PAGE == (512 + end) / PAGE);
+                for size in [Some(PAGE), part].into_iter().flatten() {
+                    assert!(bytes > PAGE || unit != 8 || (512 + start) / size == (512 + end) / size);
+                }
                 used.push(start..start + bytes);
             } else {
                 let piece = used.swap_remove(next(used.len() as u64) as usize);
