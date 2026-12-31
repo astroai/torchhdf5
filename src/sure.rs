@@ -26,7 +26,7 @@ const PAUSE: u32 = 16;
 /// Nobody waits longer to get out of step with the writes.
 const STEP: Duration = Duration::from_millis(2);
 /// The system needs about as long to wake a thread, so it does not sleep for less. On Windows, that is a lot longer than most
-/// looks take, and each of them would wait for it.
+/// looks take. To give the processor away for a moment takes even longer there, if others have much to do.
 const NAP: Duration = Duration::from_micros(if cfg!(windows) { 1000 } else { 50 });
 
 /// Reads bytes until nobody has written to the file meanwhile, as [`until_sure`] does it.
@@ -117,7 +117,7 @@ impl Effort {
             thread::sleep(any);
         }
         while now.elapsed() < any {
-            if cfg!(windows) { thread::yield_now() } else { hint::spin_loop() }
+            hint::spin_loop();
         }
         self.last = Instant::now();
     }

@@ -220,7 +220,7 @@ for number in range(1, 10**9):
 def test_nobody_waits_for_new_rows(tmp_path):
     """On older systems and on the disks of a cluster, the times of a file do not show each write to it. Whoever trusts only
     them waits a hundred times longer for new rows than h5py."""
-    path, counts = tmp_path / "file.h5", dict.fromkeys(MODULES, 0)
+    path, times = tmp_path / "file.h5", {name: [] for name in MODULES}
     with subprocess.Popen([sys.executable, "-c", BUSY, "h5py", str(path)], stdout=subprocess.PIPE) as process:
         try:
             assert process.stdout.readline().strip() == b"go"
@@ -230,16 +230,17 @@ def test_nobody_waits_for_new_rows(tmp_path):
             while (spent := time.monotonic() - begin) < 2 or (min(map(len, seen.values())) < 3 and spent < 60):
                 for name, rows in datasets.items():
                     end = time.monotonic() + 0.1
-                    while time.monotonic() < end:
+                    while (start_of_look := time.monotonic()) < end:
                         rows.refresh()
                         count = len(rows)
                         start = max(0, count - 5)
                         assert (rows[start:, 6] == np.arange(start, count)).all()
                         seen[name].add(count)
-                        counts[name] += 1
+                        times[name].append(time.monotonic() - start_of_look)
         finally:
             process.kill()
-    assert counts["ours"] > counts["h5py"] / 10, counts
+    some = {name: np.quantile(found, [0, 0.5, 0.9, 1]) for name, found in times.items()}
+    assert len(times["ours"]) > len(times["h5py"]) / 10, some
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="other systems do not say where a file has holes")
