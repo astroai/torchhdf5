@@ -37,7 +37,6 @@ def test_real_files(path):
 # What is different in the files with which the HDF Group tests its library.
 KNOWN = {
     "filter_fail.h5": "a filter that nobody has",
-    "h5clear_mdc_image.h5": "an image of the metadata cache",
     "tcomplex.h5": "h5py takes floats of 128 bits for some of 80 bits",
     "tcomplex_be.h5": "h5py does not turn around the bytes of numbers in lists",
     "tmisc38b.h5": "a type with a thousand bytes for 32 bits",

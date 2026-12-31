@@ -5,15 +5,16 @@ import os
 import numpy as np
 
 from .. import _native
-from ._dataset import Dataset
+from ._dataset import Dataset, _plain_index
 from ._types import Kind
+from .h5s import UNLIMITED, create_simple, pairs
 
 
 class VirtualSource:
     """The elements of a dataset, or some of them, for a part of a virtual dataset."""
 
     def __init__(self, path_or_dataset, name=None, shape=None, dtype=None, maxshape=None):
-        self._is_whole = True
+        self._chosen = None
         if isinstance(path_or_dataset, Dataset):
             given = {"name": name, "shape": shape, "dtype": dtype, "maxshape": maxshape}
             given = {name: value for name, value in given.items() if value is not None}
@@ -50,10 +51,10 @@ class VirtualSource:
         return self._native.name
 
     def __getitem__(self, key):
-        if not self._is_whole:
+        if self._chosen is not None:
             raise RuntimeError("VirtualSource objects can only be sliced once.")
         part = type(self).__new__(type(self))
-        part.dtype, part._native, part._is_whole = self.dtype, self._native[key], False
+        part.dtype, part._native, part._chosen = self.dtype, self._native[key], (self, key)
         return part
 
 
@@ -80,7 +81,26 @@ class VirtualLayout:
         try:
             self._native[key] = source._native
         except ValueError as error:
-            raise ValueError(f"the two sides have a different number of elements: {error}") from None
+            whole, chosen = source._chosen or (source, ...)
+            if UNLIMITED in (_ends(key) + _ends(chosen)):
+                raise ValueError(f"the two sides have a different number of elements: {error}") from None
+            # Elements go to a place of another shape in their order.
+            for here, there in pairs(_space(self.shape, key), _space(whole.shape, chosen)):
+                self._native[here] = whole._native[there]
+
+
+def _ends(key):
+    return [side.stop for side in (key if isinstance(key, tuple) else (key,)) if isinstance(side, slice)]
+
+
+def _space(shape, key):
+    """The elements that an index selects."""
+    space = create_simple(shape)
+    sides = list(_plain_index(key if isinstance(key, tuple) else (key,), shape))
+    gap = next((i for i, side in enumerate(sides) if side is Ellipsis), len(sides))
+    sides[gap : gap + 1] = [slice(None)] * (len(shape) - len(sides) + (gap < len(sides)))
+    space._chosen = [np.arange(length)[side].reshape(-1) for side, length in zip(sides, shape)]
+    return space
 
 
 def _axes(shape):

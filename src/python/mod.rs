@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use bolide_base::DType;
 use bolide_base::lock::Lock;
-use bolide_base::python::{Library, View};
+use bolide_base::python::{Goal, Library, View};
 use bolide_base::{recent, steady};
 use bolide_far::python::{Given, away};
 use pyo3::buffer::PyBuffer;
@@ -58,7 +58,7 @@ use dataset::PyDataset;
 use datatype::PyDatatype;
 use file::PyFile;
 use give::{give, plain};
-use goal::{Delivery, Goal};
+use goal::{Delivery, check, dlpack_device};
 use group::PyGroup;
 use how::{How, axes, codec};
 use links::{ExternalLink, HardLink, SoftLink};

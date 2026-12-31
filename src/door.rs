@@ -4,42 +4,122 @@
 //! Windows, others cannot delete or replace it for as long. So there, everybody who needs it asks for it each time.
 
 use std::borrow::Cow;
-use std::fs;
 use std::sync::Arc;
+use std::{fs, io};
 #[cfg(windows)]
 use std::{ops::Range, sync::RwLock};
 
-use bolide_base::Source;
+use bolide_base::steady::{self, version_at_rest};
+use bolide_base::system::FileExt;
 #[cfg(windows)]
-use bolide_base::{Error, Version, array::Shared};
+use bolide_base::{Error, array::Shared};
+use bolide_base::{Source, Version};
+
+use crate::parts::Many;
+
+/// What has the bytes of a file.
+#[derive(Clone)]
+pub enum Disk {
+    One(Arc<fs::File>),
+    Many(Arc<Many>),
+}
+
+impl Disk {
+    pub fn write_all_at(&self, bytes: &[u8], at: u64) -> io::Result<()> {
+        match self {
+            Disk::One(file) => file.write_all_at(bytes, at),
+            Disk::Many(parts) => parts.write_all_at(bytes, at),
+        }
+    }
+
+    pub fn set_len(&self, len: u64) -> io::Result<()> {
+        match self {
+            Disk::One(file) => file.set_len(len),
+            Disk::Many(parts) => parts.set_len(len),
+        }
+    }
+
+    /// After how many bytes another file begins, if there are several.
+    pub fn size_of_part(&self) -> Option<u64> {
+        if let Disk::Many(parts) = self { parts.size_of_part() } else { None }
+    }
+
+    fn files(&self) -> Vec<Arc<fs::File>> {
+        match self {
+            Disk::One(file) => vec![file.clone()],
+            Disk::Many(parts) => parts.files(),
+        }
+    }
+}
 
 /// The file while somebody needs it.
-pub type Held<'a> = Cow<'a, Arc<fs::File>>;
+pub enum Held<'a> {
+    One(Cow<'a, Arc<fs::File>>),
+    Many(Vec<Arc<fs::File>>),
+}
+
+impl Held<'_> {
+    pub fn files(&self) -> Vec<&fs::File> {
+        match self {
+            Held::One(file) => vec![file],
+            Held::Many(files) => files.iter().map(|file| &**file).collect(),
+        }
+    }
+
+    /// Its version now. If there are several files, it is a number that is another one if any of them has changed.
+    pub fn version(&self) -> Option<Version> {
+        self.version_by(|file| Version::now(file).ok())
+    }
+
+    /// The same once no write is under way, see [`version_at_rest`].
+    pub fn version_at_rest(&self) -> Option<Version> {
+        self.version_by(version_at_rest)
+    }
+
+    fn version_by(&self, of: impl Fn(&fs::File) -> Option<Version>) -> Option<Version> {
+        let files = match self {
+            Held::One(file) => return of(file),
+            Held::Many(files) => files,
+        };
+        let all = files.iter().map(|file| of(file)).collect::<Option<Vec<_>>>()?;
+        let print = steady::print(&all);
+        let size = all.iter().map(|version| version.size).sum();
+        Some(Version { inode: print, size, ..*all.first()? })
+    }
+
+    /// How long it is. None if only the source knows.
+    pub fn len(&self) -> Option<u64> {
+        match self {
+            Held::One(file) => file.metadata().ok().map(|about| about.len()),
+            Held::Many(_) => None,
+        }
+    }
+}
 
 #[cfg(not(windows))]
-pub struct Door(Arc<fs::File>);
+pub struct Door(Disk);
 
 #[cfg(windows)]
-pub struct Door(RwLock<Option<Open>>);
-
-#[cfg(windows)]
-type Open = (Arc<fs::File>, Arc<dyn Source>);
+pub struct Door(RwLock<Option<(Disk, Arc<dyn Source>)>>);
 
 #[cfg(not(windows))]
 impl Door {
     /// The door of a file, and what reads the file until the door is shut.
-    pub fn new(file: Arc<fs::File>, source: Arc<dyn Source>) -> (Arc<Self>, Arc<dyn Source>) {
-        (Arc::new(Self(file)), source)
+    pub fn new(disk: Disk, source: Arc<dyn Source>) -> (Arc<Self>, Arc<dyn Source>) {
+        (Arc::new(Self(disk)), source)
     }
 
-    /// The file for the ways to read it that go past the source. Windows has none of them.
+    /// The file for the ways to read it that go past the source. Windows has none of them, and nor have several files.
     pub fn file(&self) -> Option<&Arc<fs::File>> {
-        Some(&self.0)
+        if let Disk::One(file) = &self.0 { Some(file) } else { None }
     }
 
     /// None if it is shut.
     pub fn hold(&self) -> Option<Held<'_>> {
-        Some(Cow::Borrowed(&self.0))
+        Some(match &self.0 {
+            Disk::One(file) => Held::One(Cow::Borrowed(file)),
+            several => Held::Many(several.files()),
+        })
     }
 
     pub fn shut(&self) {}
@@ -48,8 +128,8 @@ impl Door {
 #[cfg(windows)]
 impl Door {
     /// The door of a file, and what reads the file until the door is shut.
-    pub fn new(file: Arc<fs::File>, source: Arc<dyn Source>) -> (Arc<Self>, Arc<dyn Source>) {
-        let door = Arc::new(Self(RwLock::new(Some((file, source)))));
+    pub fn new(disk: Disk, source: Arc<dyn Source>) -> (Arc<Self>, Arc<dyn Source>) {
+        let door = Arc::new(Self(RwLock::new(Some((disk, source)))));
         (door.clone(), door)
     }
 
@@ -60,7 +140,10 @@ impl Door {
 
     /// None if it is shut.
     pub fn hold(&self) -> Option<Held<'_>> {
-        Some(Cow::Owned(self.0.read().ok()?.as_ref()?.0.clone()))
+        Some(match &self.0.read().ok()?.as_ref()?.0 {
+            Disk::One(file) => Held::One(Cow::Owned(file.clone())),
+            several => Held::Many(several.files()),
+        })
     }
 
     /// Whoever reads bytes at this moment gets all of them. The next ones are an error.

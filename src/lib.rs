@@ -18,6 +18,7 @@ mod flow;
 mod glance;
 mod hash;
 mod heap;
+mod image;
 mod index;
 mod join;
 mod layout;
@@ -29,6 +30,7 @@ mod nodes;
 mod object;
 mod outside;
 mod packed;
+mod parts;
 mod patch;
 mod places;
 #[cfg(feature = "python")]

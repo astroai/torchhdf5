@@ -365,12 +365,17 @@ pub fn sources<'py>(py: Python<'py>, dataset: &Dataset) -> PyResult<Vec<Bound<'p
     away(py, || dataset.mappings())?.into_iter().map(one).collect()
 }
 
-/// An index that selects the same elements.
+/// An index that selects the same elements, or a list with one for each block if they have no single one.
 fn index<'py>(py: Python<'py>, chosen: &Chosen) -> PyResult<Bound<'py, PyAny>> {
     let slabs = match chosen {
         Chosen::All => return Ok(PyEllipsis::get(py).to_owned().into_any()),
         Chosen::Nothing => return Ok(PyTuple::new(py, [PySlice::new(py, 0, 0, 1)])?.into_any()),
         Chosen::Slabs(slabs) => slabs,
+        Chosen::Blocks(blocks) => {
+            let side = |&(start, len): &(u64, u64)| PySlice::new(py, start as isize, (start + len) as isize, 1);
+            let one = |block: &crate::virtuals::Block| PyTuple::new(py, block.iter().map(side));
+            return Ok(PyList::new(py, blocks.iter().map(one).collect::<PyResult<Vec<_>>>()?)?.into_any());
+        }
     };
     let slice = py.get_type::<PySlice>();
     let one = |slab: &crate::virtuals::Slab| match slab.steps() {

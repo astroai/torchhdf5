@@ -6,7 +6,7 @@ import os
 from collections import namedtuple
 
 from ._objects import owner_of
-from .h5fd import CORE, DRIVERS
+from .h5fd import CORE, DRIVERS, FAMILY, MULTI
 from .h5g import GroupID
 
 ACC_RDONLY, ACC_RDWR, ACC_TRUNC, ACC_EXCL, ACC_SWMR_WRITE, ACC_SWMR_READ = 0, 1, 2, 4, 32, 64
@@ -39,21 +39,26 @@ class FileID(GroupID):
 
     def _path(self):
         """Where its bytes are."""
-        temporary = self._owner._home.shared.temporary
-        return self._owner.filename if temporary is None else temporary.name
+        shared = self._owner._home.shared
+        return shared.notes["first"] if shared.temporary is None else shared.temporary.name
 
     def get_filesize(self):
+        """How many bytes it has. If its numbers are in another file, the first ones of these have a very high place."""
         self._owner.flush()
-        return os.stat(self._path()).st_size
+        return self._owner._it._size
 
     def get_file_image(self):
         """All bytes of the file."""
         self._owner.flush()
+        if self._owner._home.driver in ("family", "split"):
+            raise RuntimeError("Unable to get file image (not supported for files in several parts)")
         with builtins.open(self._path(), "rb") as file:
             return file.read()
 
     def get_vfd_handle(self, fapl=None):
         """The number that the system has for the open file."""
+        if self._owner._home.driver in ("family", "split"):
+            raise RuntimeError("Unable to get vfd handle (the file is in several parts)")
         return self._owner._home.shared.descriptor(self._path())
 
     def get_intent(self):
@@ -69,7 +74,7 @@ class FileID(GroupID):
         from .h5p import PropFAID
 
         found, notes = PropFAID(), self._notes
-        found._values["driver"] = DRIVERS.get(self._owner.driver)
+        found._values["driver"] = DRIVERS.get(self._owner._home.driver)
         found._values["libver_bounds"] = tuple(VERSIONS[name] for name in self._owner.libver)
         found._values.update(notes["access"])
         return found
@@ -122,6 +127,10 @@ def _options(fapl):
     names, options = {number: name for name, number in VERSIONS.items()}, {}
     if "libver_bounds" in fapl._values:
         options["libver"] = tuple(names[number] for number in fapl._values["libver_bounds"])
+    if fapl._values.get("driver") == FAMILY:
+        options |= {"driver": "family", "memb_size": fapl.get_fapl_family()[0]}
+    if fapl._values.get("driver") == MULTI:
+        options |= {"driver": "split", **fapl._values["fapl_split"]}
     if fapl._values.get("driver") == CORE:
         options |= {"driver": "core", "backing_store": fapl.get_fapl_core()[1]}
     if "file_locking" in fapl._values:

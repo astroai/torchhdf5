@@ -160,7 +160,7 @@ def test_a_file_that_is_cut_off_and_whole_again_at_once(tmp_path):
     }
     with subprocess.Popen([sys.executable, "-c", textwrap.dedent(program)], stdout=subprocess.PIPE) as process:
         try:
-            assert process.stdout.readline() == b"ready\n"
+            assert process.stdout.readline().strip() == b"ready"
             begin = time.monotonic()
             while (spent := time.monotonic() - begin) < 3 or (min(right.values()) == 0 and spent < 60):
                 for name, is_right in ways.items():

@@ -13,7 +13,7 @@ import torch
 
 import torchhdf5 as h5
 from systems import has_links
-from test_changing import answer_of, being_overwritten
+from test_changing import answer_of, being_overwritten, told
 
 
 @pytest.fixture
@@ -297,6 +297,7 @@ def test_other_folders(tmp_path, monkeypatch):
         assert file["a"][...].tolist() == file["v"][...].tolist() == data.tolist()
 
 
+@told
 def test_while_another_program_writes(tmp_path):
     """The numbers are those of one version of the file."""
     shape = (3000, 1000)

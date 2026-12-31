@@ -19,6 +19,7 @@ File(
     while_written: bool=False,
     threads: int | None=None,
     userblock_size: int=0,
+    memb_size: int | None=None,
     **options: Any,
 )
 ```
@@ -27,7 +28,7 @@ An HDF5 file.
 
 `source` is a path, an address such as "s3://bucket/data.h5", the bytes of a file, or an object that is open for
 reading. `library` says what tensors are made: "torch", "jax", "numpy", or None for arrays that any library can take.
-`device` is where those of PyTorch are, such as "cuda".
+`device` is where those of PyTorch or JAX are, such as "cuda", or one of `jax.devices()`, or a sharding.
 
 With the `mode` "r", the file stays as it is. "r+" can change it, "w" makes an empty file, also if there is one with
 this name, "x" or "w-" makes one if there is none, and "a" makes one or changes the one that is there. Each change is
@@ -45,6 +46,10 @@ It is an error to read a file that another program has open to write, because wh
 `while_written` it can be read. h5py calls this `swmr`, which works as well. `locking=False` does not ask whether anybody
 has the file open. With `libver="latest"`, others can read a new file while it changes, see `share`. Other choices of h5py,
 such as `rdcc_nbytes`, change nothing here.
+
+A file can be in several parts of `memb_size` bytes. Then `source` has a place for their numbers, such as
+"data-%05d.h5". One whose numbers are in a file of their own (`driver="split"` in h5py) can be read, and `source` is the
+path of the part with the structures.
 
 - **`filename: str | None`**  
   The path, or None if the file is only in memory.

@@ -1,10 +1,10 @@
 //! What an index of Python selects.
 
 use bolide_base::DType;
-use bolide_base::python::View;
-use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
+use bolide_base::python::index::{self, Pick, Span};
+use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyEllipsis, PyInt, PyList, PySequence, PySlice, PyString, PyTuple};
+use pyo3::types::{PyInt, PyList, PySlice, PyString, PyTuple};
 
 use crate::{Axis, Request};
 
@@ -18,69 +18,37 @@ pub struct Selection {
 
 pub fn select<'py>(key: &Bound<'py, PyAny>, lengths: &[u64]) -> PyResult<Selection> {
     let mut fields = vec![];
-    let (mut picks, mut gap) = (vec![], None);
-    let mut take = |item: Bound<'py, PyAny>| {
-        if let Ok(name) = item.cast::<PyString>() {
-            fields.push(name.extract()?);
-        } else if item.is_instance_of::<PyEllipsis>() {
-            if gap.replace(picks.len()).is_some() {
-                return Err(PyIndexError::new_err("an index can have one ellipsis"));
-            }
-        } else {
-            picks.push(item);
-        }
-        Ok(())
-    };
-    match key.cast::<PyTuple>() {
-        Ok(items) => items.iter().try_for_each(&mut take)?,
-        Err(_) => match key.cast::<PyList>() {
-            // A list of names stands for these parts.
-            Ok(names) if !names.is_empty() && names.iter().all(|name| name.is_instance_of::<PyString>()) => {
-                names.iter().try_for_each(&mut take)?;
-            }
-            _ => take(key.clone())?,
-        },
+    // What is no name of a part. A list of names stands for these parts.
+    let mut others = None;
+    let is_name = |item: &Bound<'_, PyAny>| item.is_instance_of::<PyString>();
+    if is_name(key) || key.cast::<PyList>().is_ok_and(|items| !items.is_empty() && items.iter().all(|i| is_name(&i))) {
+        fields = key.extract().or_else(|_| Ok::<_, PyErr>(vec![key.extract()?]))?;
+        others = Some(PyTuple::empty(key.py()));
+    } else if let Ok(items) = key.cast::<PyTuple>()
+        && items.iter().any(|item| is_name(&item))
+    {
+        let (names, rest): (Vec<_>, Vec<_>) = items.iter().partition(is_name);
+        fields = names.iter().map(|name| name.extract()).collect::<PyResult<_>>()?;
+        others = Some(PyTuple::new(key.py(), rest)?);
     }
-    if picks.len() > lengths.len() {
-        let text = format!("the index has {} axes, and the dataset has {}", picks.len(), lengths.len());
+    let picks = index::picks(others.as_ref().map_or(key, |others| others.as_any()), lengths)?;
+    if picks.iter().filter(|pick| matches!(pick, Pick::List(_))).count() > 1 {
+        let text = "an index can have one list. Read with one, and use the other after that";
         return Err(PyIndexError::new_err(text));
     }
-    let gap = gap.unwrap_or(picks.len());
-    let missing = lengths.len() - picks.len();
-    let (mut axes, mut shape, mut has_list) = (vec![], vec![], false);
-    for (axis, &length) in lengths.iter().enumerate() {
-        let pick = if axis < gap {
-            Some(&picks[axis])
-        } else if axis < gap + missing {
-            None
-        } else {
-            Some(&picks[axis - missing])
-        };
-        let Some(pick) = pick else {
-            axes.push(Axis::Range { start: 0, step: 1, count: length as usize });
-            shape.push(length as usize);
-            continue;
-        };
-        if let Ok(slice) = pick.cast::<PySlice>() {
-            let range = slice.indices(length as isize)?;
-            if range.step < 1 {
-                return Err(PyValueError::new_err("the step of a slice has to be positive"));
-            }
-            axes.push(Axis::Range { start: range.start as u64, step: range.step as u64, count: range.slicelength });
-            shape.push(range.slicelength);
-        } else if let Some(number) = whole(pick)? {
-            axes.push(Axis::Range { start: inside(number, length, axis)?, step: 1, count: 1 });
-        } else {
-            if std::mem::replace(&mut has_list, true) {
-                return Err(PyIndexError::new_err(
-                    "an index can have one list. Read with one, and use the other after that",
-                ));
-            }
-            let list = Axis::of(&list(pick, length, axis)?);
-            shape.push(list.count());
-            axes.push(list);
+    let mut shape = vec![];
+    let axes = picks.into_iter().map(|pick| match pick {
+        Pick::Number(start) => Axis::Range { start, step: 1, count: 1 },
+        Pick::Span(Span { start, count, step }) => {
+            shape.push(count);
+            Axis::Range { start, step, count }
         }
-    }
+        Pick::List(places) => {
+            shape.push(places.len());
+            Axis::of(&places)
+        }
+    });
+    let axes = axes.collect();
     Ok(Selection { requests: vec![Request::new(axes)], shape, fields })
 }
 
@@ -97,104 +65,32 @@ pub fn has_wide_mask(key: &Bound<'_, PyAny>) -> PyResult<bool> {
     Ok(super::give::dtype_of(&key.getattr("dtype")?).is_ok_and(|dtype| dtype == DType::Bool))
 }
 
-/// A whole number, or None if it is something else.
-fn whole(pick: &Bound<'_, PyAny>) -> PyResult<Option<i64>> {
-    // Nearly all of them are plain numbers, and a list can have very many.
-    if pick.is_exact_instance_of::<PyInt>() {
-        return Ok(pick.extract().ok());
-    }
-    if pick.is_none() || pick.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err("an index has numbers, slices, and lists or tensors of numbers"));
-    }
-    if pick.is_instance_of::<PyList>() {
-        return Ok(None);
-    }
-    // Tensors with an axis have this function too, and raise an error of their own kind.
-    if pick.getattr_opt("ndim")?.is_some_and(|axes| axes.extract::<usize>().is_ok_and(|axes| axes > 0)) {
-        return Ok(None);
-    }
-    Ok(pick.extract().ok())
-}
-
 /// Counts from the end if it is negative.
 fn inside(number: i64, length: u64, axis: usize) -> PyResult<u64> {
-    let place = if number < 0 { number + length as i64 } else { number };
-    if place < 0 || place as u64 >= length {
-        return Err(PyIndexError::new_err(format!("{number} is not on axis {axis}, which has the length {length}")));
-    }
-    Ok(place as u64)
+    let place = if number < 0 { length.checked_add_signed(number) } else { Some(number.cast_unsigned()) };
+    place
+        .filter(|&place| place < length)
+        .ok_or_else(|| PyIndexError::new_err(format!("{number} is not on axis {axis}, which has the length {length}")))
 }
 
 /// The elements that a list or a tensor asks for, on an axis of this length.
 pub fn list(pick: &Bound<'_, PyAny>, length: u64, axis: usize) -> PyResult<Vec<u64>> {
-    let wrong = || PyTypeError::new_err("an index has numbers, slices, and lists or tensors of numbers");
-    let numbers: Vec<i64> = if let Ok(items) = pick.cast::<PyList>() {
-        if !items.is_empty() && items.iter().all(|item| item.is_instance_of::<PyBool>()) {
-            let mask: Vec<bool> = items.extract()?;
-            masked(&mask, length, axis)?
-        } else {
-            items.iter().map(|item| whole(&item)?.ok_or_else(wrong)).collect::<PyResult<_>>()?
-        }
-    } else if let Ok(view) = View::of(pick) {
-        if view.shape().len() != 1 {
-            return Err(PyIndexError::new_err("a list or a tensor in an index has one axis"));
-        }
-        if view.dtype() == DType::Bool {
-            let mut mask = vec![0; view.shape()[0]];
-            view.copy_to(&mut mask);
-            masked(&mask.iter().map(|&byte| byte != 0).collect::<Vec<_>>(), length, axis)?
-        } else {
-            tensor(&view)?
-        }
-    } else {
-        pick.cast::<PySequence>()
-            .map_err(|_| wrong())?
-            .try_iter()
-            .map_err(|_| wrong())?
-            .map(|item| whole(&item?)?.ok_or_else(wrong))
-            .collect::<PyResult<_>>()?
-    };
-    numbers.into_iter().map(|number| inside(number, length, axis)).collect()
-}
-
-/// Whole numbers of any type.
-fn tensor(view: &View) -> PyResult<Vec<i64>> {
-    let mut bytes = vec![0; view.shape().iter().product::<usize>() * view.dtype().size()];
-    view.copy_to(&mut bytes);
-    if view.is_swapped() {
-        bytes.chunks_exact_mut(view.dtype().size()).for_each(<[u8]>::reverse);
-    }
-    match crate::convert::whole_numbers(&bytes, view.dtype()) {
-        Some(numbers) => Ok(numbers?),
-        None => Err(PyTypeError::new_err(format!("{} is no type for an index", view.dtype().name()))),
-    }
-}
-
-fn masked(mask: &[bool], length: u64, axis: usize) -> PyResult<Vec<i64>> {
-    if mask.len() as u64 != length {
-        let text = format!("the mask for axis {axis} has {} entries, and the axis has {length}", mask.len());
-        return Err(PyIndexError::new_err(text));
-    }
-    Ok((0..).zip(mask).filter(|(_, is_wanted)| **is_wanted).map(|(i, _)| i).collect())
+    Ok(match index::pick(pick, length, axis)? {
+        Pick::List(places) => places,
+        Pick::Span(span) => span.places().collect(),
+        Pick::Number(place) => vec![place],
+    })
 }
 
 /// Boxes that begin at these places.
 pub fn crops(starts: &Bound<'_, PyAny>, sizes: &[usize], lengths: &[u64]) -> PyResult<Selection> {
-    // One number after the other, and how many each box has.
-    let (numbers, axes) = match View::of(starts) {
-        Ok(view) if matches!(view.shape().len(), 1 | 2) => (tensor(&view)?, view.shape().get(1).copied().unwrap_or(1)),
-        Ok(_) => return Err(PyValueError::new_err("starts has a row for each box")),
-        Err(_) => match starts.extract::<Vec<i64>>() {
-            Ok(numbers) if !numbers.is_empty() => (numbers, 1),
-            _ => {
-                let rows: Vec<Vec<i64>> = starts.extract()?;
-                let axes = rows.first().map_or(lengths.len(), Vec::len);
-                if rows.iter().any(|row| row.len() != axes) {
-                    return Err(PyValueError::new_err("all rows of starts have the same length"));
-                }
-                (rows.concat(), axes)
-            }
-        },
+    let (numbers, sides) = index::numbers(starts)?;
+    let axes = match sides[..] {
+        // A plain list is for the first axis, and nobody can say for how many axes there is nothing.
+        [0] if sizes.len() != 1 => lengths.len(),
+        [_] => 1,
+        [_, axes] => axes,
+        _ => return Err(PyValueError::new_err("starts has a row for each box")),
     };
     if axes == 0 || axes > lengths.len() || sizes.len() > axes {
         return Err(PyValueError::new_err(format!(
@@ -255,10 +151,9 @@ pub fn ranges(starts: &Bound<'_, PyAny>, stops: &Bound<'_, PyAny>, lengths: &[u6
     let Some((&length, inner)) = lengths.split_first() else {
         return Err(PyIndexError::new_err("a dataset with a single element has no ranges"));
     };
-    let numbers = |object: &Bound<'_, PyAny>| match View::of(object) {
-        Ok(view) if view.shape().len() == 1 => tensor(&view),
-        Ok(_) => Err(PyValueError::new_err("starts and stops have one number for each range")),
-        Err(_) => object.extract(),
+    let numbers = |object: &Bound<'_, PyAny>| match index::numbers(object)? {
+        (numbers, sides) if sides.len() == 1 => Ok(numbers),
+        _ => Err(PyValueError::new_err("starts and stops have one number for each range")),
     };
     let (starts, stops) = (numbers(starts)?, numbers(stops)?);
     if starts.len() != stops.len() {

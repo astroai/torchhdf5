@@ -21,7 +21,7 @@ ERROR_EDC, DISABLE_EDC, ENABLE_EDC, NO_EDC = range(-1, 3)
 NAMES = {
     1: b"deflate", 2: b"shuffle", 3: b"fletcher32", 4: b"szip", 5: b"nbit", 6: b"scaleoffset", 307: b"bzip2",
     32000: b"lzf", 32001: b"blosc", 32004: b"lz4", 32008: b"bitshuffle", 32013: b"zfp", 32015: b"zstd", 32018: b"fcidecomp",
-    32020: b"vbz", 32026: b"blosc2",
+    32020: b"vbz", 32022: b"bitgroom", 32023: b"granular bitround", 32026: b"blosc2", 32032: b"bitround",
 }  # fmt: skip
 
 # The package hdf5plugin tells its filters to find the HDF5 library through this file of h5py. They need it for new datasets.

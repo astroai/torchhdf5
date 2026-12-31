@@ -1,5 +1,6 @@
 //! Virtual datasets, whose elements are in other datasets, mostly of other files.
 
+mod forms;
 pub mod new;
 
 use std::borrow::Cow;
@@ -19,11 +20,16 @@ pub struct Slab {
     block: Option<u64>,
 }
 
+/// The first element and the number of elements along each axis.
+pub type Block = Vec<(u64, u64)>;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Selection {
     Nothing,
     All,
     Slabs(Vec<Slab>),
+    /// Blocks that no single slab for each axis can describe. No two have an element in common.
+    Blocks(Vec<Block>),
 }
 
 /// Some elements of the virtual dataset, and the elements of another dataset that they are.
@@ -125,57 +131,108 @@ impl Mapping {
 
     /// Where the elements end that are planned for it along an axis, if they have an end.
     pub fn planned_end(&self, axis: usize) -> u64 {
-        let Selection::Slabs(slabs) = &self.here else { return 0 };
-        slabs.get(axis).filter(|slab| !slab.is_endless()).map_or(0, Slab::limit)
+        match &self.here {
+            Selection::Slabs(slabs) => slabs.get(axis).filter(|slab| !slab.is_endless()).map_or(0, Slab::limit),
+            Selection::Blocks(blocks) => {
+                blocks.iter().filter_map(|block| block.get(axis)).map(|side| side.0 + side.1).max().unwrap_or(0)
+            }
+            Selection::Nothing | Selection::All => 0,
+        }
     }
 
     /// Whether a box can want something of it. It is quicker to ask this than to open the other dataset.
     pub fn touches(&self, request: &Request) -> bool {
-        let Selection::Slabs(slabs) = &self.here else { return self.here == Selection::All };
-        slabs.iter().zip(&request.axes).all(|(slab, axis)| {
-            let (first, last) = match axis {
-                Axis::Range { count: 0, .. } => return false,
-                Axis::Range { start, step, count } => (*start, start + (*count as u64 - 1) * step),
-                Axis::List(list) => match (list.first(), list.last()) {
-                    (Some(first), Some(last)) => (first.0, last.0),
-                    _ => return false,
-                },
-            };
-            slab.start <= last && first < slab.limit()
-        })
+        match &self.here {
+            Selection::Nothing => false,
+            Selection::All => true,
+            Selection::Slabs(slabs) => touch(slabs.iter().map(|slab| (slab.start, slab.limit())), request),
+            Selection::Blocks(blocks) => {
+                blocks.iter().any(|block| touch(block.iter().map(|&(start, len)| (start, start + len)), request))
+            }
+        }
     }
 
-    /// What of the other dataset goes to a box of this one. A place that cannot be described without lists of single
-    /// elements is not supported.
-    pub fn requests(&self, request: &Request, shape: &[u64], source_shape: &[u64]) -> Result<Vec<Request>> {
-        assert!(request.starts.is_none(), "this is for one box");
-        let (Some(here), Some(source)) = (self.here.slabs(shape), self.source.slabs(source_shape)) else {
+    /// What of the other dataset goes to these boxes of this one.
+    pub fn requests(&self, requests: &[Request], shape: &[u64], source_shape: &[u64]) -> Result<Vec<Request>> {
+        assert!(requests.iter().all(|request| request.starts.is_none()), "this is for single boxes");
+        if self.here == Selection::Nothing || self.source == Selection::Nothing {
             return Ok(vec![]);
-        };
-        if here.len() != shape.len() || source.len() != source_shape.len() {
+        }
+        let has_axes = |selection: &Selection, shape: &[u64]| selection.axes().is_none_or(|axes| axes == shape.len());
+        if !has_axes(&self.here, shape) || !has_axes(&self.source, source_shape) {
             return damaged("a part of a virtual dataset has another number of axes");
         }
-        // Axes of length 1 can be on one side only. All others have to be the same, one by one.
+        let mut found = vec![];
+        if let (Some(here), Some(source)) = (self.here.slabs(shape), self.source.slabs(source_shape))
+            && let Some(axes) = Axes::of(&here, &source, self.source == Selection::All)
+        {
+            requests.iter().for_each(|request| axes.add(request, &here, &source, source_shape, &mut found));
+            return Ok(found);
+        }
+        forms::each((&self.here, shape), (&self.source, source_shape), |here, source| {
+            // Boxes that belong together always fit.
+            let Some(axes) = Axes::of(here, source, false) else { return };
+            for request in requests {
+                if touch(here.iter().map(|slab| (slab.start, slab.limit())), request) {
+                    axes.add(request, here, source, source_shape, &mut found);
+                }
+            }
+        })?;
+        Ok(found)
+    }
+}
+
+/// Whether a box can want something between these ends of each axis.
+fn touch(ends: impl Iterator<Item = (u64, u64)>, request: &Request) -> bool {
+    ends.zip(&request.axes).all(|((start, end), axis)| {
+        let (first, last) = match axis {
+            Axis::Range { count: 0, .. } => return false,
+            Axis::Range { start, step, count } => (*start, start + (*count as u64 - 1) * step),
+            Axis::List(list) => match (list.first(), list.last()) {
+                (Some(first), Some(last)) => (first.0, last.0),
+                _ => return false,
+            },
+        };
+        start <= last && first < end
+    })
+}
+
+/// Which axes of two sides belong together. Those of length 1 can be on one side only. All others have to be the same, one
+/// by one.
+struct Axes {
+    long: Vec<(usize, usize)>,
+    here_short: Vec<usize>,
+    source_short: Vec<usize>,
+}
+
+impl Axes {
+    /// None if they do not fit. `is_whole` says that the source is all of a dataset.
+    fn of(here: &[Slab], source: &[Slab], is_whole: bool) -> Option<Self> {
         let long = |slabs: &[Slab]| (0..slabs.len()).partition::<Vec<_>, _>(|&axis| slabs[axis].plan() != Some(1));
-        let ((here_long, here_short), (source_long, source_short)) = (long(&here), long(&source));
+        let ((here_long, here_short), (source_long, source_short)) = (long(here), long(source));
         let fits = |(i, (&one, &other)): (usize, (&usize, &usize))| {
             // The other dataset may have grown since, on its first axis. Its new elements have no place here.
-            let has_grown = i == 0 && self.source == Selection::All && source[other].plan() > here[one].plan();
+            let has_grown = i == 0 && is_whole && source[other].plan() > here[one].plan();
             here[one].plan() == source[other].plan() || has_grown
         };
         if here_long.len() != source_long.len() || !here_long.iter().zip(&source_long).enumerate().all(fits) {
-            return unsupported("a part of a virtual dataset has another shape than the data for it");
+            return None;
         }
+        Some(Self { long: here_long.into_iter().zip(source_long).collect(), here_short, source_short })
+    }
+
+    /// Adds what of the other dataset goes to a box.
+    fn add(&self, request: &Request, here: &[Slab], source: &[Slab], source_shape: &[u64], found: &mut Vec<Request>) {
         let mut requests = vec![Request {
             axes: source.iter().map(|slab| Axis::Range { start: slab.start, step: 1, count: 1 }).collect(),
             base: request.base,
             steps: vec![0; source.len()],
             starts: None,
         }];
-        if source_short.iter().any(|&axis| source[axis].start >= source_shape[axis]) {
-            return Ok(vec![]);
+        if self.source_short.iter().any(|&axis| source[axis].start >= source_shape[axis]) {
+            return;
         }
-        for axis in here_short {
+        for &axis in &self.here_short {
             // The same elements go to every place where somebody wants them.
             let places = places(&request.axes[axis], here[axis].start);
             requests = requests
@@ -185,12 +242,12 @@ impl Mapping {
                 })
                 .collect();
         }
-        for (here_axis, source_axis) in here_long.into_iter().zip(source_long) {
+        for &(here_axis, source_axis) in &self.long {
             let step = request.steps[here_axis];
             let (axis, first) =
                 overlap(&request.axes[here_axis], &here[here_axis], &source[source_axis], source_shape[source_axis]);
             if axis.count() == 0 {
-                return Ok(vec![]);
+                return;
             }
             for request in &mut requests {
                 request.base += first * step;
@@ -198,7 +255,7 @@ impl Mapping {
                 request.steps[source_axis] = step;
             }
         }
-        Ok(requests)
+        found.append(&mut requests);
     }
 }
 
@@ -265,6 +322,11 @@ fn overlap(wanted: &Axis, here: &Slab, source: &Slab, length: u64) -> (Axis, usi
 }
 
 impl Slab {
+    /// Elements next to each other.
+    fn block(start: u64, len: u64) -> Self {
+        Slab { start, stride: len, count: Some(1), block: Some(len) }
+    }
+
     fn is_endless(&self) -> bool {
         self.count.is_none() || self.block.is_none()
     }
@@ -285,6 +347,16 @@ impl Slab {
     /// Whether its elements are next to each other.
     fn is_plain(&self) -> bool {
         self.count == Some(1) || self.block.is_none() || self.block == Some(self.stride)
+    }
+
+    /// Its blocks, or a single one if they are next to each other. None if there are too many of them, or if they have no
+    /// end.
+    fn pieces(&self) -> Option<Block> {
+        let (count, block) = (self.count?, self.block?);
+        if self.is_plain() {
+            return Some(vec![(self.start, count * block)]);
+        }
+        (count <= MOST_BOXES).then(|| (0..count).map(|i| (self.start + i * self.stride, block)).collect())
     }
 
     /// How many elements it has on an axis of this length.
@@ -360,7 +432,7 @@ impl Form {
 }
 
 /// Blocks one by one, each with its start and its length on each axis.
-fn corners(cursor: &mut Cursor<'_>, axes: usize, bytes: usize) -> Result<Vec<Vec<(u64, u64)>>> {
+fn corners(cursor: &mut Cursor<'_>, axes: usize, bytes: usize) -> Result<Vec<Block>> {
     let count = cursor.uint(bytes)?;
     if count == 0 || count.saturating_mul(2 * (axes * bytes) as u64) > cursor.left() as u64 {
         return damaged("a selection has impossible sizes");
@@ -427,10 +499,19 @@ impl Selection {
         matches!(self, Selection::Slabs(slabs) if slabs.iter().any(Slab::is_endless))
     }
 
-    /// One slab for each axis, or None if nothing is selected.
+    /// How many axes its dataset has, if it says that.
+    fn axes(&self) -> Option<usize> {
+        match self {
+            Selection::Nothing | Selection::All => None,
+            Selection::Slabs(slabs) => Some(slabs.len()),
+            Selection::Blocks(blocks) => blocks.first().map(Vec::len),
+        }
+    }
+
+    /// One slab for each axis, or None if there are no such ones.
     fn slabs(&self, shape: &[u64]) -> Option<Vec<Slab>> {
         match self {
-            Selection::Nothing => None,
+            Selection::Nothing | Selection::Blocks(_) => None,
             Selection::Slabs(slabs) => Some(slabs.clone()),
             Selection::All => Some(
                 shape
@@ -441,13 +522,23 @@ impl Selection {
         }
     }
 
+    /// Boxes with some pieces along each axis, or None if it has no end.
+    fn sides(&self, shape: &[u64]) -> Option<Vec<Vec<Block>>> {
+        let Selection::Blocks(blocks) = self else {
+            let Some(slabs) = self.slabs(shape) else { return Some(vec![]) };
+            return Some(vec![slabs.iter().map(Slab::pieces).collect::<Option<_>>()?]);
+        };
+        Some(blocks.iter().map(|block| block.iter().map(|&side| vec![side]).collect()).collect())
+    }
+
     fn parse(cursor: &mut Cursor<'_>) -> Result<Selection> {
         match Form::parse(cursor)? {
             Form::Nothing => Ok(Selection::Nothing),
             Form::All => Ok(Selection::All),
             Form::Regular { axes, bytes } => Self::regular(cursor, axes, bytes),
-            Form::Blocks { axes, bytes } => Self::blocks(&corners(cursor, axes, bytes)?),
-            Form::Points { .. } => unsupported("a virtual dataset with single points cannot be read yet"),
+            Form::Blocks { axes, bytes } => Self::blocks(corners(cursor, axes, bytes)?),
+            // The HDF5 library neither writes nor reads them.
+            Form::Points { .. } => unsupported("a virtual dataset with single points"),
         }
     }
 
@@ -469,17 +560,16 @@ impl Selection {
     }
 
     /// A list of blocks, which older versions of the format have in place of what repeats.
-    fn blocks(blocks: &[Vec<(u64, u64)>]) -> Result<Selection> {
+    fn blocks(blocks: Vec<Block>) -> Result<Selection> {
         let axes = blocks[0].len();
-        let mut sides: Vec<Vec<(u64, u64)>> =
-            (0..axes).map(|axis| blocks.iter().map(|one| one[axis]).collect()).collect();
+        let mut sides: Vec<Block> = (0..axes).map(|axis| blocks.iter().map(|one| one[axis]).collect()).collect();
         let count = blocks.len() as u64;
         for side in &mut sides {
             side.sort_unstable();
             side.dedup();
         }
         let is_grid = sides.iter().try_fold(1u64, |all, side| all.checked_mul(side.len() as u64)) == Some(count);
-        let slab = |side: &Vec<(u64, u64)>| {
+        let slab = |side: &Block| {
             let (start, block) = side[0];
             let stride = side.get(1).map_or(block, |next| next.0 - start);
             let is_even = side.iter().enumerate().all(|(i, &one)| one == (start + i as u64 * stride, block));
@@ -490,7 +580,7 @@ impl Selection {
                 slabs.iter().try_for_each(Slab::check)?;
                 Ok(Selection::Slabs(slabs))
             }
-            _ => unsupported("a virtual dataset with parts that are no regular blocks cannot be read yet"),
+            _ => Ok(Selection::Blocks(blocks)),
         }
     }
 }

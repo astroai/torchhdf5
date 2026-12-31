@@ -753,10 +753,7 @@ impl Dataset {
         let mut parts: Vec<(Dataset, Vec<Request>)> = vec![];
         for (mapping, source) in needed_ones.into_iter().zip(sources) {
             let Some(source) = source else { continue };
-            let mut needed = vec![];
-            for request in requests {
-                needed.extend(mapping.requests(request, self.about.shape(), source.about.shape())?);
-            }
+            let needed = mapping.requests(requests, self.about.shape(), source.about.shape())?;
             if !needed.is_empty() {
                 parts.push((source, needed));
             }

@@ -23,11 +23,6 @@ jobs:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
       - uses: actions/checkout@v5
-      # Cargo gets bolide-base and bolide-pack from the repository of bolide, which is private. The token stays in a file
-      # of this job's machine.
-      - run: git config --global url."https://x-access-token:${TOKEN}@github.com/astroai/bolide".insteadOf https://github.com/astroai/bolide
-        env:
-          TOKEN: ${{ secrets.BOLIDE_TOKEN || github.token }}
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
@@ -36,10 +31,14 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --all-targets --features python -- -D warnings
       - run: cargo test --workspace --release
+      # Also after an error above, so that one run tells everything about a system.
       - run: pip install ruff torch jax fsspec pytest-xdist '.[test]'
+        id: install
+        if: ${{ !cancelled() }}
       - run: ruff format --check && ruff check
       - run: python module/licences.py --check
       - run: pytest -n 4
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
       - run: pip wheel --no-deps --wheel-dir dist .
       - uses: actions/upload-artifact@v4
         with:

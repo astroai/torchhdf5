@@ -47,6 +47,12 @@ def test_random_changes(part, tmp_path):
         edits.same_edits(seed, 25, tmp_path)
 
 
+@pytest.mark.parametrize("part", [8192, 10_007, 65536, 300_001])
+def test_random_changes_of_files_in_parts(part, tmp_path):
+    for seed in range(15):
+        edits.same_edits(1000 * part + seed, 20, tmp_path, part=part)
+
+
 def files_of_others():
     """Files in the source code of the HDF5 library, if TORCHHDF5_HDF_GROUP names a folder that has it."""
     folder = os.environ.get("TORCHHDF5_HDF_GROUP")
@@ -762,6 +768,41 @@ def test_groups_with_many_links(tmp_path, kind, start):
             for name in names[:1000]:
                 del file["group"][name]
     assert path.stat().st_size < size + 200_000
+
+
+@pytest.mark.parametrize("most", [(20, 6), (None, 6), (None, None)])
+@pytest.mark.parametrize("chunks", [(20, 6), (7, 4)])
+def test_shorter_with_plain_edges(tmp_path, most, chunks):
+    """Chunks at the edge can be without filters. If a shorter dataset has such a chunk where a packed one was, only the bytes
+    of the packed one are free, and not those behind them."""
+    library = edits.h5py_library()
+    if library is None:
+        pytest.skip("there is no library of h5py to call")
+    path = tmp_path / "x.h5"
+    with h5py.File(path, "w", libver="latest") as file:
+        plan = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+        plan.set_chunk(chunks)
+        plan.set_deflate(9)
+        assert library.H5Pset_chunk_opts(ctypes.c_int64(plan.id), ctypes.c_uint(2)) >= 0
+        space = h5py.h5s.create_simple(
+            (20, 6), tuple(h5py.h5s.UNLIMITED if length is None else length for length in most)
+        )
+        packed = h5py.Dataset(h5py.h5d.create(file.id, b"packed", h5py.h5t.NATIVE_INT64, space, plan))
+        packed[()] = numbers = np.arange(120).reshape(20, 6)
+        for i in range(30):
+            file[f"others/{i}"] = np.full(40, i)
+    with h5.File(path, "r+", library="numpy") as file:
+        file["packed"].resize((20, 3))
+        file["packed"].resize((9, 3))
+        # These come to where something was.
+        for i in range(60):
+            file[f"new/{i}"] = np.full(20, 1000 + i)
+    with h5py.File(path) as file:
+        np.testing.assert_array_equal(file["packed"][()], numbers[:9, :3])
+        for i in range(30):
+            np.testing.assert_array_equal(file[f"others/{i}"][()], np.full(40, i))
+        for i in range(60):
+            np.testing.assert_array_equal(file[f"new/{i}"][()], np.full(20, 1000 + i))
 
 
 @pytest.mark.parametrize("half", [5, 64])

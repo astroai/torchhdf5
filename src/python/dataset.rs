@@ -89,7 +89,7 @@ impl PyDataset {
     /// The type of the tensors that it makes, as their library has it. For elements with several parts, it is a dict.
     #[getter]
     pub fn dtype<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        dtype_of(py, &self.now().about.columns, self.dtype, self.home.goal.library)
+        dtype_of(py, &self.now().about.columns, self.dtype, self.home.goal.library())
     }
 
     /// The shape of the pieces in which the file has it, or None if it is in one piece.
@@ -394,7 +394,7 @@ impl PyDataset {
     }
 
     fn __dlpack_device__(&self, py: Python<'_>) -> PyResult<(i32, i32)> {
-        self.home.goal.dlpack_device(py)
+        dlpack_device(py, &self.home.goal)
     }
 
     fn __getitem__(slf: &Bound<'_, Self>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -493,7 +493,7 @@ impl PyDataset {
         selection.fields.extend(field);
         let values = self.load(py, &dataset, selection, dtype.map(give::dtype_of).transpose()?, out, threads)?;
         let shape = vec![offsets.len() - 1];
-        Ok(give::ragged(&self.home.goal.begin(py), values.into_bound(py), &offsets, shape)?.unbind())
+        Ok(give::ragged(&mut Delivery::new(py, &self.home.goal), values.into_bound(py), &offsets, shape)?.unbind())
     }
 
     /// Whole rows of a sparse matrix that has its numbers here, and in `places` their columns. See [`sparse::spread`].
@@ -530,7 +530,7 @@ impl PyDataset {
             let kept = kept.as_ref().map(|(new, width)| (&new[..], *width));
             sparse::spread(&values, &places, &offsets, columns, kept, threads)
         })?;
-        let to = self.home.goal.begin(py);
+        let mut to = Delivery::new(py, &self.home.goal);
         let rows = to.give(rows)?.unbind();
         to.finish()?;
         Ok(rows)
@@ -619,7 +619,7 @@ impl PyDataset {
             };
             packed::unpack(&raw.with_dtype(kind)?, &parts, dtype, threads)
         })?;
-        let to = self.home.goal.begin(py);
+        let mut to = Delivery::new(py, &self.home.goal);
         let found = to.give(found)?.unbind();
         to.finish()?;
         Ok(found)
@@ -632,10 +632,10 @@ impl PyDataset {
         Self::read(&Bound::new(py, self.for_library(py, Library::NumPy))?, None, dtype, None, None)
     }
 
-    /// The device of its tensors, or None if that is the memory of this computer.
+    /// The device of its tensors of PyTorch, or None if that is the memory of this computer.
     #[getter]
-    fn _device(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.home.goal.device().map(|device| device.clone_ref(py))
+    fn _device<'py>(&self, py: Python<'py>) -> Option<&Bound<'py, PyAny>> {
+        self.home.goal.device(py).filter(|_| self.home.goal.library() == Library::PyTorch)
     }
 
     /// The same dataset with arrays that belong to no library, as if the file was open with `library=None`.
@@ -682,7 +682,10 @@ impl PyDataset {
 
     fn codec(&self) -> Option<Filter> {
         let about = self.now().about;
-        about.pipeline.0.iter().find(|filter| !matches!(&filter.title()[..], "shuffle" | "fletcher32")).cloned()
+        let is_codec = |filter: &&Filter| {
+            !Filter::is_rounding(filter.id) && !matches!(&filter.title()[..], "shuffle" | "fletcher32")
+        };
+        about.pipeline.0.iter().find(is_codec).cloned()
     }
 
     fn has_filter(&self, name: &str) -> bool {
@@ -766,7 +769,8 @@ impl PyDataset {
         if let Some(out) = out {
             return Self::fill(py, dataset, &requests, &shape, &asks, complex, out, threads);
         }
-        let to = self.home.goal.begin(py);
+        check(py, &self.home.goal, &about.columns, &asks)?;
+        let mut to = Delivery::new(py, &self.home.goal);
         let found = if let Some(dtype) = complex {
             to.give(away(py, || dataset.load_pairs(&requests, &shape, dtype, threads))?)?
         } else if let [ask] = asks[..]
@@ -778,7 +782,7 @@ impl PyDataset {
             let mut parts = away(py, || dataset.load(&requests, &shape, &asks, threads))?;
             parts.iter_mut().for_each(|part| drop(part.names.drain(..depth)));
             let refer = |pointer| Reference::new(&self.home, &dataset.file, pointer);
-            give(&to, parts, shape.is_empty(), &refer)?
+            give(&mut to, parts, shape.is_empty(), &refer)?
         };
         to.finish()?;
         Ok(found.unbind())

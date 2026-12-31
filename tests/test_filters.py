@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 import torch
 
+import files
 import torchhdf5
 import torchhdf5.h5py as ours_h5py
 
@@ -101,6 +102,96 @@ def test_blosc2(tmp_path, seed):
     more = {"fletcher32": True} if dice.random() < 0.25 else {}
     back, *_ = written_by_both(tmp_path, array, chunks=chunks, **packed, **more)
     assert back.tobytes() == array.tobytes()
+
+
+@pytest.mark.skipif("szip" not in h5py.filters.encode, reason="this h5py cannot write szip")
+@pytest.mark.parametrize("seed", range(40))
+def test_szip(tmp_path, seed):
+    """Both write the same chunks, or torchhdf5 has some bytes less at the end."""
+    dice = np.random.default_rng(seed)
+    kind = "i1 u1 ? <i2 >i2 <u2 <f2 <i4 >u4 <f4 >f4 <f8 >i8".split()[seed % 13]
+    shape = tuple(dice.integers(16, 200, 2).tolist())
+    numbers = files.numbers(dice, shape, kind)
+    slow = np.cumsum(dice.integers(-2, 3, shape), axis=1).astype(kind)
+    rare = np.where(dice.random(shape) < 0.01, numbers, 0).astype(kind)
+    chunks = tuple(int(dice.integers(6, length + 1)) for length in shape)
+    options = str(dice.choice(["nn", "ec"])), 2 * int(dice.integers(1, 17))
+    packed = {"chunks": chunks, "compression": "szip", "compression_opts": options, "dtype": np.dtype(kind)}
+    names = tmp_path / "theirs.h5", tmp_path / "ours.h5", tmp_path / "like.h5"
+    arrays = {"numbers": numbers, "slow": slow, "rare": rare, "zeros": np.zeros(shape, kind)}
+    for library, name in zip((h5py, torchhdf5, ours_h5py), names, strict=True):
+        with library.File(name, "w") as file:
+            for key, array in arrays.items():
+                file.create_dataset(key, data=array, **packed)
+    with h5py.File(names[0]) as theirs, h5py.File(names[1]) as ours, h5py.File(names[2]) as like:
+        for key, array in arrays.items():
+            np.testing.assert_array_equal(ours[key][()], array)
+            plans = [file[key].id.get_create_plist().get_filter(0) for file in (theirs, ours, like)]
+            assert plans[0] == plans[1] == plans[2]
+            for part in theirs[key].iter_chunks():
+                place = tuple(axis.start for axis in part)
+                chunks = [file[key].id.read_direct_chunk(place) for file in (theirs, ours, like)]
+                assert chunks[1] == chunks[2] and chunks[1][0] == 0
+                # The HDF5 library leaves szip out where it makes a chunk longer.
+                assert chunks[0][0] or 0 <= len(chunks[0][1]) - len(chunks[1][1]) <= 4
+    with torchhdf5.File(names[1], library="numpy") as file:
+        for key, array in arrays.items():
+            np.testing.assert_array_equal(file[key][()], array)
+
+
+@pytest.mark.parametrize("number", [32022, 32023, 32032])
+@pytest.mark.parametrize("before", [(), ("shuffle",), ("fletcher32",)])
+def test_rounded_numbers(tmp_path, number, before):
+    """Filters that round numbers leave nothing to undo. The HDF5 library does not know them here, so a test packs chunks."""
+    array = np.round(np.random.default_rng(1).normal(size=(6, 500)).astype("<f4") * 64) / 64
+    path = tmp_path / "x.h5"
+    with h5py.File(path, "w") as file:
+        for name in "packed", "plain":
+            plist = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+            plist.set_chunk((2, 500))
+            plist.set_filter(number, h5py.h5z.FLAG_OPTIONAL, (3, 4, 0, 0, 0))
+            if name == "packed":
+                if "shuffle" in before:
+                    plist.set_shuffle()
+                plist.set_deflate(5)
+                if "fletcher32" in before:
+                    plist.set_fletcher32()
+            space = h5py.h5s.create_simple(array.shape)
+            dataset = h5py.Dataset(h5py.h5d.create(file.id, name.encode(), h5py.h5t.IEEE_F32LE, space, plist))
+            with h5py.File(tmp_path / "other.h5", "w") as other:
+                options = {name: True for name in before} | {"compression": 5} if name == "packed" else {}
+                twin = other.create_dataset(name, data=array, chunks=(2, 500), **options)
+                for i in range(0, 6, 2):
+                    mask, chunk = twin.id.read_direct_chunk((i, 0))
+                    assert mask == 0
+                    dataset.id.write_direct_chunk((i, 0), chunk)
+    with torchhdf5.File(path) as file:
+        for name in "packed", "plain":
+            assert file[name][()].numpy().tobytes() == array.tobytes()
+            assert file[name][3, 7:90].numpy().tobytes() == array[3, 7:90].tobytes()
+        assert file["packed"].compression == "gzip" and file["plain"].compression is None
+    # Nothing rounds what is new, and the chunk says so.
+    with torchhdf5.File(path, "r+") as file:
+        file["packed"][2, 7] = np.pi
+    array[2, 7] = np.pi
+    with torchhdf5.File(path) as file, h5py.File(path) as theirs:
+        assert file["packed"][()].numpy().tobytes() == array.tobytes()
+        chunks = theirs["packed"].id
+        assert [chunks.get_chunk_info(i).filter_mask for i in range(3)] == [0, 1, 0]
+
+
+def test_wrong_options_of_szip(tmp_path):
+    with torchhdf5.File(tmp_path / "x.h5", "w") as file, ours_h5py.File(tmp_path / "y.h5", "w") as like:
+        for options in ("nn", 0), ("nn", 7), ("ec", 34), ("no", 8), ("nn", 8, 1), 5, "nn":
+            with pytest.raises((ValueError, TypeError)):
+                file.create_dataset("x", data=np.zeros(1000), compression="szip", compression_opts=options)
+            with pytest.raises((ValueError, TypeError)):
+                like.create_dataset("x", data=np.zeros(1000), compression="szip", compression_opts=options)
+        with pytest.raises(ValueError, match="less than a block"):
+            file.create_dataset("x", data=np.zeros((10, 3)), chunks=(2, 3), compression="szip")
+        with pytest.raises(ValueError, match="only packs numbers"):
+            file.create_dataset("x", data=["a", "b"], compression="szip")
+        assert not file.keys() and not like.keys()
 
 
 def test_szip_and_numbers_of_three_bytes(tmp_path):

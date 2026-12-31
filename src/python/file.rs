@@ -1,12 +1,16 @@
 //! Files, which are groups with a place on a disk or elsewhere.
 
+use pyo3::IntoPyObjectExt;
+use pyo3::exceptions::PyNotImplementedError;
+
 use super::*;
+use crate::parts::{Kind, first_part};
 
 /// An HDF5 file.
 ///
 /// `source` is a path, an address such as "s3://bucket/data.h5", the bytes of a file, or an object that is open for
 /// reading. `library` says what tensors are made: "torch", "jax", "numpy", or None for arrays that any library can take.
-/// `device` is where those of PyTorch are, such as "cuda".
+/// `device` is where those of PyTorch or JAX are, such as "cuda", or one of `jax.devices()`, or a sharding.
 ///
 /// With the `mode` "r", the file stays as it is. "r+" can change it, "w" makes an empty file, also if there is one with
 /// this name, "x" or "w-" makes one if there is none, and "a" makes one or changes the one that is there. Each change is
@@ -24,6 +28,10 @@ use super::*;
 /// `while_written` it can be read. h5py calls this `swmr`, which works as well. `locking=False` does not ask whether anybody
 /// has the file open. With `libver="latest"`, others can read a new file while it changes, see `share`. Other choices of h5py,
 /// such as `rdcc_nbytes`, change nothing here.
+///
+/// A file can be in several parts of `memb_size` bytes. Then `source` has a place for their numbers, such as
+/// "data-%05d.h5". One whose numbers are in a file of their own (`driver="split"` in h5py) can be read, and `source` is the
+/// path of the part with the structures.
 #[pyclass(name = "File", module = "torchhdf5", frozen, extends = PyGroup)]
 pub struct PyFile;
 
@@ -54,6 +62,7 @@ impl PyFile {
         let mode = Mode::of(mode)?;
         let more = options.map_or_else(|| Ok(More::default()), More::of)?;
         let while_written = while_written || more.while_written;
+        let source = more.place(source)?;
         let goal = Goal::new(library, device)?;
         let (others, locks, folders) = (others_of(other_files)?, more.locks, more.folders.clone());
         let options = Options { cache, others, fill_missing, while_written, locks, folders };
@@ -62,6 +71,18 @@ impl PyFile {
         } else {
             mode.open(&source, &more, &options, threads)?
         };
+        match (file.store.parts(), &more) {
+            (Some(Kind::Family(own)), More { part: Some(size), .. }) if size != own => {
+                return Err(PyOSError::new_err(format!("the parts of this file have {own} bytes, and not {size}")));
+            }
+            (Some(Kind::Split(parts)), More { ends: Some([_, end]), .. })
+                if !parts.iter().any(|(_, name)| *name == name_in_split("%s", end)) =>
+            {
+                let text = format!("this file says that its numbers are in {:?}, and not in {end:?}", parts[1].1);
+                return Err(PyOSError::new_err(text));
+            }
+            _ => {}
+        }
         let group = file.root();
         let home = Arc::new(Home { source: source.unbind(), goal, options, file });
         Ok(PyFile::of(PyGroup { home, group, way: Way::Name("/".into()) }))
@@ -77,6 +98,12 @@ impl PyFile {
     #[getter]
     fn userblock_size(this: PyRef<'_, Self>) -> u64 {
         this.as_super().group.file.store.base()
+    }
+
+    /// How many bytes it has, with those in front of it.
+    #[getter]
+    fn _size(this: PyRef<'_, Self>) -> u64 {
+        this.as_super().group.file.store.source().size()
     }
 
     /// "r" if the file is open to be read, and "r+" if it can change.
@@ -164,12 +191,14 @@ impl Mode {
             return Err(PyTypeError::new_err("only a file with a path can be changed"));
         };
         let path = std::path::absolute(path)?;
+        let first = first_part(&path);
+        let first = first.as_deref().unwrap_or(&path);
         let is_new = match self {
-            Mode::Add => !path.exists(),
+            Mode::Add => !first.exists(),
             mode => mode != Mode::Change,
         };
         if self == Mode::First {
-            check_new(&path)?;
+            check_new(first)?;
         }
         let options = options.clone();
         let new = NewFile {
@@ -177,6 +206,7 @@ impl Mode {
             order: more.order,
             user_block: more.user_block,
             is_shared: more.is_shared,
+            part: more.part.or(more.is_family.then_some(USUAL_PART)),
         };
         let open = || {
             if is_new {
@@ -197,8 +227,16 @@ pub fn check_new(path: &Path) -> PyResult<()> {
     Ok(())
 }
 
+/// How many bytes h5py puts into each part of a family.
+const USUAL_PART: u64 = (1 << 31) - 1;
+
 /// The choices of h5py that mean something here.
 struct More {
+    /// The file is in several parts, and each of them has so many bytes.
+    is_family: bool,
+    part: Option<u64>,
+    /// The structures are in a file whose name has this end, and the numbers in one with another end.
+    ends: Option<[String; 2]>,
     /// Another program may be writing the file.
     while_written: bool,
     /// The system says which program changes a file.
@@ -216,6 +254,9 @@ struct More {
 impl Default for More {
     fn default() -> Self {
         Self {
+            is_family: false,
+            part: None,
+            ends: None,
             while_written: false,
             locks: true,
             order: Order::default(),
@@ -229,7 +270,7 @@ impl Default for More {
 impl More {
     /// The others say how h5py works, and not what comes out.
     fn of(options: &Bound<'_, PyDict>) -> PyResult<Self> {
-        const TUNING: [&str; 11] = [
+        const TUNING: [&str; 10] = [
             "rdcc_nslots",
             "rdcc_nbytes",
             "rdcc_w0",
@@ -240,12 +281,29 @@ impl More {
             "alignment_threshold",
             "alignment_interval",
             "meta_block_size",
-            "driver",
         ];
         let mut more = Self::default();
+        let driver = options.get_item("driver")?.filter(|driver| !driver.is_none());
+        let driver = driver.map(|driver| driver.extract::<String>()).transpose()?;
+        match driver.as_deref() {
+            None | Some("sec2" | "stdio" | "core" | "ros3") => {}
+            Some("family") => more.is_family = true,
+            Some("split") => more.ends = Some(["-m.h5".into(), "-r.h5".into()]),
+            Some(other) => return Err(PyNotImplementedError::new_err(format!("the driver {other:?}"))),
+        }
         for (name, value) in options {
             let name: String = name.extract()?;
             match &name[..] {
+                "driver" => {}
+                "memb_size" if more.ends.is_none() => {
+                    let size = value.extract::<Option<u64>>()?.filter(|&size| size > 0);
+                    (more.is_family, more.part) = (true, size);
+                }
+                "meta_ext" | "raw_ext" if more.ends.is_some() => {
+                    if let Some(ends) = &mut more.ends {
+                        ends[usize::from(name == "raw_ext")] = value.extract()?;
+                    }
+                }
                 "swmr" => more.while_written = value.is_truthy()?,
                 "locking" => more.locks = !["false", "False"].contains(&&*value.str()?.to_cow()?),
                 "libver" if value.is_none() => {}
@@ -265,4 +323,19 @@ impl More {
         }
         Ok(more)
     }
+
+    /// The path with the structures, if the numbers are in another file.
+    fn place<'py>(&self, source: Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        let Some([end, _]) = &self.ends else { return Ok(source) };
+        let path = source.extract::<PathBuf>()?;
+        let name =
+            path.to_str().ok_or_else(|| PyValueError::new_err("a path for `driver=\"split\"` has to be text"))?;
+        name_in_split(name, end).into_bound_py_any(source.py())
+    }
+}
+
+/// The name of a part, from the name of the whole and what the caller says about the part: its end, or all of it with a
+/// place for the other name.
+fn name_in_split(whole: &str, part: &str) -> String {
+    if part.contains("%s") { part.replacen("%s", whole, 1) } else { format!("{whole}{part}") }
 }

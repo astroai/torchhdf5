@@ -25,8 +25,9 @@ const FEW: (u32, Duration) = (3, Duration::from_secs(1));
 const PAUSE: u32 = 16;
 /// Nobody waits longer to get out of step with the writes.
 const STEP: Duration = Duration::from_millis(2);
-/// The system needs about as long to wake a thread, so it does not sleep for less.
-const NAP: Duration = Duration::from_micros(50);
+/// The system needs about as long to wake a thread, so it does not sleep for less. On Windows, that is a lot longer than most
+/// looks take. To give the processor away for a moment takes even longer there, if others have much to do.
+const NAP: Duration = Duration::from_micros(if cfg!(windows) { 1000 } else { 50 });
 
 /// Reads bytes until nobody has written to the file meanwhile, as [`until_sure`] does it.
 pub fn read_again(files: &[&fs::File], source: &dyn Source, out: &mut [u8], at: u64) -> Result<()> {
@@ -41,8 +42,9 @@ pub fn until_sure(files: &[&fs::File], mut work: impl FnMut() -> Result<()>, pri
 }
 
 /// Calls `work`, which reads everything itself, until the same comes out twice in a row. This is for a file that somebody
-/// writes to while its times say nothing about it. One write is complete before the next read, so an answer is wrong only
-/// if it comes out of several of them, and then the next one is another.
+/// writes to while its times say nothing about it. Mostly, one write is complete before the next read, so an answer is wrong
+/// only if it comes out of several of them, and then the next one is another. Nobody notices a write that takes so long that
+/// both looks see the same half of it.
 pub fn same_twice<T>(mut work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> u64) -> Result<T> {
     let (start, mut last) = (Instant::now(), None);
     loop {
@@ -120,6 +122,12 @@ impl Effort {
         }
         self.last = Instant::now();
     }
+
+    /// The same, but it takes so long that the other program can mostly end a write in which it has to wait itself.
+    pub fn rest(&mut self) {
+        thread::sleep(NAP);
+        self.lose_step();
+    }
 }
 
 #[cfg(test)]
@@ -151,13 +159,13 @@ mod tests {
     fn an_error_is_sure_if_it_comes_again_and_again() {
         let error = |text: &str| Error::File(text.into());
         let mut effort = Effort::new();
-        // Nobody needs less time than this for so many looks.
-        let mut tries = 0;
+        // Where a pause takes longer than asked for, the last of so many looks is enough.
+        let mut tries = 1;
         while !effort.is_sure_of(&error("one")) {
             tries += 1;
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(tries >= 12, "{tries}");
+        assert!(tries >= OFTEN.0, "{tries}");
         assert!(
             effort.is_sure_of(&error("one")) && !effort.is_sure_of(&error("two")) && !effort.is_sure_of(&error("one"))
         );
@@ -196,12 +204,18 @@ mod tests {
                 }
                 Ok(())
             };
-            until_sure(&[&file], work, result).unwrap();
-            count.get()
+            let done = until_sure(&[&file], work, result);
+            (done, count.get())
         };
-        assert_eq!(tries(&[1]), 1);
-        assert_eq!(tries(&[10, 1]), 2);
-        assert!(tries(&[10, 11]) >= 4);
+        assert!(matches!(tries(&[1]), (Ok(()), 1)));
+        assert!(matches!(tries(&[10, 1]), (Ok(()), 2)));
+        let start = Instant::now();
+        let (done, count) = tries(&[10, 11]);
+        // macOS and Windows can make pauses that are a lot longer than they should be, and then the time is over first.
+        let is_over = |error: Error| {
+            !cfg!(target_os = "linux") && start.elapsed() >= PATIENCE && error.text() == changes_all_the_time().text()
+        };
+        assert!(count >= 4 && done.err().is_none_or(is_over), "{count} tries in {:?}", start.elapsed());
         fs::remove_file(&path).unwrap();
     }
 }

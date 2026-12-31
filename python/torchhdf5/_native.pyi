@@ -242,6 +242,7 @@ class File(Group):
         while_written: bool = False,
         threads: int | None = None,
         userblock_size: int = 0,
+        memb_size: int | None = None,
         **options: Any,
     ) -> File: ...
     @property

@@ -34,7 +34,10 @@ pub mod id {
     pub const ZFP: u16 = 32013;
     pub const FCIDECOMP: u16 = 32018;
     pub const VBZ: u16 = 32020;
+    pub const BITGROOM: u16 = 32022;
+    pub const GRANULAR_BITROUND: u16 = 32023;
     pub const BLOSC2: u16 = 32026;
+    pub const BITROUND: u16 = 32032;
 }
 
 #[derive(Clone, Debug)]
@@ -75,15 +78,25 @@ impl Filter {
             id::ZFP => "zfp",
             id::VBZ => "vbz",
             id::FCIDECOMP => "fcidecomp",
+            id::BITGROOM => "bitgroom",
+            id::GRANULAR_BITROUND => "granular bitround",
+            id::BITROUND => "bitround",
             _ if self.name.is_empty() => return format!("filter {}", self.id),
             _ => return self.name.clone(),
         };
         known.into()
     }
 
+    /// Some filters round numbers, so that others can pack them better. Such a chunk has the numbers as they are, and there
+    /// is nothing to undo.
+    pub fn is_rounding(id: u16) -> bool {
+        [id::BITGROOM, id::GRANULAR_BITROUND, id::BITROUND].contains(&id)
+    }
+
     /// Whether torchhdf5 itself can undo it.
     pub fn is_built_in(id: u16) -> bool {
         (id::DEFLATE..=id::SCALEOFFSET).contains(&id)
+            || Self::is_rounding(id)
             || [
                 id::BZIP2,
                 id::LZF,
@@ -101,7 +114,7 @@ impl Filter {
 
     /// Whether torchhdf5 itself can apply it.
     pub fn is_written(id: u16) -> bool {
-        [id::DEFLATE, id::SHUFFLE, id::FLETCHER32, id::SCALEOFFSET, id::BZIP2].contains(&id)
+        [id::DEFLATE, id::SHUFFLE, id::FLETCHER32, id::SZIP, id::SCALEOFFSET, id::BZIP2].contains(&id)
             || [id::LZF, id::BLOSC, id::LZ4, id::BITSHUFFLE, id::ZSTD].contains(&id)
     }
 
@@ -228,7 +241,9 @@ impl Pipeline {
     }
 
     fn used(&self, mask: u32) -> impl Iterator<Item = &Filter> {
-        self.0.iter().enumerate().filter(move |(i, _)| *i >= 32 || mask & 1 << i == 0).map(|(_, filter)| filter)
+        let is_used = move |i: usize| i >= 32 || mask & 1 << i == 0;
+        let all = self.0.iter().enumerate();
+        all.filter(move |(i, filter)| is_used(*i) && !Filter::is_rounding(filter.id)).map(|(_, filter)| filter)
     }
 
     /// Undoes the filters, except those with a bit in `mask`, which this chunk was written without. All of `out` is
@@ -302,9 +317,10 @@ impl Gzip {
     pub fn of(pipeline: &Pipeline) -> Option<Self> {
         let at = pipeline.0.iter().rposition(|filter| filter.id == id::DEFLATE)?;
         let (before, sums) = (&pipeline.0[..at], &pipeline.0[at + 1..]);
+        let before: Vec<_> = before.iter().filter(|filter| !Filter::is_rounding(filter.id)).cloned().collect();
         let more = before.iter().try_fold(0, |bytes, filter| filter.packed_size(bytes))?;
         let is_simple = sums.iter().all(|filter| filter.id == id::FLETCHER32);
-        is_simple.then(|| Self { before: Pipeline(before.to_vec()), more, sums: sums.len() })
+        is_simple.then_some(Self { before: Pipeline(before), more, sums: sums.len() })
     }
 
     /// Whether the bytes of the elements were sorted before.

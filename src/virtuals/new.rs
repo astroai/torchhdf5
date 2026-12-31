@@ -29,7 +29,6 @@ pub enum SourceFile {
 impl SourceFile {
     /// Its name in a virtual dataset of the file `path`.
     fn name(&self, path: Option<&Path>) -> Result<String> {
-        let real = |path: &Path| path.canonicalize().or_else(|_| std::path::absolute(path)).ok();
         let folder = path.and_then(|path| Some(real(path.parent()?).unwrap_or_default()));
         // The file itself may not be there yet.
         let own = path.and_then(|path| Some(folder.as_ref()?.join(path.file_name()?)));
@@ -47,7 +46,7 @@ impl SourceFile {
                 Ok(inside) => {
                     inside.iter().map(|part| part.to_str()).collect::<Option<Vec<_>>>().map(|parts| parts.join("/"))
                 }
-                Err(_) => other.to_str().map(usual),
+                Err(_) => other.to_str().map(String::from),
             },
             (SourceFile::Known(path), ..) => path.to_str().map(String::from),
         };
@@ -68,6 +67,19 @@ impl SourceFile {
             SourceFile::Known(_) => part(name),
         }
     }
+}
+
+/// The path without links, as far as it is there already.
+fn real(path: &Path) -> Option<PathBuf> {
+    let path = std::path::absolute(path).ok()?;
+    for folder in path.ancestors() {
+        if let Ok(there) = folder.canonicalize() {
+            let there = there.to_str().map(|there| usual(there).into()).unwrap_or(there);
+            let rest = path.strip_prefix(folder).ok().filter(|rest| !rest.as_os_str().is_empty());
+            return Some(rest.map_or(there.clone(), |rest| there.join(rest)));
+        }
+    }
+    Some(path)
 }
 
 /// A path of Windows as most programs know it. The system itself begins it with `\\?\`.
@@ -270,6 +282,7 @@ impl Selection {
             Selection::Nothing => return pen.u32(0).u32(1).u64(0),
             Selection::All => return pen.u32(3).u32(1).u64(0),
             Selection::Slabs(slabs) => slabs,
+            Selection::Blocks(blocks) => return write_blocks(blocks, pen),
         };
         // Version 2 has eight bytes for each number, and all programs know it that know virtual datasets.
         let pen = pen.u32(2).u32(2).put(&[1]).u32(4 + 32 * slabs.len() as u32).u32(slabs.len() as u32);
@@ -278,6 +291,24 @@ impl Selection {
             pen.u64(slab.count.unwrap_or(u64::MAX)).u64(slab.block.unwrap_or(u64::MAX))
         })
     }
+}
+
+/// Blocks as a list of their first and last elements. Version 1 has four bytes for each number, and version 3, which came
+/// with HDF5 1.12, as many as they need.
+fn write_blocks(blocks: &[Block], pen: Pen) -> Pen {
+    let axes = blocks.first().map_or(0, Vec::len);
+    let numbers = |block: &Block| {
+        let firsts = block.iter().map(|side| side.0);
+        firsts.chain(block.iter().map(|side| side.0 + side.1 - 1)).collect::<Vec<_>>()
+    };
+    let numbers: Vec<u64> = blocks.iter().flat_map(numbers).collect();
+    if let Some(small) = numbers.iter().map(|&number| u32::try_from(number).ok()).collect::<Option<Vec<_>>>() {
+        let bytes = 8 + 4 * small.len();
+        let pen = pen.u32(2).u32(1).u32(0).u32(bytes as u32).u32(axes as u32).u32(blocks.len() as u32);
+        return small.into_iter().fold(pen, Pen::u32);
+    }
+    let pen = pen.u32(2).u32(3).put(&[0, 8]).u32(axes as u32).u64(blocks.len() as u64);
+    numbers.into_iter().fold(pen, Pen::u64)
 }
 
 /// These elements of a dataset, as the heap of a file has them for a reference to a part of it.
@@ -315,13 +346,8 @@ pub fn region(requests: &[Request], shape: &[u64]) -> Result<Vec<u8>> {
     if boxes.is_empty() {
         return Ok(Selection::Nothing.write(Pen::default()).0);
     }
-    let bytes = 8 + boxes.len() * shape.len() * 8;
-    let pen = Pen::default().u32(2).u32(1).u32(0).u32(bytes as u32).u32(shape.len() as u32).u32(boxes.len() as u32);
-    let corner = |pen: Pen, one: &Vec<Range<u64>>| {
-        let pen = one.iter().fold(pen, |pen, side| pen.u32(side.start as u32));
-        one.iter().fold(pen, |pen, side| pen.u32(side.end as u32 - 1))
-    };
-    Ok(boxes.iter().fold(pen, corner).0)
+    let block = |one: &Vec<Range<u64>>| one.iter().map(|side| (side.start, side.end - side.start)).collect();
+    Ok(write_blocks(&boxes.iter().map(block).collect::<Vec<Block>>(), Pen::default()).0)
 }
 
 /// Elements of an axis as pieces without gaps.
@@ -408,7 +434,9 @@ mod tests {
     fn what_is_written_can_be_read() {
         let slab = Slab { start: 3, stride: 5, count: Some(4), block: Some(2) };
         let slabs = vec![slab.clone(), Slab { count: None, ..slab }];
-        for source in [Selection::Nothing, Selection::All, Selection::Slabs(slabs.clone())] {
+        let blocks = |far| Selection::Blocks(vec![vec![(0, 2), (1, 3)], vec![(far, 1), (0, 9)]]);
+        for source in [Selection::Nothing, Selection::All, Selection::Slabs(slabs.clone()), blocks(5), blocks(1 << 40)]
+        {
             let one = Mapping { file: ".".into(), path: "/x".into(), source, here: Selection::Slabs(slabs.clone()) };
             let found = Mapping::parse(&pack(&[one.clone(), one.clone()]), Sizes { offset: 8, length: 8 }).unwrap();
             assert_eq!(format!("{found:?}"), format!("{:?}", [one.clone(), one]));
@@ -426,6 +454,11 @@ mod tests {
         assert_eq!([r"\\?\D:\a.h5", r"\\?\UNC\b\a.h5", "/a"].map(usual), [r"D:\a.h5", r"\\b\a.h5", "/a"]);
         assert_eq!(name(SourceFile::Known("/a/b/c.h5".into()), "/a/b/c.h5"), ".");
         assert_eq!(name(SourceFile::Named("c.h5".into()), "/a/b/c.h5"), ".");
+        // Here, a part of the path is there. On some systems it is behind a link, or gets another beginning.
+        let there = std::env::temp_dir();
+        let own = there.join("x.h5");
+        let new = SourceFile::Known(there.join("no such folder").join("c.h5"));
+        assert_eq!(name(new, own.to_str().unwrap()), "no such folder/c.h5");
         assert_eq!(name(SourceFile::Named("other/c.h5".into()), "/a/b/c.h5"), "other/c.h5");
         assert_eq!(name(SourceFile::Named("5%/%b%%b.h5".into()), "/a/b/c.h5"), "5%%/%b%%b.h5");
     }

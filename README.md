@@ -45,7 +45,7 @@ Most code that is written for h5py works with `import torchhdf5 as h5py`, and ge
 It is not on PyPI yet. There are wheels for Python 3.11 and later on Linux, for x86 and ARM, with glibc 2.17 or later or with
 musl as in Alpine, on macOS, and on Windows. Each has about 3 MB, and needs no other package, apart from PyTorch or JAX. With
 Rust 1.89 and a compiler for C, `pip install .` builds one for your computer, and `sh module/wheels.sh FOLDER` builds all of
-them. On Windows it has only run in an emulator so far, and [some things are different](docs/safety.md#windows).
+them. The tests run on Linux for both, on macOS and on Windows, where [some things are different](docs/safety.md#windows).
 
 ## Documentation
 
@@ -67,11 +67,11 @@ them. On Windows it has only run in an emulator so far, and [some things are dif
 All versions of the format up to HDF5 2, old and new groups, all kinds of chunk indexes, soft, hard and external links,
 virtual datasets, and data in other files. The filters are gzip, shuffle, fletcher32, szip, nbit, scaleoffset, lzf, lz4,
 zstd, bzip2, bitshuffle, blosc and blosc2, and those of some fields: ZFP (simulations), FCIDECOMP or JPEG-LS (weather
-satellites) and VBZ (signals of nanopores). It writes gzip, zstd, lz4, lzf, bzip2, bitshuffle, blosc and scaleoffset.
+satellites), VBZ (signals of nanopores) and what BitGroom, Granular BitRound and BitRound (climate) leave. It writes gzip, zstd, lz4, lzf, szip, bzip2, bitshuffle, blosc and scaleoffset.
 Others can be [functions in Python, or plugins](docs/writing.md#other-filters) for the HDF5 library, such as SZ and SPERR.
 
-It does not read floats of more than 64 bits unless you ask for `dtype="float64"`,
-selections of single points in virtual datasets, and files with an image of the metadata cache.
+It also reads files in several parts and those with an image of the metadata cache. It does not read floats of more than 64
+bits unless you ask for `dtype="float64"`.
 
 ## Work on it
 

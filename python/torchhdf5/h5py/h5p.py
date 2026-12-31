@@ -13,7 +13,7 @@ from .._native import _describe, _fill_of, _have_order
 from . import h5d, h5s, h5t, h5z
 from ._dataset import VDSmap
 from ._objects import ObjectID, path_of
-from .h5fd import CORE, SEC2, STDIO
+from .h5fd import CORE, FAMILY, MULTI, SEC2, STDIO
 
 CRT_ORDER_TRACKED, CRT_ORDER_INDEXED = 1, 2
 DEFAULT = 0
@@ -177,6 +177,17 @@ class PropFAID(PropInstanceID):
     def get_fapl_core(self):
         return self._values["fapl_core"]
 
+    def set_fapl_family(self, memb_size=2**31 - 1, memb_fapl=None):
+        """The file is in parts of so many bytes."""
+        self._values |= {"driver": FAMILY, "fapl_family": (memb_size, memb_fapl)}
+
+    def get_fapl_family(self):
+        return self._values["fapl_family"]
+
+    def set_fapl_split(self, meta_ext="-m.h5", raw_ext="-r.h5"):
+        """The structures of the file are in one file, and the numbers in another one."""
+        self._values |= {"driver": MULTI, "fapl_split": {"meta_ext": meta_ext, "raw_ext": raw_ext}}
+
     def set_file_image(self, image):
         self._values["file_image"] = bytes(image)
 
@@ -304,7 +315,8 @@ class PropDCID(PropOCID):
         self.set_filter(h5z.FILTER_FLETCHER32)
 
     def set_szip(self, options, pixels_per_block):
-        self.set_filter(h5z.FILTER_SZIP, h5z.FLAG_OPTIONAL, (options, pixels_per_block))
+        # The library adds what it always wants, and leaves out what only a chip would do.
+        self.set_filter(h5z.FILTER_SZIP, h5z.FLAG_OPTIONAL, (options & ~2 | 129, pixels_per_block))
 
     def set_scaleoffset(self, scale_type, scale_factor):
         self.set_filter(h5z.FILTER_SCALEOFFSET, h5z.FLAG_OPTIONAL, (scale_type, scale_factor))
@@ -355,6 +367,10 @@ class PropDCID(PropOCID):
 
     def set_virtual(self, vspace, src_file, src_dset, src_space):
         """Says which elements of a new virtual dataset are where in another one."""
+        if h5s.SEL_POINTS in (vspace.get_select_type(), src_space.get_select_type()):
+            raise ValueError(
+                "Invalid mapping selections (point selections not currently supported with virtual datasets)"
+            )
         self._values["layout"] = h5d.VIRTUAL
         self._sources.append(VDSmap(vspace.copy(), os.fsdecode(src_file), path_of(src_dset), src_space.copy()))
 

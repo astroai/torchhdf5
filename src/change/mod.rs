@@ -31,6 +31,7 @@ use claim::Claim;
 use data::Tray;
 use room::Rooms;
 
+use crate::door::Disk;
 use crate::error::{Error, Result, argument, damaged, unsupported};
 use crate::file::Options;
 use crate::object::Header;
@@ -50,6 +51,7 @@ pub struct Changes(Option<Box<State>>);
 
 pub struct State {
     claim: Claim,
+    disk: Disk,
     path: PathBuf,
     front: Front,
     rooms: Rooms,
@@ -182,7 +184,7 @@ fn open(path: &Path, how: &mut fs::OpenOptions, options: &Options) -> Result<Cla
 
 impl Changes {
     /// The store has the same file.
-    pub fn open(store: &Store, claim: Claim, path: PathBuf, threads: Option<usize>) -> Result<Self> {
+    pub fn open(store: &Store, claim: Claim, disk: Disk, path: PathBuf, threads: Option<usize>) -> Result<Self> {
         /// Messages of the extension about free room, about the numbers of children, and about a table of messages that
         /// several objects have.
         const FREE: u16 = 0x17;
@@ -191,6 +193,12 @@ impl Changes {
         let (front, halves) = Front::read(store)?;
         let mut halves =
             halves.unwrap_or(Halves { list: tree::HALVES.0, group: tree::HALVES.1, chunks: tree::OF_CHUNKS });
+        if store.has_image() {
+            return unsupported(
+                "some structures of this file are in an image of a cache, so it cannot be changed yet. Copies of its objects \
+                 in a new file can",
+            );
+        }
         if let Some(extension) = store.extension() {
             let header = Header::read(store, extension)?;
             if let Some(message) = header.find(HALVES) {
@@ -218,9 +226,10 @@ impl Changes {
         if [halves.list, halves.group, halves.chunks].iter().any(|half| !(1..=1 << 14).contains(half)) {
             return damaged("the superblock has impossible sizes");
         }
-        let rooms = Rooms::new(front.end, front.base);
+        let rooms = Rooms::new(front.end, front.base, disk.size_of_part());
         let trays = BTreeMap::new();
-        let state = State { claim, path, front, rooms, halves, threads, piece: None, trays, waiting: 0, clock: 0 };
+        let state =
+            State { claim, disk, path, front, rooms, halves, threads, piece: None, trays, waiting: 0, clock: 0 };
         Ok(Self(Some(Box::new(state))))
     }
 
@@ -255,7 +264,7 @@ pub struct Hand<'a> {
 impl Hand<'_> {
     fn write_to(&self, bytes: &[u8], address: u64) -> Result<()> {
         let at = self.state.front.base + address;
-        self.state.claim.disk.write_all_at(bytes, at).map_err(|error| Error::io(&self.state.path, &error))?;
+        self.state.disk.write_all_at(bytes, at).map_err(|error| Error::io(&self.state.path, &error))?;
         self.store.wrote(at..at + bytes.len() as u64);
         Ok(())
     }
@@ -272,7 +281,17 @@ impl Hand<'_> {
         self.reach()?;
         let new = self.new_part(bytes, address)?;
         self.write_here(&bytes[new.clone()], address + new.start as u64)?;
-        self.state.rooms.done();
+        self.end_step()
+    }
+
+    /// Now others can have the room of what the file no longer refers to.
+    fn end_step(&mut self) -> Result<()> {
+        for piece in self.state.rooms.done() {
+            if cfg!(debug_assertions) {
+                // Whoever still needs something of it should find out in a test, and not when something else comes there.
+                self.write_here(&vec![0xEE; (piece.end - piece.start) as usize], piece.start)?;
+            }
+        }
         Ok(())
     }
 
@@ -298,9 +317,11 @@ impl Hand<'_> {
         Ok(new.is_empty() || new.end as u64 <= self.rest_of_page(address + new.start as u64) + new.start as u64)
     }
 
-    /// How many bytes there are from this address to the next page.
+    /// How many bytes there are from this address to the next page, or to the next part of the file.
     pub fn rest_of_page(&self, address: u64) -> u64 {
-        room::PAGE - (self.state.front.base + address) % room::PAGE
+        let at = self.state.front.base + address;
+        let page = room::PAGE - at % room::PAGE;
+        self.state.disk.size_of_part().map_or(page, |size| page.min(size - at % size))
     }
 
     /// Makes the file so long that it has everything that was written.
@@ -331,8 +352,8 @@ impl Hand<'_> {
         if end < self.state.front.end {
             self.say_end(end)?;
         }
-        let State { front, claim, path, .. } = &*self.state;
-        claim.disk.set_len(len).map_err(|error| Error::io(path, &error))?;
+        let State { front, disk, path, .. } = &*self.state;
+        disk.set_len(len).map_err(|error| Error::io(path, &error))?;
         if end > front.end {
             self.say_end(end)?;
         }

@@ -36,6 +36,8 @@ OPTIONS = [
     {"fletcher32": True},
     {"chunks": True, "fletcher32": True, "compression": "gzip", "compression_opts": 1},
 ]
+if "szip" in h5py.filters.encode:
+    OPTIONS += [{"compression": "szip"}, {"compression": "szip", "compression_opts": ("ec", 4), "fletcher32": True}]
 TABLE = np.dtype([("time", "f8"), ("place", "f4", (3,)), ("count", "i4")])
 LETTERS = "abcdefghijklmnopqrstuvwxyz"
 
@@ -197,8 +199,11 @@ def is_known_fault(step, settings, theirs, ours):
     if theirs and step.startswith("write"):
         # h5py cannot write all parts of a table, and not all arrays that are elements.
         return isinstance(theirs, (TypeError, ValueError))
+    if "invalid format specifier" in str(theirs):
+        # h5py cannot make a virtual dataset of a file in parts, because of the place for a number in its name.
+        return True
     # Where a number or a text does not fit, h5py writes something else. And there are numbers of rare forms.
-    reasons = "is no name for|which is not there|do not fit into|has room for|native-only|rare form|do not fit \\[|part of the elements"
+    reasons = "is no name for|which is not there|do not fit into|has room for|numbers of the type|rare form|do not fit \\[|part of the elements"
     return bool(ours and re.search(reasons, str(ours)))
 
 
@@ -249,6 +254,11 @@ class Edits:
         if shape and options and dice.random() < 0.6:
             ends = [2 * length if end is None else length for length, end in zip(shape, most)]
             options["chunks"] = tuple(dice.randrange(1, min(end, 30) + 1) for end in ends)
+        is_small = np.prod(options.get("chunks", 1)) < 8
+        if options.get("compression") == "szip" and (is_small or dtype not in ("i2", "i8", ">i4")):
+            # It needs enough numbers for a block. And if some chunks do not get smaller, the HDF5 library can write a wrong
+            # file later: it packs them after a change, and does not say so.
+            options = {**options, "compression": "gzip", "compression_opts": None}
         if dtype is not TABLE and dice.random() < 0.3:
             options["fillvalue"] = 1 if dtype == "?" else dice.randrange(1, 99)
         if dice.random() < 0.4:
@@ -327,9 +337,12 @@ class Edits:
 
         def can_follow(link):
             # The HDF5 library stops at a link that leads nowhere, and writes a damaged file if the copy of a link has the
-            # link in itself.
-            if isinstance(file.get(link, getlink=True), h5py.ExternalLink):
+            # link in itself, or if the path in the link is shorter than an address.
+            own = file.get(link, getlink=True)
+            if isinstance(own, h5py.ExternalLink):
                 return True
+            if len(own.path) < 8:
+                return False
             target = file.get(link)
             is_group = isinstance(target, h5py.Group)
             return target is not None and not (is_group and any_link(target))
@@ -488,13 +501,25 @@ def make(change, file):
         return error
 
 
-def same_edits(seed, steps, folder, start=None):
-    """h5py changes one file, and torchhdf5 another one. Then h5py goes on with both. `start` is a file that they copy."""
+def same_edits(seed, steps, folder, start=None, part=None):
+    """h5py changes one file, and torchhdf5 another one. Then h5py goes on with both. `start` is a file that they copy. With
+    `part`, both files are in parts of so many bytes."""
     edits = Edits(seed)
     dice = edits.dice
-    theirs, ours = (Path(folder) / f"{seed}_{name}.h5" for name in ("theirs", "ours"))
+    number = "-%d" if part else ""
+    theirs, ours = (Path(folder) / f"{seed}_{name}{number}.h5" for name in ("theirs", "ours"))
+    how = {"driver": "family", "memb_size": part} if part else {}
     mode = "w"
-    if start:
+    if part:
+        edits.log.append(f"parts of {part} bytes")
+        if dice.random() < 0.6:
+            with h5py.File(theirs, "w", libver=dice.choice(VERSIONS), **how) as file:
+                for _ in range(10):
+                    make(edits.next(file)[1], file)
+            for path in Path(folder).glob(f"{seed}_theirs-*.h5"):
+                shutil.copy(path, str(path).replace("theirs", "ours"))
+            mode = "r+"
+    elif start:
         shutil.copy(start, theirs)
         shutil.copy(start, ours)
         edits.log.append(str(start))
@@ -505,7 +530,7 @@ def same_edits(seed, steps, folder, start=None):
         mode = "r+"
 
     def go_on(open_ours, steps):
-        with h5py.File(theirs, mode) as a, open_ours() as b:
+        with h5py.File(theirs, mode, **how) as a, open_ours() as b:
             for _ in range(steps):
                 step, change = edits.next(a)
                 errors = make(change, a), make(change, b)
@@ -520,29 +545,35 @@ def same_edits(seed, steps, folder, start=None):
                     if plain(np.asarray(a[path])) != plain(b[path][()]):
                         raise Different(f"it reads something else after: {step}")
         try:
-            with h5py.File(theirs) as file:
+            with h5py.File(theirs, **how) as file:
                 right = contents(file)
         except (KeyError, OSError, RuntimeError) as error:
             # The HDF5 library sometimes writes damaged files: if it copies some links, or objects that others have made, and
             # chunks that szip does not make smaller.
             raise Fault from error
-        with h5py.File(ours) as file:
+        with h5py.File(ours, **how) as file:
             compare(right, contents(file))
+        if part:
+            sizes = [os.path.getsize(str(ours) % i) for i in range(len(list(Path(folder).glob(f"{seed}_ours-*.h5"))))]
+            while not sizes[-1]:
+                sizes.pop()  # h5py leaves empty ones
+            if any(size != part for size in sizes[:-1]) or sizes[-1] > part:
+                raise Different(f"the parts have {sizes} bytes")
 
     try:
         for _ in range(dice.choice([1, 1, 2, 3])):
             threads = dice.choice([1, None])
-            go_on(lambda: h5.File(ours, mode, "numpy", threads=threads), steps)  # noqa: B023
+            go_on(lambda: h5.File(ours, mode, "numpy", threads=threads, **how), steps)  # noqa: B023
             mode = "r+"
-            go_on(lambda: h5py.File(ours, "r+"), dice.choice([0, 10]))
+            go_on(lambda: h5py.File(ours, "r+", **how), dice.choice([0, 10]))
     except Fault:
         pass
     except Exception as error:
         raise Different(
             f"seed {seed}: {error}\n" + "\n".join(edits.log[:1] + edits.log[-int(os.environ.get("LOG", 9)) :])
         ) from error
-    theirs.unlink()
-    ours.unlink()
+    for path in Path(folder).glob(f"{seed}_*.h5"):
+        path.unlink()
 
 
 def is_known(now, before, after):

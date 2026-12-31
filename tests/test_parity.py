@@ -27,8 +27,9 @@ def test_real_files(path):
 
 # What h5py reads and we do not, or the other way round, in the files with which the HDF Group tests its library.
 KNOWN = {
+    "h5ex_d_bitgroom.h5": "h5py has no such filter",
+    "h5ex_d_granularbr.h5": "h5py has no such filter",
     "filter_fail.h5": "a filter that nobody has",
-    "h5clear_mdc_image.h5": "an image of the metadata cache",
     "tcomplex_be.h5": "h5py does not turn around the bytes of numbers in lists",
     "tbfloat16.h5": "NumPy has no bfloat16",
     "tbfloat16_be.h5": "NumPy has no bfloat16",
@@ -40,6 +41,8 @@ KNOWN = {
     **dict.fromkeys(["tlayouto.h5", "h5repack_layouto.h5"], "a dataset of 2^63 bytes, of which none is there"),
     **dict.fromkeys(["tcomplex.h5", "tfloatsattrs.h5", "tldouble.h5", "tldouble_scalar.h5"], "floats of 128 bits"),
     "h5diff_basic1.h5": "floats of 80 bits",
+    **dict.fromkeys(["family_file00000.h5", "tsplit_file-m.h5"], "h5py does not find the other parts without a driver"),
+    **dict.fromkeys(["multi_file_v16-s.h5", "tmulti-s.h5"], "h5py has no driver for more than two parts"),
 }
 # These are damaged, and h5py crashes on some of them, and on a good one with references. test_damage.py has them all.
 LEFT_OUT = (

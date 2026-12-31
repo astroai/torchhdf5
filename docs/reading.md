@@ -49,7 +49,11 @@ A tensor is one of PyTorch. `h5.File(path, library="jax")` gives arrays of JAX a
 With `library=None`, it is an `h5.Array`, which any library can take over without a copy, through DLPack or the buffer
 protocol. torchhdf5 needs none of these libraries itself, and imports only the one that you ask for.
 
-`h5.File(path, device="cuda")` makes tensors on a GPU.
+`h5.File(path, device="cuda")` makes tensors on a GPU. With `library="jax"`, `device` is a name such as "gpu" or "cuda:1",
+one of `jax.devices()`, or a sharding, which spreads an array over several devices.
+
+No library gets other numbers than the file has without a word. JAX makes 32 bits of 64 unless it is told not to, and the
+GPU of a Mac has no `float64`. Both are errors before anything is read, and `dtype="float32"` is a way out.
 
 ## Parts of a dataset
 
@@ -159,6 +163,23 @@ h5.File(Path("data.h5").read_bytes())["labels"][:3]  # tensor([0, 1, 2])
 
 Every question to a server takes a while, however short the answer is. So one question about many rows is much quicker
 than many questions about one row each, and `h5.Samples` asks for the same rows of all its datasets at the same time.
+
+### Files in parts
+
+The HDF5 library can cut a file after every so many bytes, for disks that cannot hold long files. The name of such a family
+has a place for the number of each part, as in C, and that is all it takes to open one:
+
+```python
+with h5.File("run-%05d.h5", "w", memb_size=1_000_000) as file:
+    file["images"] = torch.zeros(1000, 28, 28)
+
+with h5.File("run-%05d.h5") as file:  # run-00000.h5, run-00001.h5 and so on
+    images = file["images"][:]
+```
+
+The path of the first part works too. The numbers of a dataset can also be in one file and all that describes them in
+another one, as with `driver="split"` of h5py. The path of the one with the description opens both, such as `run-m.h5`. These
+files can only be read.
 
 ## Memory
 

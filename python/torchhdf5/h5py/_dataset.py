@@ -483,6 +483,7 @@ NAMED = ("gzip", "lzf", "szip", "shuffle", "fletcher32", "scaleoffset")
 FILTERS = {
     "gzip": 1, "shuffle": 2, "fletcher32": 3, "szip": 4, "nbit": 5, "scaleoffset": 6, "lzf": 32000, "blosc": 32001,
     "lz4": 32004, "bitshuffle": 32008, "zfp": 32013, "zstd": 32015, "fcidecomp": 32018, "blosc2": 32026, "bzip2": 307,
+    "bitgroom": 32022, "granular bitround": 32023, "bitround": 32032,
 }  # fmt: skip
 
 

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use bolide_base::lock::{self, Lock, Locked};
 use bolide_base::slow::{Timed, Together, is_slow, is_very_slow};
-use bolide_base::steady::{self, version_at_rest};
+use bolide_base::steady;
 use bolide_base::{Source, Version};
 use bolide_far::FarFile;
 
@@ -21,8 +21,11 @@ use crate::door::{Door, Held};
 use crate::error::{Error, Result, damaged, unsupported};
 use crate::glance::{self, Kind as Glance};
 use crate::hash::{Map, Set};
+use crate::image::Image;
 use crate::look::{self, Again, Eye, Look, Within};
 use crate::near::{Coming, Part, Parts, part_of};
+use crate::object::{Header, kind};
+use crate::parts;
 use crate::queue;
 use crate::read::{Kept as Chunks, Whole};
 use crate::sure::{Effort, read_again, same_twice};
@@ -320,6 +323,8 @@ pub struct Head {
     root: u64,
     /// The object header with messages about the whole file.
     extension: Option<u64>,
+    /// Where the file says how its parts belong together, if it has several. Newer files say it in the extension.
+    parts: Option<u64>,
 }
 
 /// What a store has whose file this program changes.
@@ -337,7 +342,7 @@ struct Ours {
 /// Before the superblock is read.
 impl Default for Head {
     fn default() -> Self {
-        Self { front: 0, base: 0, sizes: Sizes { offset: 8, length: 8 }, root: 0, extension: None }
+        Self { front: 0, base: 0, sizes: Sizes { offset: 8, length: 8 }, root: 0, extension: None, parts: None }
     }
 }
 
@@ -371,6 +376,11 @@ pub struct Store {
     head: Lock<(u64, Head)>,
     /// Another program has the file open to write, or ended without closing it.
     pub is_open_elsewhere: bool,
+    parts: Option<parts::Kind>,
+    /// Structures that are somewhere else than their address says.
+    image: Option<Image>,
+    /// All of these parts are here.
+    pub has_parts: bool,
     /// The file says that a program writes to it in the order in which others can read it (SWMR).
     is_shared: AtomicBool,
     /// The system tells at once if others change the file.
@@ -400,8 +410,14 @@ pub struct Store {
 }
 
 impl Store {
-    /// `disk` is the same file, if the system has it, and `seen` its version, see [`version_at_rest`].
+    /// `disk` is the same file, if the system has it, and `seen` its version, see [`Held::version_at_rest`].
     pub fn open(place: Place, disk: Option<Arc<Door>>, seen: Option<Version>) -> Result<Self> {
+        Self::open_first(place, disk, seen, false)
+    }
+
+    /// The same, and `is_part` says that the name of the file is that of a family of files. Those of HDF5 1.6 do not say so
+    /// themselves.
+    pub fn open_first(place: Place, disk: Option<Arc<Door>>, seen: Option<Version>, is_part: bool) -> Result<Self> {
         let here: Arc<Here> = Arc::default();
         let place = match place {
             Place::Near(source) => Origin::Near(Arc::new(Timed(source))),
@@ -420,6 +436,9 @@ impl Store {
             sizes: Head::default().sizes,
             head: Lock::default(),
             is_open_elsewhere: false,
+            parts: None,
+            image: None,
+            has_parts: false,
             is_shared: AtomicBool::new(false),
             is_told: true,
             is_opened: false,
@@ -436,19 +455,36 @@ impl Store {
             changes_of_ours: None,
         };
         store.ask_for_ends();
+        let may_have_parts = |head: &Head| is_part || head.parts.is_some() || head.extension.is_some();
         let (head, is_open_elsewhere) = store.look(|| {
             let (head, end, is_open_elsewhere) = store.read_head()?;
-            if !store.has(end) {
-                let len = store.size();
-                return damaged(format!("it should have {end} bytes and has {len}, so a part of it is missing"));
+            if !may_have_parts(&head) {
+                store.check_end(end)?;
             }
             Ok((head, is_open_elsewhere))
         })?;
         store.is_opened = true;
         (store.base, store.sizes, store.is_open_elsewhere) = (head.base, head.sizes, is_open_elsewhere);
         store.head = Lock::new((0, head));
+        if may_have_parts(&head) {
+            // All parts but the last one are as long as the first.
+            let usual = is_part.then_some(parts::Kind::Family(len));
+            store.parts = store.look(|| store.find_parts())?.or(usual);
+            if store.parts.is_none() {
+                store.check_whole()?;
+                store.image = store.look(|| store.find_image())?;
+            }
+        }
         // The first reads may have shown that it is slow.
         store.ask_for_ends();
+        Ok(store)
+    }
+
+    /// The same for a file whose parts are all in this place.
+    pub fn of_parts(place: Place, disk: Option<Arc<Door>>) -> Result<Self> {
+        let mut store = Self { has_parts: true, ..Self::open(place, disk, None)? };
+        store.check_whole()?;
+        store.image = store.look(|| store.find_image())?;
         Ok(store)
     }
 
@@ -480,14 +516,12 @@ impl Store {
                 let base = cursor.place(sizes)?;
                 cursor.address(sizes)?;
                 let end = cursor.place(sizes)?;
-                if cursor.address(sizes)?.is_some() {
-                    return unsupported("this file is one part of a file that was written in several parts");
-                }
+                let parts = cursor.address(sizes)?;
                 cursor.address(sizes)?;
                 let root = cursor.place(sizes)?;
                 // What else is known about the root has 24 bytes.
                 let front = cursor.at() as u64 + 24;
-                (Head { front, base, sizes, root, extension: None }, end, 0)
+                (Head { front, base, sizes, root, extension: None, parts }, end, 0)
             }
             2 | 3 => {
                 let sizes = sizes_of(cursor.u8()?, cursor.u8()?)?;
@@ -501,7 +535,7 @@ impl Store {
                     return damaged("the checksum of the superblock is wrong");
                 }
                 let front = cursor.at() as u64;
-                (Head { front, base, sizes, root, extension }, end, if version == 3 { flags } else { 0 })
+                (Head { front, base, sizes, root, extension, parts: None }, end, if version == 3 { flags } else { 0 })
             }
             _ => return unsupported(format!("version {version} of the HDF5 file format is not known yet")),
         };
@@ -534,6 +568,57 @@ impl Store {
         self.head().1.extension
     }
 
+    /// How the file says that its parts belong together, if it has several.
+    fn find_parts(&self) -> Result<Option<parts::Kind>> {
+        /// No driver has so much to say.
+        const MOST: u64 = 1 << 12;
+        let head = self.head().1;
+        if let Some(address) = head.parts {
+            let front = self.bytes(address, 16)?;
+            let len = u32::from_le_bytes([front[4], front[5], front[6], front[7]]).into();
+            if len > MOST {
+                return damaged("what says how the file is split is too long");
+            }
+            return parts::Kind::parse(&front[8..16], &self.bytes(address + 16, len)?).map(Some);
+        }
+        let Some(extension) = head.extension else { return Ok(None) };
+        let header = Header::read(self, extension)?;
+        let Some(message) = header.find(kind::PARTS) else { return Ok(None) };
+        match message.data() {
+            [0, name @ ..] if name.len() >= 10 => parts::Kind::parse(&name[..8], &name[10..]).map(Some),
+            _ => damaged("what says how the file is split has an unknown form"),
+        }
+    }
+
+    fn find_image(&self) -> Result<Option<Image>> {
+        let Some(extension) = self.extension() else { return Ok(None) };
+        let header = Header::read(self, extension)?;
+        header.find(kind::CACHE_IMAGE).map(|message| Image::read(self, message.data())).transpose()
+    }
+
+    /// Whether some structures are not where they belong.
+    pub fn has_image(&self) -> bool {
+        self.image.is_some()
+    }
+
+    /// How the parts of the file belong together, if this is one that has several.
+    pub fn parts(&self) -> Option<&parts::Kind> {
+        self.parts.as_ref()
+    }
+
+    /// It is an error if the file ends before it should.
+    pub fn check_whole(&self) -> Result<()> {
+        self.look(|| self.check_end(self.read_head()?.1))
+    }
+
+    fn check_end(&self, end: u64) -> Result<()> {
+        if self.has(end) {
+            return Ok(());
+        }
+        let len = self.size();
+        damaged(format!("it should have {end} bytes and has {len}, so a part of it is missing"))
+    }
+
     /// Reads the superblock if the file has changed. Another program can have written a new file into the old one, where the
     /// root is somewhere else.
     fn look_at_head(&self) -> Result<()> {
@@ -551,6 +636,12 @@ impl Store {
         let head = self.read_head()?.0;
         if (head.base, head.sizes) != (self.base, self.sizes) {
             return Err(Error::File("another program has written a new file into this one. Open it again".into()));
+        }
+        // Whoever changes such a file puts all structures where they belong.
+        if let Some(image) = &self.image
+            && !image.is_there(self)?
+        {
+            return Err(Error::File("another program has changed this file. Open it again".into()));
         }
         match again {
             Some(again) => *again.head.lock() = head,
@@ -644,7 +735,7 @@ impl Store {
     /// change may look like none, nothing of it stays in memory.
     fn is_unchanged(&self) -> bool {
         let Some(disk) = self.disk_of_others() else { return true };
-        let now = Version::now(&disk).ok();
+        let now = disk.version();
         let mut seen = self.seen.lock();
         if seen.is_some() && *seen == now {
             return true;
@@ -664,10 +755,10 @@ impl Store {
         false
     }
 
-    /// Its version once no write is under way, see [`version_at_rest`].
-    fn wait_for_rest(&self, disk: &fs::File) -> Option<Version> {
+    /// Its version once no write is under way, see [`Held::version_at_rest`].
+    fn wait_for_rest(&self, disk: &Held<'_>) -> Option<Version> {
         let start = Instant::now();
-        let version = version_at_rest(disk);
+        let version = disk.version_at_rest();
         *self.waited.lock() = Some((Instant::now(), start.elapsed()));
         version.filter(|_| self.is_told)
     }
@@ -682,10 +773,8 @@ impl Store {
 
     /// Finds out how long the file is now. Another program can have made it longer or shorter. Only one thread at a time does
     /// this, with what it has `seen`, so that the last one has the last word.
-    fn measure(&self, disk: &fs::File, _seen: &Locked<'_, Option<Version>>) {
-        if let Ok(about) = disk.metadata() {
-            self.size.store(about.len(), SeqCst);
-        }
+    fn measure(&self, disk: &Held<'_>, _seen: &Locked<'_, Option<Version>>) {
+        self.size.store(disk.len().unwrap_or_else(|| self.place.source().size()), SeqCst);
     }
 
     /// From now on, the times of the file say nothing about it, and each look reads everything itself.
@@ -1076,7 +1165,7 @@ impl Store {
             return made;
         }
         let files: Vec<Held<'_>> = stores.iter().filter_map(|store| store.disk.as_ref()?.hold()).collect();
-        let files: Vec<&fs::File> = files.iter().map(|file| &***file).collect();
+        let files: Vec<&fs::File> = files.iter().flat_map(Held::files).collect();
         let is_told = stores.iter().all(|store| store.is_told);
         let work = || {
             // The file may be longer now, and nothing of its old version should stay in memory.
@@ -1108,6 +1197,7 @@ impl Store {
         print: &impl Fn(&T) -> u64,
     ) -> Option<Result<T>> {
         let unchecked = || stores.iter().map(|store| store.unchecked.load(SeqCst)).sum::<u64>();
+        let is_told = stores.iter().all(|store| store.is_told);
         let mut effort = Effort::new();
         loop {
             let all: Vec<Arc<Again>> = stores.iter().map(|_| Again::along()).collect();
@@ -1126,7 +1216,12 @@ impl Store {
                     while same < wanted {
                         // The next one needs the memory.
                         drop(made);
-                        effort.lose_step();
+                        // Where nobody can wait for the end of a write, several quick looks can see the same half of it.
+                        if is_told || most == Some(0) {
+                            effort.lose_step()
+                        } else {
+                            effort.rest()
+                        }
                         let next: Vec<Arc<Again>> = all.iter().map(Again::after).collect();
                         let now;
                         (made, now) = Self::look_along(stores, &next, work)?;
@@ -1177,7 +1272,7 @@ impl Store {
         let made = stores.iter().try_for_each(|store| store.look_at_head()).and_then(|()| work());
         drop(within);
         let still = |(store, (version, seen)): (&&Store, (u64, Option<Version>))| {
-            let now = || Version::now(&*store.disk_of_others()?).ok();
+            let now = || store.disk_of_others()?.version();
             (store.version() == version && seen.is_some() && now() == seen).then_some(version)
         };
         let rest: Vec<_> = stores.iter().zip(before).map(still).collect();
@@ -1226,8 +1321,7 @@ impl Store {
                 return Ok(());
             }
             let disk = self.disk.as_ref().and_then(|disk| disk.hold());
-            let disk: Option<&fs::File> = disk.as_ref().map(|disk| &***disk);
-            read_again(disk.as_slice(), source, out, at)
+            read_again(&disk.iter().flat_map(Held::files).collect::<Vec<_>>(), source, out, at)
         };
         read.unwrap_or_else(again)
     }
@@ -1275,6 +1369,10 @@ impl Store {
 
     /// Reads long bytes of a structure to where they belong.
     pub fn read_into(&self, out: &mut [u8], address: u64) -> Result<()> {
+        if self.image.is_some() {
+            out.copy_from_slice(&self.bytes(address, out.len() as u64)?);
+            return Ok(());
+        }
         let start = self.position(address, out.len() as u64)?;
         self.read_elements();
         self.read_surely(out, start)
@@ -1298,6 +1396,15 @@ impl Store {
 
     /// The same for a place in the source. `are_checked` says whether these bytes have a checksum.
     fn raw(&self, start: u64, len: u64, are_checked: bool) -> Result<Bytes> {
+        let bytes = self.raw_there(start, len, are_checked)?;
+        match (&self.image, start.checked_sub(self.base)) {
+            (Some(image), Some(address)) => Ok(image.patch(address, bytes)),
+            _ => Ok(bytes),
+        }
+    }
+
+    /// What is in this place, which can be out of date if the file has an image of a cache.
+    fn raw_there(&self, start: u64, len: u64, are_checked: bool) -> Result<Bytes> {
         if !are_checked {
             self.note_unchecked();
         }

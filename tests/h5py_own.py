@@ -97,7 +97,7 @@ REASONS = {
         test_file.py::TestPageBuffering
         test_file.py::TestSpaceStrategy::test_create_with_space_strategy
     """,
-    "files of the drivers `split` and `family`, and drivers of one's own": """
+    "new files of the driver `split`, and drivers of one's own": """
         test_file.py::TestDrivers::test_split
         test_file2.py::TestDriverRegistration::test_register_driver
         test_file2.py::TestDriverRegistration::test_unregister_driver
@@ -108,8 +108,7 @@ REASONS = {
         test_file2.py::TestFileObj::test_exception_writeonly
         test_file2.py::TestFileObj::test_method_vanish
     """,
-    "new datasets with szip, or with a filter that nobody knows": """
-        test_filters.py::TestFilters::test_wr_szip_fletcher32_64bit
+    "new datasets with a filter that nobody knows": """
         test_dataset.py::test_allow_unknown_filter
     """,
     "copies with everything to which references lead": """
@@ -150,7 +149,8 @@ KNOWN = {name: reason for reason, names in REASONS.items() for name in names.spl
 def main():
     home = Path(importlib.util.find_spec("h5py").origin).parent
     with tempfile.TemporaryDirectory() as folder:
-        folder = Path(folder)
+        # Windows can give a short name, and pytest does not see that it is the same folder.
+        folder = Path(folder).resolve()
         shutil.copytree(home / "tests", folder / "h5py_tests", ignore=shutil.ignore_patterns("__pycache__"))
         for path in (folder / "h5py_tests").rglob("*.py"):
             # They belong to the package, and are somewhere else now.

@@ -51,7 +51,7 @@ impl PyDatatype {
     #[getter]
     fn dtype<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let columns = Column::of(&Datatype::parse(&self.named.message)?)?;
-        dtype_of(py, &columns, None, self.home.goal.library)
+        dtype_of(py, &columns, None, self.home.goal.library())
     }
 
     #[getter]

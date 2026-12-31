@@ -568,7 +568,7 @@ def test_real_files_of_netcdf():
                 if truth.dtype is str or truth.dtype.kind == "S":
                     continue
                 found = h5.Decoded(file[name], "float64")
-                found = (found if found.times is None else found.dataset)[...]
+                found = (found if found._about.times is None else found.dataset)[...]
                 truth = np.ma.filled(np.ma.asarray(truth[...], dtype="f8"), np.nan)
                 scale = max(1e-30, np.nanmax(np.abs(truth), initial=0))
                 assert np.allclose(found.double() / scale, truth / scale, rtol=0, atol=1e-6, equal_nan=True), name
