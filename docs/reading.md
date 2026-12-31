@@ -37,7 +37,7 @@ datasets, however deep they are:
 
 ```python
 [name for name, thing in file.walk() if isinstance(thing, h5.Dataset)]
-# ['images', 'labels', 'info/names', 'info/table', 'info/lists']
+# ['images', 'info/lists', 'info/names', 'info/table', 'labels']
 ```
 
 A file closes when nobody uses it or something in it any more. `file.close()` closes it at once, and so does the end of
@@ -111,6 +111,7 @@ table = file["info/table"]
 table.fields  # ['x', 'mark']
 table[:3]  # {'x': tensor([0., 1., 2.]), 'mark': ['a', 'b', 'a']}
 table["x", :3]  # tensor([0., 1., 2.])
+table.read(["x"])  # {'x': tensor([0., 1., 2., ...])}
 file["info/names"][2:4]  # ['image 2', 'image 3']
 
 lists = file["info/lists"][:]

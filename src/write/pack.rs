@@ -346,7 +346,7 @@ pub fn write(out: &mut dyn Out, packed: &[Packed], places: &mut Vec<Place>) -> R
     let (mut run, mut start_of_run) = (vec![], 0);
     for chunk in packed {
         let bytes = chunk.bytes();
-        let address = out.aligned(bytes.len() as u64, 1);
+        let address = out.for_numbers(bytes.len() as u64, 1);
         places.push(Place { address, len: bytes.len() as u32, mask: chunk.mask });
         // Chunks that follow each other are written at once.
         if run.len() >= AT_ONCE || address != start_of_run + run.len() as u64 {

@@ -23,7 +23,6 @@ mod writer;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,7 +41,7 @@ use self::how::folders_of;
 use crate::columns::{Column, Item};
 use crate::error::Error;
 use crate::file::Folders;
-use crate::file::{Again, Found};
+use crate::file::Found;
 use crate::filters::Filter;
 use crate::join::{Piece, for_files};
 use crate::look;
@@ -50,8 +49,8 @@ use crate::store::{Place, Store};
 use crate::values::{Part, Pointer, load_many_into};
 use crate::virtuals::boxes;
 use crate::{
-    Ask, Attributes, Copying, Dataset, File, Group, NamedType, NewFile, Object, Options, Order, Others, Request,
-    Target, load_many, whole,
+    Ask, Attributes, Copying, Dataset, File, Group, Habit, NamedType, NewFile, Object, Options, Order, Others, Request,
+    Strategy, Target, load_many, whole,
 };
 use attributes::{PyAttributes, Reference};
 use dataset::PyDataset;
@@ -401,13 +400,15 @@ type Steps = (Option<u64>, String);
 type Aim<'py> = (Library, Option<Bound<'py, PyAny>>);
 
 fn choices(options: &Options) -> Choices {
-    let Options { cache, others, fill_missing, while_written, locks, folders } = options.clone();
+    let Options { cache, others, fill_missing, while_written, locks, folders, .. } = options.clone();
     (cache, others as u8, fill_missing, while_written, locks, (folders.raw, folders.virtuals))
 }
 
 fn options_of((cache, others, fill_missing, while_written, locks, (raw, virtuals)): Choices) -> Options {
     let others = [Others::Never, Others::Folder, Others::Anywhere][usize::from(others.min(2))];
-    Options { cache, others, fill_missing, while_written, locks, folders: Folders { raw, virtuals } }
+    let folders = Folders { raw, virtuals };
+    // This is for reading, so nobody wants to know where new things go.
+    Options { cache, others, fill_missing, while_written, locks, folders, ..Options::default() }
 }
 
 /// Opens an object of a file again.

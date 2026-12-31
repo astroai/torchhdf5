@@ -56,6 +56,11 @@ struct Form {
 }
 
 impl Form {
+    fn of(header: &Header) -> Self {
+        let is_new = header.prefix[0] != 1;
+        Self { is_new, head: if header.has_attribute_order { 6 } else { 8 - 4 * usize::from(is_new) } }
+    }
+
     fn size(self, line: &Line) -> usize {
         let len = line.data.len();
         self.head + if self.is_new { len } else { len.next_multiple_of(8) }
@@ -309,10 +314,20 @@ impl Hand<'_> {
         done
     }
 
+    /// Writes a header that has changed, if that is a single step and needs no room. Otherwise the answer is false.
+    pub(super) fn put_here(&mut self, draft: &Draft) -> Result<bool> {
+        let form = Form::of(&draft.header);
+        let blocks = Blocks::of(form, draft);
+        match blocks.changed(draft, &lines_of(&draft.header))[..] {
+            [] => Ok(true),
+            [part] => self.put_into(&blocks, draft, part, &[]),
+            _ => Ok(false),
+        }
+    }
+
     fn put_lines(&mut self, mut draft: Draft) -> Result<()> {
         let is_new = draft.header.prefix[0] != 1;
-        let form =
-            Form { is_new, head: if draft.header.has_attribute_order { 6 } else { 8 - 4 * usize::from(is_new) } };
+        let form = Form::of(&draft.header);
         if is_new && draft.names != draft.old_names {
             draft.remove(kind::REFERENCE_COUNT);
             if draft.names != 1 {

@@ -113,6 +113,30 @@ h5.File("log.h5")["loss"][:]  # tensor([0.5000, 0.2500])
 What is deleted leaves room in the file, which the next new things take while the file is open. To get rid of all of it,
 copy what is left to a new file.
 
+### Room in the file
+
+Nobody remembers what is free after the file is closed, unless the file is made with a list of it, for which HDF5 needs
+version 1.10. For a file that many programs change one after the other:
+
+```python
+with h5.File("many times.h5", "w", fs_strategy="fsm", fs_persist=True) as file:
+    file["x"] = torch.rand(1000, 1000)
+```
+
+These names are those of h5py, and so are the others that say where new things go in a file:
+
+| Choice | What it is for |
+|---|---|
+| `fs_strategy="page"`, `fs_page_size=n` | Pages with only structures or only numbers. h5py then reads whole pages with `page_buf_size`, which needs fewer requests for a file on a server. |
+| `fs_persist=True`, `fs_threshold=n` | A list of all free parts, or of those from `n` bytes on. |
+| `meta_block_size=n` | Structures together in blocks of `n` bytes, the first one at the beginning. Whoever reads that block of a file on a server knows where everything is. |
+| `alignment_threshold=n`, `alignment_interval=m` | Whatever has `n` bytes or more begins at a multiple of `m`, such as a stripe of a parallel file system. |
+
+The first two are written in the file, and whoever changes it follows them. The others are for one program at a time.
+
+Better do not ask for pages and lists at once if h5py changes the file too: HDF5 2.0 sometimes never comes back from
+`close()` then, also with files that only h5py has changed. The shorter the pages are, the more often that happens.
+
 ### If the program stops
 
 Each change is one step for the file. A program that is killed, crashes or runs out of memory leaves the file as it was
@@ -151,7 +175,6 @@ to flush not more often than others need.
 
 Some rare kinds of files can be read, and not changed. The error says so before anything happens to them:
 
-- those with a list of their free parts, which h5py makes with `fs_persist=True`;
 - those with a table for what their objects have in common, which programs in C make with `H5Pset_shared_mesg_nindexes`;
 - those with addresses that do not have 8 bytes, which programs in C make with `H5Pset_sizes`.
 

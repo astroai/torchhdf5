@@ -91,12 +91,6 @@ REASONS = {
         test_dataset_getitem.py::Test1DFloat::test_indexlist_nonmonotonic
         test_dataset_getitem.py::Test1DFloat::test_indexlist_repeated
     """,
-    "where something is in the file is decided here, and not by options": """
-        test_file2.py::TestFileMetaBlockSize::test_file_create_with_meta_block_size_4096
-        test_file_alignment.py::TestFileAlignment::test_alignment_set_above_threshold
-        test_file.py::TestPageBuffering
-        test_file.py::TestSpaceStrategy::test_create_with_space_strategy
-    """,
     "new files of the driver `split`, and drivers of one's own": """
         test_file.py::TestDrivers::test_split
         test_file2.py::TestDriverRegistration::test_register_driver

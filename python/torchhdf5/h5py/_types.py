@@ -469,7 +469,7 @@ class List(Kind):
 
     def decode(self, raw, heaps):
         offsets, raw, inner = next(heaps)
-        # What h5py notes about types is missing in lists.
+        # What h5py notes about most types is missing in lists.
         values = self.base.decode(raw, heaps.below(inner))
         values = values.view(_bare(values.dtype))
         return _objects([values[start:end] for start, end in zip(offsets, offsets[1:])], self.dtype)
@@ -616,13 +616,10 @@ def _slots(group, lists, size):
 
 
 def _bare(dtype):
-    """The same dtype without what h5py has noted about it."""
+    """The same dtype without what h5py has noted about it. Texts and compounds keep that."""
     if dtype.subdtype:
         return np.dtype((_bare(dtype.base), dtype.shape))
-    if dtype.names:
-        formats, offsets = zip(*((_bare(dtype.fields[name][0]), dtype.fields[name][1]) for name in dtype.names))
-        return np.dtype({"names": dtype.names, "formats": formats, "offsets": offsets, "itemsize": dtype.itemsize})
-    return np.dtype(dtype.str)
+    return dtype if dtype.names or dtype.kind == "S" else np.dtype(dtype.str)
 
 
 def _objects(things, dtype):

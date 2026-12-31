@@ -205,9 +205,10 @@ impl Pipeline {
         self.0.is_empty()
     }
 
-    /// Whether all of them can be undone. It is better to know that before the first chunk is read.
-    pub fn check(&self) -> Result<()> {
-        match self.0.iter().find(|filter| !filter.is_known()) {
+    /// Whether all of them can be undone, except for those that every chunk leaves out. It is better to know that before the
+    /// first chunk is read.
+    pub fn check(&self, mask: u32) -> Result<()> {
+        match self.used(mask).find(|filter| !filter.is_known()) {
             Some(filter) => unsupported(format!(
                 "this data was written with the filter {} (number {}), which torchhdf5 does not have. After \
                  `import hdf5plugin`, it finds the filters of that package, and `register_filter` teaches it others",
@@ -293,7 +294,7 @@ impl Pipeline {
 
     /// The same with memory of its own.
     pub fn undo_all(&self, packed: &[u8], mask: u32, len: u64) -> Result<Vec<u8>> {
-        self.check()?;
+        self.check(mask)?;
         // A structure is never as empty as a chunk can be, so what deflate can do is the limit for every filter.
         if len > (packed.len() as u64 + 64).saturating_mul(1100) {
             return damaged("a structure would be larger than its filters allow");

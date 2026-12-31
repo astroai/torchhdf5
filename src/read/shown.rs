@@ -134,9 +134,10 @@ pub fn gaps<'a>(job: &Job<'a>, source: &dyn Source, base: u64, patch: &Patch<'_>
     let size = job.size();
     let (count, last) = patch.extent();
     let len = (last + 1 - patch.from) * size;
-    // Long rows go right into the tensor, and those that are far from each other are read alone.
+    // Long rows go right into the tensor, and those that are far from each other are read alone. A list can name a row more
+    // than once.
     let rows = count / patch.run().max(1);
-    if len < LEAST_GAPS || patch.run() * size >= super::LONG || (len - count * size) / rows > GAP as usize {
+    if len < LEAST_GAPS || patch.run() * size >= super::LONG || len.saturating_sub(count * size) / rows > GAP as usize {
         return None;
     }
     let start = base + (patch.from * size) as u64;

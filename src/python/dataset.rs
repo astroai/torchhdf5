@@ -10,7 +10,8 @@ use crate::values::Values;
 /// Numbers, texts or lists in a file. Nothing is read before somebody asks for it: `dataset[0:10]` reads a tensor.
 ///
 /// An index has numbers, slices, an ellipsis and one list of numbers in any order, or a tensor of them, or one of bool.
-/// If the elements have several parts, the tensors come as a dict, and a name in the index reads only that part.
+/// If the elements have several parts, the tensors come as a dict, and a name in the index reads only that part. A list of
+/// names reads these parts as a dict, even if it has only one name.
 #[pyclass(name = "Dataset", module = "torchhdf5", frozen)]
 pub struct PyDataset {
     pub home: Arc<Home>,
@@ -710,7 +711,12 @@ impl PyDataset {
     }
 
     /// The columns that somebody wants, and whether that is one part with a name, which then comes without the dict.
-    pub fn asks(columns: &[Column], fields: &[String], dtype: Option<DType>) -> PyResult<(Vec<Ask>, usize)> {
+    pub fn asks(
+        columns: &[Column],
+        fields: &[String],
+        is_table: bool,
+        dtype: Option<DType>,
+    ) -> PyResult<(Vec<Ask>, usize)> {
         let all = |column| Ask { column, dtype };
         if fields.is_empty() {
             return Ok(((0..columns.len()).map(all).collect(), 0));
@@ -734,6 +740,7 @@ impl PyDataset {
             }
         }
         let depth = match fields {
+            _ if is_table => 0,
             [field] if columns[asks[0].column].names.first() == Some(field) => 1,
             [field] => field.split('/').count(),
             _ => 0,
@@ -750,7 +757,7 @@ impl PyDataset {
         out: Option<&Bound<'_, PyAny>>,
         threads: Option<usize>,
     ) -> PyResult<Py<PyAny>> {
-        let Selection { requests, shape, fields } = selection;
+        let Selection { requests, shape, fields, is_table } = selection;
         let dtype = dtype.or(self.dtype);
         let about = &dataset.about;
         if about.space.is_null {
@@ -764,7 +771,7 @@ impl PyDataset {
         let complex = complex.filter(|_| fields.is_empty() && about.is_pair());
         let (asks, depth) = match (complex, dtype) {
             (Some(_), _) => (vec![], 0),
-            (None, dtype) => Self::asks(&about.columns, &fields, dtype)?,
+            (None, dtype) => Self::asks(&about.columns, &fields, is_table, dtype)?,
         };
         if let Some(out) = out {
             return Self::fill(py, dataset, &requests, &shape, &asks, complex, out, threads);

@@ -105,7 +105,7 @@ Each process needs its own call, also one that a `DataLoader` starts with "spawn
   length.
 - `create_dataset(data=...)` takes a dict, which becomes a table. `file[name] = dict` makes a group.
 - Files that are open to be changed are written in single steps, so a program that is killed does not damage them. Every
-  HDF5 library since 1.8 can read new files, and only virtual datasets need 1.10. With `libver="latest"`, all of a new
+  HDF5 library since 1.8 can read new files, and only virtual datasets and `fs_strategy` need 1.10. With `libver="latest"`, all of a new
   file needs 1.10, and other programs can read it while it changes.
 
 ## What is not there
@@ -114,7 +114,7 @@ In both:
 
 - Parallel HDF5 with MPI. Files with their numbers in a file of their own (`driver="split"`) can only be read.
 - New numbers of forms that no processor has, such as floats of 24 bits.
-- Changes of files with an image of the metadata cache, a table of shared messages or a list of free parts. They can be read.
+- Changes of files with an image of the metadata cache or a table of shared messages. They can be read.
 - SZ, SZ3, SPERR and HTJ2K need the package hdf5plugin, see [Other filters](writing.md#other-filters).
 
 With tensors, these are missing too, and the module `torchhdf5.h5py` has them:

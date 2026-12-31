@@ -672,7 +672,6 @@ impl Job<'_> {
         kept: Option<&Kept>,
         requests: &[&Request],
     ) -> Result<()> {
-        pipeline.check()?;
         let per_chunk = chunks.shape.iter().product::<u64>() * self.size() as u64;
         let is_filtered = !pipeline.is_empty();
         let grids: Vec<Grid<'_>> = requests.iter().map(|request| Grid::new(request, &chunks.shape)).collect();
@@ -689,6 +688,7 @@ impl Job<'_> {
             found.extend((next..grid.count()).map(|missing| (None, i as u32, missing)));
             debug_assert_eq!(found.len() - start, grid.count());
         }
+        pipeline.check(found.iter().filter_map(|chunk| chunk.0).fold(u32::MAX, |mask, place| mask & place.mask))?;
         // Several boxes can want the same chunk, which is decoded once then. The order of the file is also the best one
         // for a disk. Stable, so that boxes stay in order.
         let address = |place: &Option<Place>| place.map_or(u64::MAX, |place| place.address);

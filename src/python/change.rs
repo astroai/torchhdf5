@@ -77,20 +77,25 @@ impl PyGroup {
 pub fn write(dataset: &PyDataset, key: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<()> {
     let py = key.py();
     let now = dataset.now();
-    let Selection { mut requests, shape, fields } = select(key, now.about.shape())?;
+    let Selection { mut requests, shape, fields, .. } = select(key, now.about.shape())?;
     let columns = &now.about.columns;
     let field = match &fields[..] {
         [] => None,
         [field] => Some(&field[..]),
         _ => return Err(PyValueError::new_err("only one part of the elements can be written at a time")),
     };
+    let half;
     let own: Vec<&Column> = match field {
         None => columns.iter().collect(),
-        Some(field) => {
-            let (asks, _) = PyDataset::asks(columns, &fields, None)?;
-            let _ = field;
-            asks.iter().map(|ask| &columns[ask.column]).collect()
-        }
+        Some(name) => match (PyDataset::asks(columns, &fields, false, None), now.about.datatype.part(name)) {
+            (Ok((asks, _)), _) => asks.iter().map(|ask| &columns[ask.column]).collect(),
+            // The real or the imaginary part of complex numbers, which are one column.
+            (Err(_), Some((_, part))) => {
+                half = Column::of(part)?;
+                half.iter().collect()
+            }
+            (Err(error), None) => return Err(error),
+        },
     };
     let depth = field.map_or(0, |field| own.first().map_or(1, |column| depth_of(column, field)));
     let is_raw = value.is_instance_of::<PyRaw>();

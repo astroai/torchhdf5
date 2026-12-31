@@ -19,7 +19,7 @@ import pytest
 import torch
 
 import torchhdf5 as h5
-from real import PACKED, paths
+from real import packed, paths
 from torchhdf5._frames import unpickled
 
 LIBRARIES = ["torch", "numpy", "jax"]
@@ -684,7 +684,7 @@ def test_older_files_of_matlab(tmp_path):
 @pytest.fixture(scope="module")
 def files_of_matlab():
     """Files from MATLAB itself, which are the tests of the package mat-io."""
-    path = next((path for path in paths(PACKED)), None)
+    path = packed("mat_io")
     if path is None:
         pytest.skip("TORCHHDF5_DATA names no folder with them")
     found = {}

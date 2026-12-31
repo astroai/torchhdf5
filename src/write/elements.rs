@@ -375,7 +375,9 @@ fn finish(
                 let head = Pen(b"GCOL\x01\0\0\0".to_vec()).u64(size as u64).put(&lists.0);
                 let mut whole = with_rest(head, size - 16 - len).0;
                 whole.resize(size, 0);
-                Piece { at: out.add(&whole)?, used: if size == PIECE { 16 + len } else { PIECE }, last }
+                let at = out.for_numbers(size as u64, 8);
+                out.write_at(&whole, at)?;
+                Piece { at, used: if size == PIECE { 16 + len } else { PIECE }, last }
             }
         });
         address = now.as_ref().map_or(0, |piece| piece.at);

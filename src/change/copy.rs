@@ -391,15 +391,15 @@ impl<'a> Copier<'a> {
         };
         let mut all = entries(store, chunks, bytes, &pipeline, &space.shape)?;
         if has_slots(datatype) {
-            pipeline.check()?;
+            pipeline.check(0)?;
             let (mut room, mut desk, mut packed) = (Room::default(), Desk::default(), Packed::default());
             for (_, place) in &mut all {
                 let known = index::Place { address: place.address, len: place.len.into(), mask: place.mask };
                 let mut plain = load(store, &pipeline, bytes, &known, &mut room)?;
                 self.bring(hand, datatype, &mut plain)?;
                 pipeline.apply(&plain, false, &mut desk, &mut packed)?;
-                *place =
-                    Place { address: hand.add(packed.bytes())?, len: packed.bytes().len() as u32, mask: packed.mask };
+                let (address, len) = (hand.add_numbers(packed.bytes())?, packed.bytes().len() as u32);
+                *place = Place { address, len, mask: packed.mask };
             }
             return Ok(all);
         }
@@ -422,7 +422,7 @@ impl<'a> Copier<'a> {
             }
             raw.resize((end - start) as usize, 0);
             store.read_into(&mut raw, start)?;
-            let new = hand.add(&raw)?;
+            let new = hand.add_numbers(&raw)?;
             let (run, others) = rest.split_at(count.max(1));
             run.iter().for_each(|&i| all[i].1.address = all[i].1.address - start + new);
             rest = others;

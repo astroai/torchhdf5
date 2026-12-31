@@ -11,7 +11,7 @@ use bolide_base::system::FileExt;
 
 use super::data::Elements;
 use super::header::{Draft, Line};
-use super::{Changes, Hand, Live};
+use super::{Changes, Habit, Hand, Live};
 use crate::attribute::{self, InHeap};
 use crate::columns::Column;
 use crate::dataset::{About, Dataset};
@@ -71,6 +71,8 @@ pub struct NewFile {
     /// It is a family of files with so many bytes each, except for the last one. Its name has a place for their numbers,
     /// such as `data-%05d.h5`.
     pub part: Option<u64>,
+    /// How it uses its room, and whether it has lists of what is free. Only newer programs know something else than usual.
+    pub habit: Habit,
 }
 
 /// The files that this process changes.
@@ -90,7 +92,10 @@ impl NewFile {
         if self.part.is_some() && self.is_shared {
             return argument("nobody else can read a file in several parts while it changes");
         }
-        Ok(())
+        if self.habit.pages().is_some_and(|page| !self.user_block.is_multiple_of(page)) {
+            return argument("the bytes in front of a file in pages are some of its pages");
+        }
+        self.habit.check_new()
     }
 
     /// The path of the file, or of the first part. Parts of an old file that it replaces go away.
@@ -124,14 +129,22 @@ impl NewFile {
         let root = [(kind::LINK_INFO, info), (kind::GROUP_INFO, vec![0, 0]), (0, vec![0; 512])];
         let root = if order.attributes { pen::object(&root) } else { pen::object_by_name(&root) };
         // What belongs to the whole file comes behind the root.
-        let extension =
-            self.part.map(|size| pen::object_by_name(&[(kind::PARTS, parts::Kind::message_of_family(size))]));
-        let at = extension.as_ref().map_or(NOWHERE, |_| SUPERBLOCK + root.len() as u64);
-        let extension = extension.unwrap_or_default();
+        let family = self.part.map(|size| (kind::PARTS, parts::Kind::message_of_family(size)));
+        let end_of = |habit: &Habit, end: u64| habit.pages().map_or(end, |page| end.next_multiple_of(page));
+        let extension = |end: u64| {
+            let habit = (!self.habit.is_usual()).then(|| (kind::FREE_ROOM, self.habit.message(end)));
+            let messages: Vec<_> = family.clone().into_iter().chain(habit).collect();
+            if messages.is_empty() { vec![] } else { pen::object_by_name(&messages) }
+        };
+        let end = end_of(&self.habit, SUPERBLOCK + (root.len() + extension(0).len()) as u64);
+        let extension = extension(end);
+        let at = if extension.is_empty() { NOWHERE } else { SUPERBLOCK + root.len() as u64 };
         let version = if self.is_shared { 3 } else { 2 };
         let pen = Pen(b"\x89HDF\r\n\x1a\n".to_vec()).put(&[version, 8, 8, 0]);
-        let end = self.user_block + SUPERBLOCK + (root.len() + extension.len()) as u64;
-        pen.all(&[self.user_block, at, end, SUPERBLOCK]).check().put(&root).put(&extension).0
+        let all = pen.all(&[self.user_block, at, self.user_block + end, SUPERBLOCK]).check().put(&root).put(&extension);
+        let mut all = all.0;
+        all.resize(end as usize, 0);
+        all
     }
 }
 
@@ -195,11 +208,11 @@ impl File {
                 store = Store::of_parts(Place::Near(near), None)?;
             }
             let change = |store: &mut Store| {
-                let changes = Changes::open(store, claim, disk, path.to_path_buf(), threads)?;
+                let changes = Changes::open(store, claim, disk, path.to_path_buf(), options.rule, threads)?;
                 store.allow_changes(changes, door);
                 Ok(())
             };
-            File::over(store, Some(path.to_path_buf()), options, change)
+            File::over(store, Some(path.to_path_buf()), options.clone(), change)
         };
         let file = open().map_err(|error| error.at(path.display()))?;
         let mut open = OPEN.lock();
@@ -227,7 +240,28 @@ impl File {
     /// Writes what is in memory to the file.
     pub fn flush(&self) -> Result<()> {
         self.store.check_open()?;
-        if self.can_change() { self.store.change(|hand| hand.flush()) } else { Ok(()) }
+        if !self.can_change() {
+            return Ok(());
+        }
+        self.store.change_all(|changes| changes.hand(&self.store)?.flush())
+    }
+
+    /// How the file uses its room.
+    pub fn habit(&self) -> Result<Habit> {
+        self.store.look(|| {
+            let Some(extension) = self.store.extension() else { return Ok(Habit::default()) };
+            let header = Header::read(&self.store, extension)?;
+            header.find(kind::FREE_ROOM).map_or_else(|| Ok(Habit::default()), |message| Habit::parse(message.data()))
+        })
+    }
+
+    /// How many bytes of the file are free, as far as it says so, or as this program knows.
+    pub fn free_room(&self) -> Result<u64> {
+        if self.can_change() {
+            return self.store.change_all(|changes| Ok(changes.free_room()));
+        }
+        let habit = self.habit()?;
+        self.store.look(|| Ok(habit.read(&self.store).free_room()))
     }
 
     /// Lets other programs read the file while this one changes it (SWMR).

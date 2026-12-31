@@ -30,7 +30,8 @@ pub fn attributes(out: &mut dyn Out, items: &[Item<'_>], has_orders: bool) -> Re
     }
     let len = |item: &Item<'_>| item.message.len() as u64;
     let new = items.iter().filter(|item| item.place.is_none());
-    let mut next = out.aligned(new.map(|item| len(item).next_multiple_of(8)).sum(), 8);
+    // The HDF5 library sees them as numbers.
+    let mut next = out.for_numbers(new.map(|item| len(item).next_multiple_of(8)).sum(), 8);
     let (mut objects, mut names, mut orders) = (vec![], vec![], vec![]);
     let mut bytes = 0;
     for (number, item) in (1u64..).zip(items) {

@@ -180,7 +180,7 @@ fn many_questions_are_one_wait() {
         check(&|file| {
             let datasets: Vec<_> = file
                 .root()
-                .walk()
+                .walk(false)
                 .unwrap()
                 .into_iter()
                 .filter_map(|(path, object)| match object {

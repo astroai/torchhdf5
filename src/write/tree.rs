@@ -21,12 +21,25 @@ pub struct Place {
     pub mask: u32,
 }
 
-fn room(out: &mut dyn Out, bytes: u64) -> u64 {
-    out.aligned(bytes, 8)
-}
-
 /// Nodes for chunks are never changed where they are, so they can be on two pages.
 pub const UNIT: u64 = 1;
+
+/// Room for structures of the same size, which follow each other. If the file has pages, each of them is on one.
+fn together(out: &mut dyn Out, count: usize, size: usize, unit: u64) -> Vec<u64> {
+    if out.has_pages() {
+        return (0..count).map(|_| out.aligned(size as u64, unit)).collect();
+    }
+    let start = out.aligned((count * size) as u64, unit);
+    (0..count).map(|i| start + (i * size) as u64).collect()
+}
+
+/// Writes them, at once if they really follow each other.
+fn write_together(out: &mut dyn Out, bytes: &[u8], size: usize, places: &[u64]) -> Result<()> {
+    if places.windows(2).all(|two| two[0] + size as u64 == two[1]) {
+        return places.first().map_or(Ok(()), |&start| out.write_at(bytes, start));
+    }
+    bytes.chunks(size).zip(places).try_for_each(|(one, &place)| out.write_at(one, place))
+}
 
 /// Writes nodes for children, which are in order, and nodes above them. There is one key more than there are children.
 /// The answer is where the highest node is.
@@ -36,12 +49,12 @@ fn tree(out: &mut dyn Out, kind: u8, half: usize, mut keys: Vec<Vec<u8>>, mut ch
     let mut level = 0;
     loop {
         let count = children.len().div_ceil(2 * half);
-        let start = out.aligned(count as u64 * size as u64, if kind == 1 { UNIT } else { 8 });
-        let address = |i: usize| start + i as u64 * size as u64;
+        let unit = if kind == 1 { UNIT } else { 8 };
+        let places = together(out, count, size, unit);
         let mut nodes = Vec::with_capacity(count * size);
         for (i, part) in children.chunks(2 * half).enumerate() {
-            let left = if i > 0 { address(i - 1) } else { NOWHERE };
-            let right = if i + 1 < count { address(i + 1) } else { NOWHERE };
+            let left = if i > 0 { places[i - 1] } else { NOWHERE };
+            let right = if i + 1 < count { places[i + 1] } else { NOWHERE };
             let mut pen = Pen(nodes).put(b"TREE").put(&[kind, level]).u16(part.len() as u16).u64(left).u64(right);
             for (j, &child) in part.iter().enumerate() {
                 pen = pen.put(&keys[2 * half * i + j]).u64(child);
@@ -49,13 +62,13 @@ fn tree(out: &mut dyn Out, kind: u8, half: usize, mut keys: Vec<Vec<u8>>, mut ch
             nodes = pen.put(&keys[2 * half * i + part.len()]).0;
             nodes.resize((i + 1) * size, 0);
         }
-        out.write_at(&nodes, start)?;
+        write_together(out, &nodes, size, &places)?;
         if count == 1 {
-            return Ok(start);
+            return Ok(places[0]);
         }
         let last = keys.pop();
         keys = keys.into_iter().step_by(2 * half).chain(last).collect();
-        children = (0..count).map(address).collect();
+        children = places;
         level += 1;
     }
 }
@@ -94,11 +107,10 @@ pub fn links(out: &mut dyn Out, mut links: Vec<(String, std::result::Result<u64,
     let mut names = Pen::default().u64(0);
     let mut places = vec![0u64];
     let mut lists = Pen::default();
-    let start = room(out, (links.len().div_ceil(LINKS) * (8 + LINKS * 40)) as u64);
-    let mut children = vec![];
+    const LIST: usize = 8 + LINKS * 40;
+    let children = together(out, links.len().div_ceil(LINKS), LIST, 8);
     for some in links.chunks(LINKS) {
-        children.push(start + lists.0.len() as u64);
-        let end = lists.0.len() + 8 + LINKS * 40;
+        let end = lists.0.len() + LIST;
         lists = lists.put(b"SNOD\x01\0").u16(some.len() as u16);
         for (name, target) in some {
             places.push(names.0.len() as u64);
@@ -115,7 +127,7 @@ pub fn links(out: &mut dyn Out, mut links: Vec<(String, std::result::Result<u64,
         }
         lists.0.resize(end, 0);
     }
-    out.write_at(&lists.0, start)?;
+    write_together(out, &lists.0, LIST, &children)?;
     // The key behind a list is the last name in it.
     let mut keys: Vec<u64> = places.iter().copied().step_by(LINKS).collect();
     if keys.len() == children.len() {
@@ -123,7 +135,7 @@ pub fn links(out: &mut dyn Out, mut links: Vec<(String, std::result::Result<u64,
     }
     let keys = keys.into_iter().map(|key| key.to_le_bytes().to_vec()).collect();
     let tree = tree(out, 0, OF_LISTS, keys, children)?;
-    let heap = room(out, 32 + names.0.len() as u64);
+    let heap = out.aligned(32 + names.0.len() as u64, 8);
     // 1 says that nothing in it is free.
     let head = Pen(b"HEAP\0\0\0\0".to_vec()).u64(names.0.len() as u64).u64(1).u64(heap + 32);
     out.write_at(&head.put(&names.0).0, heap)?;

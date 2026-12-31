@@ -1039,7 +1039,7 @@ impl Store {
 
     /// Calls `work` with what changes the file. Nobody else looks at it meanwhile.
     pub fn change<T>(&self, work: impl FnOnce(&mut Hand<'_>) -> Result<T>) -> Result<T> {
-        self.change_all(|changes| work(&mut changes.hand(self)?))
+        self.change_all(|changes| work(&mut changes.begin(self)?))
     }
 
     /// The same, also if the file is closed.

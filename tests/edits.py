@@ -39,6 +39,10 @@ OPTIONS = [
 if "szip" in h5py.filters.encode:
     OPTIONS += [{"compression": "szip"}, {"compression": "szip", "compression_opts": ("ec", 4), "fletcher32": True}]
 TABLE = np.dtype([("time", "f8"), ("place", "f4", (3,)), ("count", "i4")])
+# How files can use their room. With lists of what is free in pages, the HDF5 library itself sometimes hangs in `close`, so
+# only `test_room.py` has such files.
+ROOMS = [{"fs_strategy": name, "fs_persist": keep} for name in ("fsm", "aggregate", "none") for keep in (0, 1)]
+ROOMS += [{"fs_strategy": "page", "fs_page_size": size} for size in (512, 2048, 4096, 5000, 1 << 16)]
 LETTERS = "abcdefghijklmnopqrstuvwxyz"
 
 
@@ -468,6 +472,10 @@ class Edits:
         dice = self.dice
         block = dice.choice([0, 0, 0, 512, 4096])
         options = {"libver": dice.choice(VERSIONS), "track_order": dice.random() < 0.3, "userblock_size": block}
+        if dice.random() < 0.4 and "v108" not in str(options["libver"]):
+            options |= {**dice.choice(ROOMS), "fs_threshold": dice.choice([1, 1, 100])}
+            if block % options.get("fs_page_size", 512):
+                options["userblock_size"] = block = 0
         many = dice.random()
         settings = settings_of_c(dice) if dice.random() < 0.5 else nullcontext({})
         with settings as settings, h5py.File(path, "w", **options) as file:
@@ -706,7 +714,7 @@ def damaged_edits(seed, steps, folder):
     edits.start(path)
     whole = path.read_bytes()
     # What is behind these says where everything is.
-    names = rb"\x89HDF|TREE|SNOD|HEAP|OHDR|OCHK|FRHP|FHDB|BTHD|BTLF|GCOL|FAHD|EAHD"
+    names = rb"\x89HDF|TREE|SNOD|HEAP|OHDR|OCHK|FRHP|FHDB|BTHD|BTLF|GCOL|FAHD|EAHD|FSHD|FSSE"
     places = [match.start() for match in re.finditer(names, whole)]
     for _ in range(10):
         data = bytearray(whole)

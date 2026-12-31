@@ -246,8 +246,9 @@ class Dataset(HLObject):
                 raise ValueError(f"Field {name} does not appear in this type.")
         if len(names) == 1:
             _, _, part = next(one for one in kind.parts if one[0] == names[0])
-            if part.is_usual and not native.is_virtual:
-                array = _of_numpy(native.read((_quoted(names[0]), *args)), part.dtype)
+            # A pair of numbers that torchhdf5 reads as one complex number has no parts there.
+            if part.is_usual and not native.is_virtual and not _is_mask(args) and names[0] in native.fields:
+                array = _of_numpy(native.read((names[0], *args)), part.dtype)
                 return array if new_dtype is None else convert(array, np.dtype(new_dtype))
         if native.is_virtual and not kind.is_plain and not _is_mask(args):
             array = self._assembled(kind, native.read(args), args)
@@ -420,7 +421,7 @@ class Dataset(HLObject):
         is_known = kind.is_plain and array.dtype.itemsize <= (16 if array.dtype.kind == "c" else 8)
         value = array if is_known and not names else raw_of(kind, array, native.file)
         try:
-            native[(*args, *map(_quoted, names))] = value
+            native[(*args, *names)] = value
         except ValueError as error:
             if "values with the shape" in str(error):
                 selected = tuple(json.loads(str(error).rsplit("do not fit ", 1)[1]))
@@ -702,10 +703,6 @@ def _one_field(found, dtype):
 
 def _name(name):
     return name.decode() if isinstance(name, bytes) else name
-
-
-def _quoted(name):
-    return name
 
 
 def _is_bool(thing):

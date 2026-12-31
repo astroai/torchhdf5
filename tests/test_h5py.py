@@ -12,7 +12,7 @@ import pytest
 import torchhdf5.h5py as ours_h5py
 from alike import compare
 from files import VERSIONS, WRITERS, write
-from real import paths
+from real import packed, paths, unpacked
 from test_parity import hdf_group
 
 
@@ -48,6 +48,26 @@ KNOWN = {
 @pytest.mark.parametrize("path", hdf_group(), ids=lambda path: path.name)
 def test_files_of_the_hdf_group(path):
     assert bool(compare(path)) == (path.name in KNOWN)
+
+
+# The same for the files with which other programs are tested.
+KNOWN_ARCHIVES = {
+    "gdalautotest": {},
+    "tables": {
+        "nested_vlen_leaf.h5": "h5py takes numbers of the fill value for a list",
+        **dict.fromkeys(["vlen_layouts.h5", "vlunicode_endian.h5"], "h5py does not turn around numbers in lists"),
+        "wide_enum_leaf.h5": "another error for whole numbers of 16 bytes",
+    },
+    "pyfive": {"attr_datatypes.hdf5": "h5py does not turn around the bytes of numbers in lists"},
+}
+
+
+@pytest.mark.filterwarnings("ignore:invalid value encountered")
+@pytest.mark.parametrize("name", KNOWN_ARCHIVES)
+def test_files_with_which_others_test(tmp_path, name):
+    if packed(name) is None:
+        pytest.skip("needs the archive, see tests/real.py")
+    assert {path.name for path in unpacked(name, tmp_path) if compare(path)} == set(KNOWN_ARCHIVES[name])
 
 
 TABLE = np.dtype([("name", "S7"), ("place", "f8", (2,)), ("count", "<i2"), ("big", ">u4"), ("is_good", "?")])
@@ -274,3 +294,51 @@ def test_numbers_that_numpy_does_not_know(tmp_path):
             answers.append(program(file))
     for right, ours in zip(*answers, strict=True):
         assert (right.dtype, right.shape, right.tobytes()) == (ours.dtype, ours.shape, ours.tobytes())
+
+
+@pytest.mark.parametrize("names", [("r", "i"), ("re", "im"), ("real", "imag"), ("x", "y")])
+@pytest.mark.parametrize("number", ["f2", "<f4", ">f8", "i2"])
+def test_one_half_of_complex_numbers(tmp_path, names, number):
+    """MATLAB and others have pairs with these names, which h5py shows as compounds, and `torchhdf5` as complex numbers."""
+    one, other = names
+    dtype = np.dtype([(one, number), (other, number)])
+    data = np.zeros((4, 5), dtype)
+    data[one], data[other] = np.arange(20).reshape(4, 5), -np.arange(20).reshape(4, 5)
+    mask = data[one] % 3 == 1
+    keys = [..., 1, (slice(1, 3), 2), [0, 3], (0, 0), mask, mask[:, 0]]
+    files = []
+    for module, name in ((h5py, "theirs.h5"), (ours_h5py, "ours.h5")):
+        with h5py.File(tmp_path / name, "w") as file:
+            file["pairs"], file["packed"] = data, 0
+            del file["packed"]
+            file.create_dataset("packed", data=data, chunks=(3, 2), compression="gzip")
+        with module.File(tmp_path / name, "r+") as file:
+            seen = []
+            for dataset in file.values():
+                if dataset.dtype.names is None:  # h5py has complex numbers itself for this pair
+                    continue
+                read = [dataset[(*(key if isinstance(key, tuple) else (key,)), part)] for key in keys for part in names]
+                read += [dataset.fields(one)[1:3], dataset.fields([other])[2], dataset[one, other]]
+                dataset[one, 1] = 7
+                dataset[2, other] = np.arange(5)
+                dataset[mask, one] = 3
+                dataset[mask, other] = np.arange(mask.sum())
+                dataset[3, 4, one] = 9
+                seen += [*read, dataset[...]]
+            files.append(seen)
+    theirs, ours = files
+    assert len(theirs) == len(ours)
+    for wanted, found in zip(theirs, ours):
+        assert found.dtype == wanted.dtype and np.array_equal(found, wanted)
+    assert compare(tmp_path / "ours.h5") == []
+
+
+def test_notes_about_what_is_in_lists(tmp_path):
+    """h5py keeps some notes about the types of what it takes out of lists, and leaves others out."""
+    named = h5py.enum_dtype({"A": 1, "B": 2}, "i4")
+    row = np.dtype([("text", "S3"), ("named", named), ("number", "f4")])
+    types = [np.dtype("S5"), h5py.string_dtype("utf-8", 7), row, named, np.dtype("V3"), np.dtype("f8")]
+    with h5py.File(tmp_path / "lists.h5", "w") as file:
+        for i, dtype in enumerate(types):
+            file.create_dataset(str(i), (2,), h5py.vlen_dtype(dtype))[0] = np.zeros(2, dtype)
+    assert compare(tmp_path / "lists.h5") == []

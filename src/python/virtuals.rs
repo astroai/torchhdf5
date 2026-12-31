@@ -131,7 +131,7 @@ impl PySource {
 
 /// What an index selects on each axis, and its shape.
 fn choose(key: &Bound<'_, PyAny>, lengths: &[u64]) -> PyResult<(Vec<Span>, Vec<usize>)> {
-    let Selection { requests, shape, fields } = select(key, lengths)?;
+    let Selection { requests, shape, fields, .. } = select(key, lengths)?;
     let [request] = &requests[..] else { return Err(PyTypeError::new_err("this index has too many parts")) };
     if !fields.is_empty() {
         return Err(PyTypeError::new_err("a part of a virtual dataset has whole elements"));
