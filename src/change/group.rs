@@ -478,6 +478,8 @@ impl Hand<'_> {
             }
             _ => return argument("a table has no place for such a link"),
         }
+        // The heap may be somewhere else now, and what was in its old place is free.
+        let names = LocalHeap::open(self.store, table.heap)?;
         let Some(place) = place else {
             let list = self.add_whole(&list(&[entry], list_half))?;
             let root = Node { keys: vec![0, at], children: vec![list], ..path.remove(0).0 };

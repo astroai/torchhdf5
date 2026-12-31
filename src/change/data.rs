@@ -179,9 +179,10 @@ pub fn entries_at<W: Wanted>(
         }
         let is_edge =
             start.iter().zip(&chunks.shape).zip(shape).any(|((start, chunk), &length)| start + chunk > length);
-        let (len, mask) =
-            if chunks.is_edge_plain && is_edge { (bytes as u32, no_filters) } else { (place.len as u32, place.mask) };
-        (start, Place { address: place.address, len, mask })
+        // With a new shape, a chunk can be at the edge that was not there when it was written. Its bytes in the file are still
+        // as many as the index says.
+        let mask = if chunks.is_edge_plain && is_edge { no_filters } else { place.mask };
+        (start, Place { address: place.address, len: place.len as u32, mask })
     };
     Ok(found.into_iter().map(entry).collect())
 }

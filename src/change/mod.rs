@@ -281,7 +281,17 @@ impl Hand<'_> {
         self.reach()?;
         let new = self.new_part(bytes, address)?;
         self.write_here(&bytes[new.clone()], address + new.start as u64)?;
-        self.state.rooms.done();
+        self.end_step()
+    }
+
+    /// Now others can have the room of what the file no longer refers to.
+    fn end_step(&mut self) -> Result<()> {
+        for piece in self.state.rooms.done() {
+            if cfg!(debug_assertions) {
+                // Whoever still needs something of it should find out in a test, and not when something else comes there.
+                self.write_here(&vec![0xEE; (piece.end - piece.start) as usize], piece.start)?;
+            }
+        }
         Ok(())
     }
 

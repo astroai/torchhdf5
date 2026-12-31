@@ -138,13 +138,14 @@ impl Rooms {
         self.left.truncate(count);
     }
 
-    /// The next step is done.
-    pub fn done(&mut self) {
-        for piece in std::mem::take(&mut self.left) {
-            if !self.is_read {
-                self.free(piece);
-            }
+    /// The next step is done. The answer is what is free since then.
+    pub fn done(&mut self) -> Vec<Range<u64>> {
+        let left = std::mem::take(&mut self.left);
+        if self.is_read {
+            return vec![];
         }
+        left.iter().for_each(|piece| self.free(piece.clone()));
+        left
     }
 
     /// From now on, what the file no longer refers to stays as it is.

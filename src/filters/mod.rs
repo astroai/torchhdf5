@@ -320,7 +320,7 @@ impl Gzip {
         let before: Vec<_> = before.iter().filter(|filter| !Filter::is_rounding(filter.id)).cloned().collect();
         let more = before.iter().try_fold(0, |bytes, filter| filter.packed_size(bytes))?;
         let is_simple = sums.iter().all(|filter| filter.id == id::FLETCHER32);
-        is_simple.then(|| Self { before: Pipeline(before), more, sums: sums.len() })
+        is_simple.then_some(Self { before: Pipeline(before), more, sums: sums.len() })
     }
 
     /// Whether the bytes of the elements were sorted before.

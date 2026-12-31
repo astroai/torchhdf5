@@ -690,16 +690,16 @@ impl Hand<'_> {
                     _ => None,
                 }));
             }
-            self.leave_header(&draft, object);
+            self.leave_header(&draft, object)?;
         }
         Ok(())
     }
 
     /// No name leads to the object any more, so others can have its room now.
-    fn leave_header(&mut self, draft: &Draft, object: u64) {
+    fn leave_header(&mut self, draft: &Draft, object: u64) -> Result<()> {
         draft.blocks().for_each(|(address, bytes)| self.leave(address, bytes));
-        self.state.rooms.done();
         self.store.lose(object);
+        self.end_step()
     }
 
     /// Makes messages of attributes that are in a heap.

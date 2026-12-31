@@ -18,6 +18,9 @@ how to work on it, and [docs/safety.md](docs/safety.md) what it promises.
     cargo clippy --all-targets --all-features -- -D warnings && cargo fmt --check
     sh module/wheels.sh FOLDER                  # wheels for Linux, macOS and Windows
 
+Without `--release`, room of a file that becomes free is overwritten at once. Then `python tests/edits.py compare 0 1000 25`
+finds what is given back too early, which otherwise takes some luck.
+
 Two sets of files are not in the repository. `python tests/real.py FOLDER` fetches real ones, for `TORCHHDF5_DATA=FOLDER`.
 `TORCHHDF5_HDF_GROUP=FOLDER` names the unpacked source code of the HDF5 library, with the 458 files of its own tests.
 
