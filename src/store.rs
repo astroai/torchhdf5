@@ -1197,6 +1197,7 @@ impl Store {
         print: &impl Fn(&T) -> u64,
     ) -> Option<Result<T>> {
         let unchecked = || stores.iter().map(|store| store.unchecked.load(SeqCst)).sum::<u64>();
+        let is_told = stores.iter().all(|store| store.is_told);
         let mut effort = Effort::new();
         loop {
             let all: Vec<Arc<Again>> = stores.iter().map(|_| Again::along()).collect();
@@ -1215,7 +1216,12 @@ impl Store {
                     while same < wanted {
                         // The next one needs the memory.
                         drop(made);
-                        effort.lose_step();
+                        // Where nobody can wait for the end of a write, several quick looks can see the same half of it.
+                        if is_told || most == Some(0) {
+                            effort.lose_step()
+                        } else {
+                            effort.rest()
+                        }
                         let next: Vec<Arc<Again>> = all.iter().map(Again::after).collect();
                         let now;
                         (made, now) = Self::look_along(stores, &next, work)?;

@@ -42,8 +42,9 @@ pub fn until_sure(files: &[&fs::File], mut work: impl FnMut() -> Result<()>, pri
 }
 
 /// Calls `work`, which reads everything itself, until the same comes out twice in a row. This is for a file that somebody
-/// writes to while its times say nothing about it. One write is complete before the next read, so an answer is wrong only
-/// if it comes out of several of them, and then the next one is another.
+/// writes to while its times say nothing about it. Mostly, one write is complete before the next read, so an answer is wrong
+/// only if it comes out of several of them, and then the next one is another. Nobody notices a write that takes so long that
+/// both looks see the same half of it.
 pub fn same_twice<T>(mut work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> u64) -> Result<T> {
     let (start, mut last) = (Instant::now(), None);
     loop {
@@ -120,6 +121,12 @@ impl Effort {
             hint::spin_loop();
         }
         self.last = Instant::now();
+    }
+
+    /// The same, but it takes so long that the other program can mostly end a write in which it has to wait itself.
+    pub fn rest(&mut self) {
+        thread::sleep(NAP);
+        self.lose_step();
     }
 }
 

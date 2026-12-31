@@ -290,11 +290,14 @@ def test_a_program_that_never_takes_a_break(tmp_path, writer):
             # A program that writes over old numbers can do it quicker than anybody can read them.
             for _ in range(200 if process.poll() is None else 0):
                 try:
-                    (number,) = np.unique(file["picture"][:])
+                    numbers = np.unique(file["picture"][:])
                 except OSError as error:
                     assert "all the time" in str(error)
                     break
-                pictures.append(number)
+                # Only Linux lets others wait for the end of a write. Elsewhere, if the program has to wait in the middle of one,
+                # there is nothing but half a picture for a while, and nobody can know.
+                assert len(numbers) == 1 or (sys.platform != "linux" and len(numbers) == 2)
+                pictures.append(numbers[-1])
         finally:
             process.kill()
     assert lengths == sorted(lengths) and len(set(lengths)) > 3 and pictures == sorted(pictures)

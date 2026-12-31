@@ -75,7 +75,9 @@ handler for it in front of the one that is there, and hands on everything that h
   `with h5.File(...) as file:`.
 - If a program writes over a file and keeps it open, Windows only tells others when it closes the file. Until then,
   torchhdf5 cannot notice it, and what it returns can be old, or a mix of both versions. With `while_written=True`, each
-  call reads everything until the same comes twice in a row. That is right, but slower.
+  call reads everything until the same comes several times in a row. That is slower, and right for rows that a program adds.
+  If it writes over old numbers, they can still be a mix, if one write takes so long that each look sees the same half of
+  it.
 - While a program with the HDF5 library changes a file, nobody else can read it, also not with `locking=False`, unless it
   lets others read (SWMR). While such a program reads a file, nobody can write to it, also not a program that lets others
   read. So whoever follows a file with h5py opens it with `h5py.File(path, swmr=True, locking=False)` there. All of that
