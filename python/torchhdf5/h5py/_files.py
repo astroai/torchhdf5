@@ -371,7 +371,7 @@ LOCKING |= {True: (True, False), "true": (True, False), False: (False, False), "
 
 def _on_disk(path, mode, locking, open_it):
     """A file with a path. If this process has it open already, both are the same one."""
-    if os.name == "nt" and mode != "x" and os.path.isdir(path):
+    if os.name == "nt" and os.path.isdir(path):
         # Windows does not say that it is a folder, and neither does h5py there.
         raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
     known = Shared.of(path)

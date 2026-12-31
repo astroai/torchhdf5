@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bolide_base::Version;
 use bolide_base::lock::{self, Lock};
-use bolide_base::system::{share_lock, try_lock, unlock};
+use bolide_base::system::{FileExt, share_lock, try_lock, unlock};
 
 use crate::error::{Error, Result};
 
@@ -104,8 +104,13 @@ pub fn check(disk: &File, path: &Path, with_lock: bool) -> Result<()> {
     if !is_claimed(disk, path, with_lock) {
         return Ok(());
     }
-    let text = "another program has this file open to write, so what is in it may be incomplete. It can be read with \
-                while_written=True";
+    // On Windows, the HDF5 library locks the bytes themselves.
+    let text = if cfg!(windows) && disk.read_at(&mut [0], 0).is_err() {
+        "another program has this file open to write, and Windows lets nobody read it until that program closes it"
+    } else {
+        "another program has this file open to write, so what is in it may be incomplete. It can be read with \
+         while_written=True"
+    };
     Err(with_number(path, text))
 }
 

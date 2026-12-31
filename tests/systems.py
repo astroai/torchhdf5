@@ -2,11 +2,17 @@
 
 import multiprocessing
 import os
+import sys
 
 import pytest
 
 # How a new process can start. Windows cannot copy one.
 STARTS = [way for way in ("fork", "spawn") if way in multiprocessing.get_all_start_methods()]
+
+# While a program writes over old bytes, macOS gives others some of the old and some of the new ones, and it gives the file its
+# new times only at the end. Nobody can know then, see docs/safety.md. So there, tests put a new file in the place of the old
+# one, and what is open stays what it was.
+IS_REPLACED = sys.platform == "darwin"
 
 
 def not_on_windows(why):

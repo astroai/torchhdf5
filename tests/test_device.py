@@ -12,7 +12,7 @@ import pytest
 import torch
 
 import torchhdf5 as h5
-from systems import not_on_windows
+from systems import IS_REPLACED, not_on_windows
 from test_changing import answer_of
 
 
@@ -308,8 +308,12 @@ def test_a_file_that_changes_meanwhile(gpu, tmp_path):
     def write():
         with open(path, "r+b", buffering=0) as file:
             for i in itertools.cycle(range(8)):
-                file.seek(0)
-                file.write(versions[i % 2])
+                if IS_REPLACED:
+                    (tmp_path / "new.h5").write_bytes(versions[i % 2])
+                    (tmp_path / "new.h5").replace(path)
+                else:
+                    file.seek(0)
+                    file.write(versions[i % 2])
                 # A computer with much to do needs longer breaks.
                 if is_done.wait(0.001 * i * max(1, 10 * (time.monotonic() - begin - 5))):
                     return

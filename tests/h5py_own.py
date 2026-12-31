@@ -149,7 +149,8 @@ KNOWN = {name: reason for reason, names in REASONS.items() for name in names.spl
 def main():
     home = Path(importlib.util.find_spec("h5py").origin).parent
     with tempfile.TemporaryDirectory() as folder:
-        folder = Path(folder)
+        # Windows can give a short name, and pytest does not see that it is the same folder.
+        folder = Path(folder).resolve()
         shutil.copytree(home / "tests", folder / "h5py_tests", ignore=shutil.ignore_patterns("__pycache__"))
         for path in (folder / "h5py_tests").rglob("*.py"):
             # They belong to the package, and are somewhere else now.

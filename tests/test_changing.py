@@ -1,4 +1,4 @@
-"""Files that another program overwrites while somebody reads them. What comes out is one of the versions."""
+"""Files that another program changes while somebody reads them. What comes out is one of the versions."""
 
 import contextlib
 import pickle
@@ -14,19 +14,25 @@ import pytest
 import torch
 
 import torchhdf5 as h5
-from systems import not_on_windows
+from systems import IS_REPLACED, not_on_windows
 
-# Writes one file after the other over the first one, each with a single call, and sometimes takes a break. If the reader has
+# Writes one file after the other over the first one, each with a single call, or puts it there. Sometimes it takes a break. If the reader has
 # not seen all versions after some seconds, the computer is busy, and the breaks get longer and longer.
 WRITER = """
 import os, random, sys, time
-versions = [open(path, "rb").read() for path in sys.argv[2:]]
-file = os.open(sys.argv[1], os.O_WRONLY)
+path, is_replaced = sys.argv[1], sys.argv[2] == "True"
+versions = [open(path, "rb").read() for path in sys.argv[3:]]
+file = os.open(path, os.O_WRONLY)
 print("go", flush=True)
 begin = time.monotonic()
 while True:
     for version in versions:
-        assert os.pwrite(file, version, 0) == len(version)
+        if is_replaced:
+            with open(path + ".new", "wb") as new:
+                new.write(version)
+            os.replace(path + ".new", path)
+        else:
+            assert os.pwrite(file, version, 0) == len(version)
         spent = time.monotonic() - begin
         time.sleep(random.choice([0, 0, 0.001, 0.003, 0.03]) * max(1, 10 * (spent - 5)))
 """
@@ -36,11 +42,12 @@ told = not_on_windows("Windows only tells that a file has changed when the other
 
 @contextlib.contextmanager
 def being_overwritten(path, versions):
-    command = [sys.executable, "-I", "-c", WRITER, str(path), *map(str, versions)]
+    command = [sys.executable, "-I", "-c", WRITER, str(path), str(IS_REPLACED), *map(str, versions)]
     with subprocess.Popen(command, stdout=subprocess.PIPE) as writer:
         try:
             assert writer.stdout.readline().strip() == b"go"
             yield
+            assert writer.poll() is None
         finally:
             writer.kill()
 
@@ -88,15 +95,15 @@ def test_long_writes(versions, tmp_path, what, name, stays_open):
     path = tmp_path / "file.h5"
     path.write_bytes(versions[0].read_bytes())
     open_one = h5.File(path) if stays_open else None
-    answers = set()
+    answers, right = set(), {(1.0,)} if IS_REPLACED and stays_open else {(1.0,), (2.0,)}
     with being_overwritten(path, versions):
         begin = time.monotonic()
-        while (spent := time.monotonic() - begin) < 1 or (len(answers) < 2 and spent < 40):
+        while (spent := time.monotonic() - begin) < 1 or (answers != right and spent < 40):
             found = answer_of(lambda: READS[what](open_one or h5.File(path), name))
             if found is None:
                 continue
             answers.add(tuple(torch.cat([one.flatten() for one in found]).unique().tolist()))
-    assert answers == {(1.0,), (2.0,)}
+    assert answers == right
 
 
 def change(path, copy, libver):
@@ -164,16 +171,18 @@ def test_other_structures(tmp_path, libver, stays_open):
     path = tmp_path / "file.h5"
     shutil.copy(versions[0], path)
     open_one = h5.File(path) if stays_open else None
-    seen = {what: set() for what in LOOKS}
+    seen, all_there_are = {what: set() for what in LOOKS}, {0} if IS_REPLACED and stays_open else {0, 1}
     with being_overwritten(path, versions):
         begin = time.monotonic()
-        while (spent := time.monotonic() - begin) < 2 or (min(map(len, seen.values())) < 2 and spent < 60):
+        while (spent := time.monotonic() - begin) < 2 or (
+            min(map(len, seen.values())) < len(all_there_are) and spent < 60
+        ):
             for what, look in LOOKS.items():
                 answer = answer_of(lambda look=look: plain(look(open_one or h5.File(path))))
                 if answer is not None:
                     assert answer in right[what], what
                     seen[what].add(right[what].index(answer))
-    assert all(found == {0, 1} for found in seen.values())
+    assert all(found == all_there_are for found in seen.values())
 
 
 def matrix_of(group, dice):

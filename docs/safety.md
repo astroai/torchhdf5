@@ -37,7 +37,7 @@ file: the names in a group, the attributes, the numbers and texts of a dataset, 
 `load`, `load_anndata`, `load_frame`, `load_matlab` and `load_keras` bring. For that, torchhdf5 looks at the times of
 the file after each call. If somebody has written to it meanwhile, it reads everything again, until nobody writes, or
 until the same comes out for a while. If a program writes over the file without any pause, there is an error after two
-seconds.
+seconds. [Windows](#windows) and [macOS](#macos) do not always tell that somebody writes.
 
 A program can write to a file in the order in which others can read it at the same time (SWMR): h5py after
 `file.swmr_mode = True`, and torchhdf5 after `file.share()`. Then nobody has to wait for a moment without a write, also if
@@ -76,8 +76,10 @@ handler for it in front of the one that is there, and hands on everything that h
 - If a program writes over a file and keeps it open, Windows only tells others when it closes the file. Until then,
   torchhdf5 cannot notice it, and what it returns can be old, or a mix of both versions. With `while_written=True`, each
   call reads everything until the same comes twice in a row. That is right, but slower.
-- While a program with the HDF5 library changes a file, nobody else can read it, unless it lets others read (SWMR). That
-  is an error, and never wrong numbers.
+- While a program with the HDF5 library changes a file, nobody else can read it, also not with `locking=False`, unless it
+  lets others read (SWMR). While such a program reads a file, nobody can write to it, also not a program that lets others
+  read. So whoever follows a file with h5py opens it with `h5py.File(path, swmr=True, locking=False)` there. All of that
+  gives errors, and never wrong numbers. torchhdf5 does not stop anybody like this.
 - A file from somebody else can lead to another computer, and whoever only looks for that file tells the other computer
   who the user is. So torchhdf5 does not even look, unless it was opened with `other_files="anywhere"`.
 - Long arrays are read, and not copied from where the system shows the file. Nobody has measured the speed yet.
@@ -85,7 +87,8 @@ handler for it in front of the one that is there, and hands on everything that h
 ## macOS
 
 If a program writes over old bytes of a file at the very moment when others read them, macOS can give out some old and
-some new ones, and the times of the file do not always tell. Linux does not do that. So replace a file with a new one, as
+some new ones, and the times of the file only tell when the write is complete. Then what torchhdf5 returns can be a mix of
+both, or an error that the file is damaged. Linux does not do that. So replace a file with a new one, as
 `h5.save` and `h5.Writer` do, and everybody gets one version of it on every system.
 
 ## Programs that stop

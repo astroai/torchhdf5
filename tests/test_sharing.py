@@ -18,6 +18,9 @@ import torchhdf5.h5py as ours_h5py
 
 MODULES = {"h5py": h5py, "ours": ours_h5py}
 IS_WINE = sys.platform == "win32" and hasattr(ctypes.windll.ntdll, "wine_get_version")
+# On Windows, the HDF5 library locks the bytes themselves: nobody can write to a file that it reads, and nobody can read one
+# that it changes. Wine locks them too, but does not stop anybody.
+IS_STRICT = sys.platform == "win32" and not IS_WINE
 
 # Another program, which does what each line of its input says.
 OTHER = """
@@ -100,6 +103,14 @@ FINE = {
 }
 MARKED = {"r+": set(), "r+, no lock": {"w"}}
 TEXTS = "unable to lock file", "already open for write", "not already open for SWMR"
+if IS_STRICT:
+    TEXTS += "error message = 'Permission denied'", "locked a portion of the file"
+
+
+def follow(module, path):
+    """Opens a file to which another program writes, and lets it go on."""
+    options = {"locking": False} if IS_STRICT and module is h5py else {}
+    return module.File(path, "r", swmr=True, **options)
 
 
 @pytest.mark.parametrize("module", MODULES)
@@ -117,7 +128,11 @@ def test_who_can_open_a_file(tmp_path, other, module, version, first):
             assert any(text in str(error) for text in TEXTS)
         assert other("close") == "done"
     has_mark = version == "latest" and other.module == "h5py" and first in MARKED
-    assert found == (MARKED if has_mark else FINE)[first]
+    fine = (MARKED if has_mark else FINE)[first]
+    if IS_STRICT and other.module == "h5py" and first in ("r", "r+"):
+        # h5py writes to a file as soon as it is open to change it, and ours when there is a change.
+        fine = {way for way in fine if first == "r" and (module, way) != ("h5py", "r+, no lock")}
+    assert found == fine
 
 
 def rows_of(count):
@@ -157,7 +172,7 @@ def test_a_file_that_grows_while_others_read_it(tmp_path, writer, reader):
     command = [sys.executable, "-c", GROWS, writer, str(path)]
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as process:
         assert process.stdout.readline() == "go\n"
-        with MODULES[reader].File(path, "r", swmr=True) as file:
+        with follow(MODULES[reader], path) as file:
             plain, packed = file["plain"], file["packed"]
             while process.poll() is None:
                 for dataset, width in (plain, 1), (packed, 7):
@@ -209,7 +224,7 @@ def test_nobody_waits_for_new_rows(tmp_path):
     with subprocess.Popen([sys.executable, "-c", BUSY, "h5py", str(path)], stdout=subprocess.PIPE) as process:
         try:
             assert process.stdout.readline().strip() == b"go"
-            datasets = {name: module.File(path, swmr=True)["rows"] for name, module in MODULES.items()}
+            datasets = {name: follow(module, path)["rows"] for name, module in MODULES.items()}
             # In turns, so that both have the same computer. Each has seen three new lengths at least.
             begin, seen = time.monotonic(), {name: set() for name in MODULES}
             while (spent := time.monotonic() - begin) < 2 or (min(map(len, seen.values())) < 3 and spent < 60):
@@ -296,7 +311,7 @@ def test_readers_that_stay(tmp_path, reader, most):
             rows.resize((count, 2))
             rows[...] = rows_of(count) + count
             file.flush()
-            datasets.append(MODULES[reader].File(path, "r", swmr=True)["rows"])
+            datasets.append(follow(MODULES[reader], path)["rows"])
             for dataset in datasets:
                 dataset.refresh()
                 assert np.array_equal(dataset[...], rows_of(count) + count)
@@ -351,12 +366,20 @@ def test_a_program_that_was_killed_leaves_its_mark(tmp_path):
 def test_a_file_that_another_program_changes(tmp_path, other):
     path = make(tmp_path / "file.h5")
     assert other("open", str(path), {"mode": "r+"}) == "done"
-    with pytest.raises(BlockingIOError, match="while_written=True"):
+    is_shut = IS_STRICT and other.module == "h5py"
+    with pytest.raises(BlockingIOError, match="Windows lets nobody read it" if is_shut else "while_written=True"):
         h5.File(path)
     with pytest.raises(BlockingIOError):
         h5.load(path)
     with pytest.raises(BlockingIOError):
         h5.File(path, "r+")
+    if is_shut:
+        for options in ({"while_written": True}, {"locking": False}):
+            with pytest.raises(PermissionError):
+                h5.File(path, **options)
+        assert other("write", 7) == "done" == other("close")
+        assert h5.File(path)["x"][...].tolist() == [7, 7, 7]
+        return
     follower = h5.File(path, while_written=True)["x"]
     for options in ({"while_written": True}, {"locking": False}):
         assert h5.File(path, **options)["x"][...].tolist() == [0, 1, 2]
@@ -371,12 +394,32 @@ def test_the_environment_can_turn_locks_off(tmp_path, other, monkeypatch):
     assert other("open", str(path), {"mode": "r+"}) == "done"
     for value, is_open in {"FALSE": True, "0": True, "TRUE": False, "1": False}.items():
         monkeypatch.setenv("HDF5_USE_FILE_LOCKING", value)
-        if is_open:
+        if is_open and not (IS_STRICT and other.module == "h5py"):
             assert h5.File(path)["x"][...].tolist() == [0, 1, 2]
         else:
-            with pytest.raises(BlockingIOError):
+            with pytest.raises(PermissionError if is_open else BlockingIOError):
                 h5.File(path)
     assert other("close") == "done"
+
+
+@pytest.mark.skipif(not IS_STRICT, reason="other systems let everybody write to what somebody has locked")
+def test_windows_stops_who_writes_while_h5py_reads(tmp_path):
+    """Nothing is lost by that: the writer goes on where it was as soon as nobody has the lock."""
+    path = tmp_path / "file.h5"
+    with ours_h5py.File(path, "w", libver="latest") as file:
+        rows = file.create_dataset("rows", data=np.arange(3))
+        file.swmr_mode = True
+        with h5py.File(path, "r", swmr=True) as reader:
+            with pytest.raises(OSError, match="os error 33"):
+                rows[...] = 5
+                file.flush()
+            assert reader["rows"][...].tolist() == [0, 1, 2]
+        rows[...] = 7
+        file.flush()
+        with follow(h5py, path) as reader:
+            assert reader["rows"][...].tolist() == [7, 7, 7]
+    with h5py.File(path) as file:
+        assert file["rows"][...].tolist() == [7, 7, 7]
 
 
 def test_who_reads_does_not_stop_who_writes(tmp_path, other):
