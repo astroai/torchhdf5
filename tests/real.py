@@ -88,6 +88,13 @@ FILES = [
         "fc880f4ff23c1c4d08d3fde0b4bf2b36c9bd3cacec179e58ca23e50865dde452",
         "robots: many episodes with pictures",
     ),
+    (
+        "voyager.h5",
+        "http://blpd0.ssl.berkeley.edu/Voyager_data/Voyager1.single_coarse.fine_res.h5",
+        50549227,
+        "c9a9a54f4140e3754ffb2455fae4eeb2eb70c8207123116ee953e4fce15c36ac",
+        "radio waves of Voyager 1, from Breakthrough Listen: bitshuffle with lz4",
+    ),
 ]
 # Packed ones, which only some tests know.
 PACKED = [
@@ -108,22 +115,39 @@ def paths(files=FILES):
 
 
 def fetch(folder):
-    folder = Path(folder)
+    """Downloads what is not there yet. The answer is how many files it could not get."""
+    folder, failed = Path(folder), 0
     folder.mkdir(parents=True, exist_ok=True)
     for name, address, size, checksum, _ in FILES + PACKED:
         path = folder / name
         if path.is_file() and path.stat().st_size == size:
             continue
         print(f"{name}: {size / 1e6:.0f} MB", flush=True)
-        part, seen = path.with_suffix(".part"), hashlib.sha256()
-        with urllib.request.urlopen(address, timeout=60) as source, part.open("wb") as out:
+        try:
+            fetch_one(path, address, checksum)
+        except OSError as error:
+            print(f"{name}: not there, {error}", file=sys.stderr, flush=True)
+            failed += 1
+    return failed
+
+
+def fetch_one(path, address, checksum):
+    # Some servers turn away the name that Python gives itself.
+    request = urllib.request.Request(address, headers={"User-Agent": "tests/1.0"})
+    part, seen = path.with_suffix(".part"), hashlib.sha256()
+    try:
+        with urllib.request.urlopen(request, timeout=60) as source, part.open("wb") as out:
             while block := source.read(1 << 20):
                 seen.update(block)
                 out.write(block)
         if seen.hexdigest() != checksum:
-            raise OSError(f"{name}: the file at {address} is not the one that was tested")
+            raise OSError(f"the file at {address} is not the one that was tested")
         part.replace(path)
+    finally:
+        part.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
-    fetch(sys.argv[1])
+    if len(sys.argv) != 2 or sys.argv[1].startswith("-"):
+        sys.exit(__doc__)
+    sys.exit(min(fetch(sys.argv[1]), 1))

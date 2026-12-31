@@ -67,7 +67,7 @@ them. On Windows it has only run in an emulator so far, and [some things are dif
 All versions of the format up to HDF5 2, old and new groups, all kinds of chunk indexes, soft, hard and external links,
 virtual datasets, and data in other files. The filters are gzip, shuffle, fletcher32, szip, nbit, scaleoffset, lzf, lz4,
 zstd, bzip2, bitshuffle, blosc and blosc2, and those of some fields: ZFP (simulations), FCIDECOMP or JPEG-LS (weather
-satellites) and VBZ (signals of nanopores). It writes gzip, zstd, lz4, lzf, szip, bzip2, bitshuffle, blosc and scaleoffset.
+satellites), VBZ (signals of nanopores) and what BitGroom, Granular BitRound and BitRound (climate) leave. It writes gzip, zstd, lz4, lzf, szip, bzip2, bitshuffle, blosc and scaleoffset.
 Others can be [functions in Python, or plugins](docs/writing.md#other-filters) for the HDF5 library, such as SZ and SPERR.
 
 It also reads files in several parts and those with an image of the metadata cache. It does not read floats of more than 64

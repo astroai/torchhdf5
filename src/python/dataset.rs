@@ -682,7 +682,10 @@ impl PyDataset {
 
     fn codec(&self) -> Option<Filter> {
         let about = self.now().about;
-        about.pipeline.0.iter().find(|filter| !matches!(&filter.title()[..], "shuffle" | "fletcher32")).cloned()
+        let is_codec = |filter: &&Filter| {
+            !Filter::is_rounding(filter.id) && !matches!(&filter.title()[..], "shuffle" | "fletcher32")
+        };
+        about.pipeline.0.iter().find(is_codec).cloned()
     }
 
     fn has_filter(&self, name: &str) -> bool {

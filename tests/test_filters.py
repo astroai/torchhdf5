@@ -139,6 +139,47 @@ def test_szip(tmp_path, seed):
             np.testing.assert_array_equal(file[key][()], array)
 
 
+@pytest.mark.parametrize("number", [32022, 32023, 32032])
+@pytest.mark.parametrize("before", [(), ("shuffle",), ("fletcher32",)])
+def test_rounded_numbers(tmp_path, number, before):
+    """Filters that round numbers leave nothing to undo. The HDF5 library does not know them here, so a test packs chunks."""
+    array = np.round(np.random.default_rng(1).normal(size=(6, 500)).astype("<f4") * 64) / 64
+    path = tmp_path / "x.h5"
+    with h5py.File(path, "w") as file:
+        for name in "packed", "plain":
+            plist = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+            plist.set_chunk((2, 500))
+            plist.set_filter(number, h5py.h5z.FLAG_OPTIONAL, (3, 4, 0, 0, 0))
+            if name == "packed":
+                if "shuffle" in before:
+                    plist.set_shuffle()
+                plist.set_deflate(5)
+                if "fletcher32" in before:
+                    plist.set_fletcher32()
+            space = h5py.h5s.create_simple(array.shape)
+            dataset = h5py.Dataset(h5py.h5d.create(file.id, name.encode(), h5py.h5t.IEEE_F32LE, space, plist))
+            with h5py.File(tmp_path / "other.h5", "w") as other:
+                options = {name: True for name in before} | {"compression": 5} if name == "packed" else {}
+                twin = other.create_dataset(name, data=array, chunks=(2, 500), **options)
+                for i in range(0, 6, 2):
+                    mask, chunk = twin.id.read_direct_chunk((i, 0))
+                    assert mask == 0
+                    dataset.id.write_direct_chunk((i, 0), chunk)
+    with torchhdf5.File(path) as file:
+        for name in "packed", "plain":
+            assert file[name][()].numpy().tobytes() == array.tobytes()
+            assert file[name][3, 7:90].numpy().tobytes() == array[3, 7:90].tobytes()
+        assert file["packed"].compression == "gzip" and file["plain"].compression is None
+    # Nothing rounds what is new, and the chunk says so.
+    with torchhdf5.File(path, "r+") as file:
+        file["packed"][2, 7] = np.pi
+    array[2, 7] = np.pi
+    with torchhdf5.File(path) as file, h5py.File(path) as theirs:
+        assert file["packed"][()].numpy().tobytes() == array.tobytes()
+        chunks = theirs["packed"].id
+        assert [chunks.get_chunk_info(i).filter_mask for i in range(3)] == [0, 1, 0]
+
+
 def test_wrong_options_of_szip(tmp_path):
     with torchhdf5.File(tmp_path / "x.h5", "w") as file, ours_h5py.File(tmp_path / "y.h5", "w") as like:
         for options in ("nn", 0), ("nn", 7), ("ec", 34), ("no", 8), ("nn", 8, 1), 5, "nn":
