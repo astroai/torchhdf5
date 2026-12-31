@@ -56,12 +56,13 @@ impl Rooms {
         }
         let rest = std::mem::take(&mut self.small);
         self.free(rest);
-        // There can be a border of both kinds in it.
-        let len = self.next.max(bytes.next_multiple_of(PAGE) + 2 * PAGE);
+        // There can be a border in it, or one of both kinds.
+        let more = if self.part.is_some() { 2 * PAGE } else { PAGE };
+        let len = self.next.max(bytes.next_multiple_of(PAGE) + more);
         self.next = (2 * self.next).min(SMALL.1);
         let start = self.take_end(len, 8);
         self.small = start..start + len;
-        let start = self.fit(&self.small, bytes, unit).expect("a new piece has two pages more than it needs");
+        let start = self.fit(&self.small, bytes, unit).expect("a new piece has room for the borders");
         self.cut(start, bytes);
         start
     }

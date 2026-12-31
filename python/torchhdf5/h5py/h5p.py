@@ -315,7 +315,8 @@ class PropDCID(PropOCID):
         self.set_filter(h5z.FILTER_FLETCHER32)
 
     def set_szip(self, options, pixels_per_block):
-        self.set_filter(h5z.FILTER_SZIP, h5z.FLAG_OPTIONAL, (options, pixels_per_block))
+        # The library adds what it always wants, and leaves out what only a chip would do.
+        self.set_filter(h5z.FILTER_SZIP, h5z.FLAG_OPTIONAL, (options & ~2 | 129, pixels_per_block))
 
     def set_scaleoffset(self, scale_type, scale_factor):
         self.set_filter(h5z.FILTER_SCALEOFFSET, h5z.FLAG_OPTIONAL, (scale_type, scale_factor))

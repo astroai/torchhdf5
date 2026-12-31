@@ -120,8 +120,8 @@ fn codec_with_name(name: &str, level: Option<i32>) -> PyResult<Codec> {
             (None, Some(id)) => Codec::Other(id, level.map(|level| level as u32).into_iter().collect()),
             (None, None) => {
                 return Err(PyValueError::new_err(format!(
-                    "there is no compression {name:?} for new files. There are gzip, zstd, lz4, lzf, bzip2, bitshuffle, \
-                     bitshuffle-zstd, blosc, blosc-zstd, blosc-zlib, blosc-snappy and those of `register_filter`"
+                    "there is no compression {name:?} for new files. There are gzip, zstd, lz4, lzf, szip, bzip2, \
+                     bitshuffle, bitshuffle-zstd, blosc, blosc-zstd, blosc-zlib, blosc-snappy and those of `register_filter`"
                 )));
             }
         },
@@ -222,6 +222,22 @@ impl How<'_> {
     }
 }
 
+/// What h5py wants to hear for szip: "nn" for differences or "ec" for the numbers themselves, and how many of them a block
+/// has. The numbers of the filter are fine too.
+fn options_of_szip(options: &Bound<'_, PyAny>) -> PyResult<Vec<u32>> {
+    let Ok((way, block)) = options.extract::<(String, u32)>() else {
+        return list_of(options).map_err(|_| {
+            PyValueError::new_err("the options of szip are (\"nn\" or \"ec\", an even count of numbers up to 32)")
+        });
+    };
+    let way = match &way[..] {
+        "ec" => 4,
+        "nn" => 32,
+        _ => return Err(PyValueError::new_err(format!("szip has the ways \"nn\" and \"ec\", and not {way:?}"))),
+    };
+    Ok(vec![way, block])
+}
+
 /// How somebody wants chunks to be packed: with the name of a compression, a level of gzip, True, the number of a filter, or
 /// what the package hdf5plugin has for it. `more` is a level, or the options of the filter.
 pub fn codec(name: Option<&Bound<'_, PyAny>>, more: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Codec>> {
@@ -241,6 +257,10 @@ pub fn codec(name: Option<&Bound<'_, PyAny>>, more: Option<&Bound<'_, PyAny>>) -
         Some((more, Err(_))) => more.try_iter()?.next().map(|first| whole(&first?)).transpose(),
     };
     if let Ok(name) = name.extract::<String>() {
+        if name == "szip" {
+            let options = more.map_or(Ok(vec![]), options_of_szip)?;
+            return Ok(Some(Codec::Other(id::SZIP, options)));
+        }
         return codec_with_name(&name, level(more)?).map(Some);
     }
     if let Ok(is_wanted) = name.cast::<PyBool>() {

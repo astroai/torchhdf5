@@ -101,7 +101,7 @@ impl Filter {
 
     /// Whether torchhdf5 itself can apply it.
     pub fn is_written(id: u16) -> bool {
-        [id::DEFLATE, id::SHUFFLE, id::FLETCHER32, id::SCALEOFFSET, id::BZIP2].contains(&id)
+        [id::DEFLATE, id::SHUFFLE, id::FLETCHER32, id::SZIP, id::SCALEOFFSET, id::BZIP2].contains(&id)
             || [id::LZF, id::BLOSC, id::LZ4, id::BITSHUFFLE, id::ZSTD].contains(&id)
     }
 

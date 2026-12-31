@@ -2,7 +2,7 @@
 
 use bolide_codecs::{Blosc, BloscCodec, Sort};
 
-use super::{Filter, id, own};
+use super::{Filter, id, own, szip};
 use crate::datatype::{Class, Datatype};
 use crate::error::{Result, argument, unsupported};
 
@@ -25,6 +25,7 @@ impl Filter {
             id::ZSTD => name = ZSTD.into(),
             id::SHUFFLE => options = vec![size],
             id::FLETCHER32 => options.clear(),
+            id::SZIP => options = szip::options(&options, &datatype, chunk)?,
             id::BZIP2 => {
                 name = "bzip2".into();
                 if options.first().is_some_and(|level| !(1..=9).contains(level)) {
@@ -63,8 +64,8 @@ impl Filter {
                 }
                 None => {
                     return unsupported(format!(
-                        "torchhdf5 cannot write with filter {id}. It has gzip, lzf, lz4, zstd, bzip2, blosc and bitshuffle, \
-                         and `register_filter` teaches it others"
+                        "torchhdf5 cannot write with filter {id}. It has gzip, lzf, lz4, zstd, szip, bzip2, blosc and \
+                         bitshuffle, and `register_filter` teaches it others"
                     ));
                 }
             },

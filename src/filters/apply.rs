@@ -2,7 +2,7 @@
 
 use bolide_codecs::{Buffer, Encoder, fletcher32, shuffle};
 
-use super::{Filter, Pipeline, blocks, id, options, own};
+use super::{Filter, Pipeline, blocks, id, options, own, szip};
 use crate::error::Result;
 
 /// Up to this level of gzip, numbers have a quick way of their own. Higher ones are for those who have the time.
@@ -83,6 +83,7 @@ impl Pipeline {
                     let level = filter.params.first().map_or(9, |&level| level);
                     Some(encoder.bzip2(level, input, back)?)
                 }
+                id::SZIP => Some(szip::apply(filter, input, back, &mut sorting[0])?),
                 id::FLETCHER32 => {
                     let sum = fletcher32(input).to_le_bytes();
                     let bytes = back.sized(len + 4)?;

@@ -7,8 +7,7 @@ import numpy as np
 
 from . import h5d, h5f, h5p, h5z
 
-# torchhdf5 reads what is packed with szip, but it does not write it.
-encode = ("gzip", "lzf", "shuffle", "fletcher32", "scaleoffset")
+encode = ("gzip", "szip", "lzf", "shuffle", "fletcher32", "scaleoffset")
 decode = ("gzip", "szip", "lzf", "shuffle", "fletcher32", "scaleoffset")
 DEFAULT_GZIP, DEFAULT_SZIP = 4, ("nn", 8)
 CHUNK_BASE, CHUNK_MIN, CHUNK_MAX = 16 * 1024, 8 * 1024, 1024 * 1024

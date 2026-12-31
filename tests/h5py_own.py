@@ -108,8 +108,7 @@ REASONS = {
         test_file2.py::TestFileObj::test_exception_writeonly
         test_file2.py::TestFileObj::test_method_vanish
     """,
-    "new datasets with szip, or with a filter that nobody knows": """
-        test_filters.py::TestFilters::test_wr_szip_fletcher32_64bit
+    "new datasets with a filter that nobody knows": """
         test_dataset.py::test_allow_unknown_filter
     """,
     "copies with everything to which references lead": """

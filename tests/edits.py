@@ -36,6 +36,8 @@ OPTIONS = [
     {"fletcher32": True},
     {"chunks": True, "fletcher32": True, "compression": "gzip", "compression_opts": 1},
 ]
+if "szip" in h5py.filters.encode:
+    OPTIONS += [{"compression": "szip"}, {"compression": "szip", "compression_opts": ("ec", 4), "fletcher32": True}]
 TABLE = np.dtype([("time", "f8"), ("place", "f4", (3,)), ("count", "i4")])
 LETTERS = "abcdefghijklmnopqrstuvwxyz"
 
@@ -252,6 +254,11 @@ class Edits:
         if shape and options and dice.random() < 0.6:
             ends = [2 * length if end is None else length for length, end in zip(shape, most)]
             options["chunks"] = tuple(dice.randrange(1, min(end, 30) + 1) for end in ends)
+        is_small = np.prod(options.get("chunks", 1)) < 8
+        if options.get("compression") == "szip" and (is_small or dtype not in ("i2", "i8", ">i4")):
+            # It needs enough numbers for a block. And if some chunks do not get smaller, the HDF5 library can write a wrong
+            # file later: it packs them after a change, and does not say so.
+            options = {**options, "compression": "gzip", "compression_opts": None}
         if dtype is not TABLE and dice.random() < 0.3:
             options["fillvalue"] = 1 if dtype == "?" else dice.randrange(1, 99)
         if dice.random() < 0.4:

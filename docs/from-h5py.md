@@ -113,7 +113,7 @@ Each process needs its own call, also one that a `DataLoader` starts with "spawn
 In both:
 
 - Parallel HDF5 with MPI. Files with their numbers in a file of their own (`driver="split"`) can only be read.
-- New datasets with szip, and new numbers of forms that no processor has, such as floats of 24 bits.
+- New numbers of forms that no processor has, such as floats of 24 bits.
 - Selections of single points in virtual datasets, and files with an image of the metadata cache.
 - SZ, SZ3, SPERR and HTJ2K need the package hdf5plugin, see [Other filters](writing.md#other-filters).
 

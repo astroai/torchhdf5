@@ -66,7 +66,8 @@ impl Kind {
                 let mut names = 8 + 16 * seen.len();
                 let mut parts = vec![];
                 for i in 0..seen.len() {
-                    let name = body.get(names..).and_then(|rest| rest.split(|&byte| byte == 0).next());
+                    let rest = body.get(names..).unwrap_or(&[]);
+                    let name = rest.iter().position(|&byte| byte == 0).map(|end| &rest[..end]);
                     let Some(name) = name.and_then(|name| std::str::from_utf8(name).ok()) else {
                         return damaged("a part of the file has no name");
                     };
@@ -488,8 +489,8 @@ mod tests {
         body.extend(b"%s-m.h5\0%s-numbers.h5\0\0\0");
         let parts = vec![(0, "%s-m.h5".to_string()), (i64::MAX as u64, "%s-numbers.h5".to_string())];
         assert_eq!(Kind::parse(b"NCSAmult", &body).unwrap(), Kind::Split(parts));
-        for len in 0..body.len() - 4 {
-            assert!(Kind::parse(b"NCSAmult", &body[..len]).is_err() || len > 40 + 8, "{len}");
+        for len in 0..body.len() - 3 {
+            assert!(Kind::parse(b"NCSAmult", &body[..len]).is_err(), "{len}");
         }
         body[0] = 7;
         assert!(Kind::parse(b"NCSAmult", &body).is_err());

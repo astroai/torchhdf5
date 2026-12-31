@@ -39,8 +39,10 @@ Without them, a dataset is in one piece, which is the quickest to read and to wr
 - `compression` is `"gzip"`, `"zstd"`, `"lz4"` or `"lzf"`, with a `level` for the first two. Every program with the HDF5
   library reads gzip, h5py also reads lzf, and the others need a plugin there, such as those of the package hdf5plugin.
   Chunks are packed on all processors.
-- `"bitshuffle"`, `"bitshuffle-zstd"`, `"blosc"`, `"blosc-zstd"`, `"blosc-zlib"`, `"blosc-snappy"` and `"bzip2"` are there
-  for programs that want them. Others are [below](#other-filters).
+- `"bitshuffle"`, `"bitshuffle-zstd"`, `"blosc"`, `"blosc-zstd"`, `"blosc-zlib"`, `"blosc-snappy"`, `"bzip2"` and `"szip"`
+  are there for programs that want them. Others are [below](#other-filters).
+- Files of NASA often have szip. It takes `compression_opts=("nn", 8)` as in h5py, or `("ec", 8)` for numbers that are not
+  close to the ones before them.
 - For numbers, the levels 1 to 4 of gzip are the same: about as small as level 4 of zlib, and much quicker.
 - `chunks` is a shape, a number of rows, or True. Without it, compressed data has chunks of about 256 KB. Chunks of one
   batch are best for training, and those of the shape of a crop for crops.

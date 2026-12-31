@@ -15,6 +15,7 @@ from .h5s import UNLIMITED
 TUNING = {"rdcc_nbytes", "rdcc_nslots", "rdcc_w0", "allow_unknown_filter", "dapl", "lcpl"}
 # Where to look first for other files.
 FOLDERS = {"efile_prefix", "virtual_prefix"}
+SZIP = "SZIP options must be a 2-tuple ('ec'|'nn', even integer 0-32)"
 TUNING |= FOLDERS
 
 
@@ -189,7 +190,12 @@ def _codec(options):
         if more is not None:
             raise ValueError("LZF compression filter accepts no options")
     elif codec == "szip":
-        raise NotImplementedError("szip is read here, and not written. gzip and zstd make smaller files")
+        try:
+            way, block = more = ("nn", 8) if more is None else tuple(more)
+        except TypeError:
+            raise TypeError(SZIP) from None
+        if way not in ("ec", "nn") or not 0 < block <= 32 or block % 2:
+            raise ValueError(SZIP)
     elif isinstance(codec, str):
         raise ValueError(f'Compression filter "{codec}" is unavailable')
     elif codec < 0:
