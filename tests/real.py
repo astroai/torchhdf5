@@ -265,6 +265,27 @@ FILES = [
         "542f3d986fe5a3cfe7aca9d814a9b1fc64487fbc98662b14983a5c6e474c5c7f",
         "how atoms move: openPMD with 1,001 groups",
     ),
+    (
+        "EagleDistributed.hdf5",
+        "https://virgodb.cosma.dur.ac.uk/swift-webstorage/IOExamples/ssio_ci_05_2026/EagleDistributed.hdf5",
+        775883,
+        "56f1bde28675ec792efad3e24d23aeed75b2c0f2fe513c28e12b77f736070c3a",
+        "galaxies of the SWIFT code: 160 virtual datasets of the next two files",
+    ),
+    (
+        "eagle_0025.0.hdf5",
+        "https://virgodb.cosma.dur.ac.uk/swift-webstorage/IOExamples/ssio_ci_05_2026/eagle_0025.0.hdf5",
+        43131378,
+        "e9a12cd53993ff995808be4c3dd781978785494a3b1f600c2b0f941faf9f37b5",
+        "the first part of these galaxies",
+    ),
+    (
+        "eagle_0025.1.hdf5",
+        "https://virgodb.cosma.dur.ac.uk/swift-webstorage/IOExamples/ssio_ci_05_2026/eagle_0025.1.hdf5",
+        110692966,
+        "f2887159d30e136a86841b0a8f04f641fe9f6780588d5e8c623bdac6142383cf",
+        "the second part of these galaxies",
+    ),
 ]
 # Packed ones, which only some tests know.
 PACKED = [
@@ -295,6 +316,48 @@ PACKED = [
         76307854,
         "61caceaa2e41bdc3a28068cf722af64b57d50315da8001e20d38d206d5979bc1",
         "those of pyfive",
+    ),
+    (
+        "yt-ActiveParticleCosmology.tar.gz",
+        "https://yt-project.org/data/ActiveParticleCosmology.tar.gz",
+        75607307,
+        "6a52b6539db12f29c4e4209705ffa823bb8027f65bf9431cf068d3ffdb28f55e",
+        "the first galaxies of the Enzo code: 5,000 datasets, links to other files",
+    ),
+    (
+        "yt-EAGLE_6.tar.gz",
+        "https://yt-project.org/data/EAGLE_6.tar.gz",
+        70526976,
+        "234309547fdce3f68e0399bc6f565364ec3bdd1887ce4e414071e55654157652",
+        "galaxies of the EAGLE project: shuffle, gzip and checksums",
+    ),
+    (
+        "yt-athenapk_cluster.tar.gz",
+        "https://yt-project.org/data/athenapk_cluster.tar.gz",
+        1418463,
+        "95f641b31cca00a39fa728be367861db9abc75ec3e3adcd9103325f675d3e9c1",
+        "a cluster of galaxies of the AthenaPK code",
+    ),
+    (
+        "yt-c5.tar.gz",
+        "https://yt-project.org/data/c5.tar.gz",
+        4620702,
+        "db007304b128472d2439c946a8169f5cc00e0701bbcda18012e1beb8cd30dba6",
+        "a reactor for the MOAB library: named types, enumerations and arrays",
+    ),
+    (
+        "yt-cm1_tornado_lofs.tar.gz",
+        "https://yt-project.org/data/cm1_tornado_lofs.tar.gz",
+        4534367,
+        "7a84f688b363b79d2ac7bf53d1a963f01d07926a0d268e4163ba87ea81699706",
+        "a tornado of the CM1 code: netCDF",
+    ),
+    (
+        "yt-GDFClumps.tar.gz",
+        "https://yt-project.org/data/GDFClumps.tar.gz",
+        95129,
+        "d9d81f934bdc8e1459bb04471fdcafcea2c2600d326e20a3d922b4c148f7783b",
+        "clouds of gas in the format of yt",
     ),
 ]
 

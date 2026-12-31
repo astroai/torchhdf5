@@ -745,7 +745,7 @@ def damaged_edits(seed, steps, folder):
             with h5.File(damaged, "r+", threads=1) as file:
                 for change in changes:
                     make(change, file)
-        except (AttributeError, OSError, ValueError, NotImplementedError):
+        except (AttributeError, MemoryError, OSError, ValueError, NotImplementedError):
             pass  # an AttributeError where a dataset has become a type
         if damaged.stat().st_size > len(whole) + (64 << 20):
             raise Different(f"seed {seed}: a damaged file became very long")

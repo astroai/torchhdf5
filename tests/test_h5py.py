@@ -58,6 +58,8 @@ KNOWN_ARCHIVES = {
         "wide_enum_leaf.h5": "another error for whole numbers of 16 bytes",
     },
     "pyfive": {"attr_datatypes.hdf5": "h5py does not turn around the bytes of numbers in lists"},
+    **dict.fromkeys(["yt-EAGLE", "yt-athenapk", "yt-c5", "yt-cm1", "yt-GDF"], {}),
+    "yt-ActiveParticle": {"DD0046.hierarchy.hdf5": "h5py looks for linked files in another folder"},
 }
 
 

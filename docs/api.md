@@ -51,8 +51,8 @@ has the file open. With `libver="latest"`, others can read a new file while it c
 `rdcc_nbytes`, change nothing here.
 
 A file can be in several parts of `memb_size` bytes. Then `source` has a place for their numbers, such as
-"data-%05d.h5". One whose numbers are in a file of their own (`driver="split"` in h5py) can be read, and `source` is the
-path of the part with the structures.
+"data-%05d.h5". With `driver="split"`, the numbers are in a file of their own: "data" is then in "data-m.h5" and "data-r.h5".
+`meta_ext` and `raw_ext` change these ends. To read both, the path of the first one is enough.
 
 - **`filename: str | None`**  
   The path, or None if the file is only in memory.

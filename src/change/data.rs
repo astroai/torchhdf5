@@ -12,7 +12,7 @@ use super::index::{Entry, Tree};
 use super::room::Use;
 use crate::columns::Item;
 use crate::dataset::About;
-use crate::error::{Result, argument, damaged, unsupported};
+use crate::error::{Error, Result, argument, damaged, has_room_for, unsupported};
 use crate::filters::{Desk, Packed, Pipeline, Room};
 use crate::index::{self, Cells, Every, Wanted};
 use crate::layout::{Chunks, Index, Layout};
@@ -355,6 +355,7 @@ impl Hand<'_> {
     fn chunked(&mut self, about: &About, chunks: &Chunks, tray: &mut Tray, elements: &Elements<'_>) -> Result<()> {
         let (store, shape) = (self.store, about.shape());
         let form = tray.form.clone();
+        check_room(elements.request, &form.chunk)?;
         let grid = Grid::new(elements.request, &form.chunk);
         let threads = self.threads();
         let at_once = (BATCH / form.bytes).max(threads).min(1 << 12);
@@ -445,7 +446,7 @@ impl Hand<'_> {
                     Some(place) => TABLE.with_borrow_mut(|table| form.load(store, &place, &mut table.room))?,
                 };
                 elements.put(&patch, &mut plain);
-                Ok::<_, crate::error::Error>((cell, plain))
+                Ok::<_, Error>((cell, plain))
             })?;
             for (cell, plain) in loaded {
                 self.state.waiting += plain.len();
@@ -945,6 +946,15 @@ fn spread(flat: &mut dyn Flat, patch: &Patch<'_>, elements: &Elements<'_>) -> Re
     flat.get(&mut band, at)?;
     elements.put(&Patch { from: 0, ..patch.clone() }, &mut band);
     flat.put(&band, at)
+}
+
+/// One number can go to all elements of a dataset, and a damaged file can say that these are more than any computer has.
+fn check_room(request: &Request, chunk: &[u64]) -> Result<()> {
+    let most =
+        request.axes.iter().zip(chunk).fold(0, |sum: u64, (axis, &chunk)| sum.saturating_add(axis.most_chunks(chunk)));
+    // The grid has the number of each chunk, and which elements go there.
+    let has_room = most < 1 << 20 || usize::try_from(most).is_ok_and(has_room_for::<[usize; 3]>);
+    if has_room { Ok(()) } else { Err(Error::Memory(format!("there is no room for a list of {most} chunks"))) }
 }
 
 /// A selection of an array that is in one piece.

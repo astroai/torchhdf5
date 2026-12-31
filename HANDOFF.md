@@ -6,9 +6,9 @@ how to work on it, and [docs/safety.md](docs/safety.md) what it promises.
 - **What it is.** HDF5 into tensors of PyTorch and JAX, and back, in Rust from the specification, without the HDF5 library
   and NumPy. It knows nothing about astronomy. It stands on [bolide](https://github.com/astroai/bolide) at `952abc6b`,
   which is in its `main`.
-- **State.** 2,276 tests for Python pass on Linux with the two sets of files below, and 52 for Rust. h5py's own tests and
-  those of eleven packages that use h5py run on it. GitHub runs all tests that need no other files on Linux with x86 and
-  ARM, on macOS and on Windows. It answers 6 times as fast as h5py. It is not on PyPI.
+- **State.** More than 2,500 tests for Python pass on Linux with the two sets of files below, and 53 for Rust. h5py's
+  own tests and those of eleven packages that use h5py run on it. GitHub runs all tests that need no other files on
+  Linux with x86 and ARM, on macOS and on Windows. It answers 6 times as fast as h5py. It is not on PyPI.
 - **What is new.** Files with a list of their free parts can be made and changed, and so can files in pages, also in turns
   with the HDF5 library (`tests/test_room.py`). `alignment_threshold`, `alignment_interval` and `meta_block_size` say where
   new things go. Files in several parts, as the drivers `family` and `split` of h5py write them, can be read, written and

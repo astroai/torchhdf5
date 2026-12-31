@@ -85,6 +85,8 @@ KNOWN_ARCHIVES = {
         "wide_enum_leaf.h5": "names of whole numbers of 16 bytes",
     },
     "pyfive": {"attr_datatypes.hdf5": "h5py does not turn around the bytes of numbers in lists"},
+    **dict.fromkeys(["yt-EAGLE", "yt-athenapk", "yt-c5", "yt-cm1", "yt-GDF"], {}),
+    "yt-ActiveParticle": {"DD0046.hierarchy.hdf5": "h5py looks for linked files in another folder"},
 }
 
 
@@ -94,7 +96,7 @@ def test_files_with_which_others_test(tmp_path, name):
     if packed(name) is None:
         pytest.skip("needs the archive, see tests/real.py")
     files = list(unpacked(name, tmp_path))
-    assert len(files) > 9
+    assert files
     assert {path.name for path in files if compare(path)} == set(KNOWN_ARCHIVES[name])
 
 

@@ -211,3 +211,19 @@ def test_two_datasets_with_the_same_chunk(tmp_path):
     assert file["a"][99] == 99
     with pytest.raises(OSError):
         file["b"][...]
+
+
+@pytest.mark.parametrize("options", [{}, {"compression": "gzip"}])
+def test_one_number_for_more_elements_than_there_can_be(tmp_path, options):
+    """HDF5 lets a dataset be that long, and so can a damaged file."""
+    path = tmp_path / "file.h5"
+    with h5py.File(path, "w") as file:
+        file.create_dataset("long", (2**56,), "i4", chunks=(3,), maxshape=(None,), **options)
+    size = path.stat().st_size
+    with h5.File(path, "r+") as file:
+        with pytest.raises(MemoryError, match="chunks"):
+            file["long"][:] = 3
+        file["long"][5] = 7
+    with h5py.File(path) as file:
+        assert file["long"][3:7].tolist() == [0, 0, 7, 0]
+    assert path.stat().st_size < size + 10_000
