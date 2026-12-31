@@ -562,8 +562,7 @@ impl Selection {
     /// A list of blocks, which older versions of the format have in place of what repeats.
     fn blocks(blocks: Vec<Block>) -> Result<Selection> {
         let axes = blocks[0].len();
-        let mut sides: Vec<Block> =
-            (0..axes).map(|axis| blocks.iter().map(|one| one[axis]).collect()).collect();
+        let mut sides: Vec<Block> = (0..axes).map(|axis| blocks.iter().map(|one| one[axis]).collect()).collect();
         let count = blocks.len() as u64;
         for side in &mut sides {
             side.sort_unstable();

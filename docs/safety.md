@@ -82,6 +82,12 @@ handler for it in front of the one that is there, and hands on everything that h
   who the user is. So torchhdf5 does not even look, unless it was opened with `other_files="anywhere"`.
 - Long arrays are read, and not copied from where the system shows the file. Nobody has measured the speed yet.
 
+## macOS
+
+If a program writes over old bytes of a file at the very moment when others read them, macOS can give out some old and
+some new ones, and the times of the file do not always tell. Linux does not do that. So replace a file with a new one, as
+`h5.save` and `h5.Writer` do, and everybody gets one version of it on every system.
+
 ## Programs that stop
 
 `h5.Writer` and `h5.save` give a file its name when all of it is written. `h5.File(path, "r+")` makes each change in one

@@ -423,7 +423,8 @@ mod tests {
         let slab = Slab { start: 3, stride: 5, count: Some(4), block: Some(2) };
         let slabs = vec![slab.clone(), Slab { count: None, ..slab }];
         let blocks = |far| Selection::Blocks(vec![vec![(0, 2), (1, 3)], vec![(far, 1), (0, 9)]]);
-        for source in [Selection::Nothing, Selection::All, Selection::Slabs(slabs.clone()), blocks(5), blocks(1 << 40)] {
+        for source in [Selection::Nothing, Selection::All, Selection::Slabs(slabs.clone()), blocks(5), blocks(1 << 40)]
+        {
             let one = Mapping { file: ".".into(), path: "/x".into(), source, here: Selection::Slabs(slabs.clone()) };
             let found = Mapping::parse(&pack(&[one.clone(), one.clone()]), Sizes { offset: 8, length: 8 }).unwrap();
             assert_eq!(format!("{found:?}"), format!("{:?}", [one.clone(), one]));

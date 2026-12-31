@@ -10,9 +10,10 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use bolide_base::direct::seems_cached;
+use bolide_base::lock::Once;
 use bolide_base::recent::{self, Recent};
 use bolide_base::slow::{Ranges, Soon};
 use bolide_base::{Source, pool, steady};
@@ -211,7 +212,7 @@ pub fn read(
         _ => None,
     };
     let shows_rows = shown::pays(threads, wants, &requests);
-    let job = Job { elements, wants, canvases, threads, shown, shows_whole: OnceLock::new(), shows_rows };
+    let job = Job { elements, wants, canvases, threads, shown, shows_whole: Once::new(), shows_rows };
     match &elements.storage {
         Storage::Nowhere => {
             for request in requests {
@@ -263,7 +264,7 @@ struct Job<'a> {
     /// The file, if it can be quicker to look at its pages than to have them copied.
     shown: Option<(&'a Arc<fs::File>, &'a Whole)>,
     /// Whether the system shows all of it already. Only who asks for a box with gaps wants to know.
-    shows_whole: OnceLock<bool>,
+    shows_whole: Once<bool>,
     /// Whether long rows are copied from there.
     shows_rows: bool,
 }

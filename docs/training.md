@@ -92,7 +92,8 @@ each batch is a part of them, so there is no wait for the GPU between two batche
 To make floats of pictures, read whole numbers and convert them on the GPU: `images[0:64].float()`. That takes a quarter
 of the way.
 
-For JAX, open the file with `library="jax"`, and bring batches to the device with `jax.device_put`.
+The same works for JAX with `h5.File(path, library="jax", device="gpu")`. With a sharding as `device`, each batch is
+spread over several GPUs.
 
 ## How to write files for training
 

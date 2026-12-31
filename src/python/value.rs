@@ -231,13 +231,7 @@ pub enum Value {
 impl Value {
     pub fn of(object: &Bound<'_, PyAny>) -> PyResult<Self> {
         if is_tensor(object) {
-            let py = object.py();
-            // Then it can hand over its memory, and these two methods would make new tensors of the same memory.
-            let is_true = |name| object.getattr_opt(name)?.map_or(Ok(false), |answer| answer.is_truthy());
-            if is_true(intern!(py, "is_cpu"))? && !is_true(intern!(py, "requires_grad"))? {
-                return Ok(Self::of_view(View::of(object)?));
-            }
-            return Ok(Self::of_view(View::of(&object.call_method0("detach")?.call_method0("cpu")?)?));
+            return Ok(Self::of_view(View::fetch(object)?));
         }
         if is_plain(object) {
             return Self::of_plain(object);
@@ -279,14 +273,7 @@ impl Value {
             let values = Self::of(&object.getattr("values")?)?.into();
             return Ok(Value::Lists { shape, offsets: offsets.whole()?, values });
         }
-        // Tensors of PyTorch that take part in gradients, or are on a GPU, cannot hand over their memory. An array of NumPy
-        // or JAX is known by its dtype, where numbers can have names.
-        let object = &if names.is_none() && object.hasattr("detach")? {
-            object.call_method0("detach")?.call_method0("cpu")?
-        } else {
-            object.clone()
-        };
-        let view = match View::of(object) {
+        let view = match View::fetch(object) {
             Ok(view) => view,
             // Arrays of texts have no memory that others understand.
             Err(error) => match object.getattr("dtype").and_then(|dtype| dtype.getattr("kind")?.extract::<String>()) {

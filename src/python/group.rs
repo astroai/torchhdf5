@@ -481,7 +481,7 @@ impl PyGroup {
 
     fn _on(&self, py: Python<'_>, device: Bound<'_, PyAny>) -> PyResult<PyGroup> {
         let Home { source, goal, options, file } = &*self.home;
-        let goal = Goal::new(goal.library, Some(device))?;
+        let goal = goal.or(None, Some(device))?;
         let home = Home { source: source.clone_ref(py), goal, options: options.clone(), file: file.clone() };
         Ok(PyGroup { home: Arc::new(home), group: self.group.clone(), way: self.way.clone() })
     }

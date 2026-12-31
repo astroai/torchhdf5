@@ -27,7 +27,7 @@ An HDF5 file.
 
 `source` is a path, an address such as "s3://bucket/data.h5", the bytes of a file, or an object that is open for
 reading. `library` says what tensors are made: "torch", "jax", "numpy", or None for arrays that any library can take.
-`device` is where those of PyTorch are, such as "cuda".
+`device` is where those of PyTorch or JAX are, such as "cuda", or one of `jax.devices()`, or a sharding.
 
 With the `mode` "r", the file stays as it is. "r+" can change it, "w" makes an empty file, also if there is one with
 this name, "x" or "w-" makes one if there is none, and "a" makes one or changes the one that is there. Each change is

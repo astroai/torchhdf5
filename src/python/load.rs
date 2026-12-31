@@ -114,7 +114,7 @@ fn load_noted<'py>(
     let stores: Vec<_> = wanted.iter().map(|one| &one.group.file.store).collect();
     let mut brought = None;
     // This takes turns with other threads, which may wait for us to change a file of our own.
-    if first.home.goal.has_device() && !stores.iter().any(|store| store.can_change()) {
+    if first.home.goal.device(py).is_some() && !stores.iter().any(|store| store.can_change()) {
         let bring = || {
             let found = away(py, || Everything::find(wanted, note));
             Ok(found.map(|found| {
@@ -234,15 +234,16 @@ pub fn give_all<'py>(
     all: &Everything,
     parts: Vec<Vec<Part>>,
 ) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    let to = wanted[0].home.goal.begin(py);
+    let mut to = Delivery::new(py, &wanted[0].home.goal);
     let numbers = 0..all.datasets.len();
-    let values = numbers.zip(parts).map(|(i, parts)| give_one(&to, wanted, all, i, parts)).collect::<PyResult<_>>()?;
+    let values =
+        numbers.zip(parts).map(|(i, parts)| give_one(&mut to, wanted, all, i, parts)).collect::<PyResult<_>>()?;
     to.finish()?;
     Ok(values)
 }
 
 pub fn give_one<'py>(
-    to: &Delivery<'py>,
+    to: &mut Delivery<'py>,
     wanted: &[Wanted],
     all: &Everything,
     i: usize,
@@ -265,13 +266,13 @@ pub fn bring_all<'py>(
 ) -> PyResult<Vec<Bound<'py, PyAny>>> {
     let datasets = &all.datasets;
     let threads = threads_for(py, datasets, threads);
-    let to = wanted[0].home.goal.begin(py);
+    let mut to = Delivery::new(py, &wanted[0].home.goal);
     let mut answers: Vec<Option<Bound<'py, PyAny>>> = vec![None; datasets.len()];
-    let load = |numbers: Range<usize>, answers: &mut [Option<Bound<'py, PyAny>>]| {
+    let load = |to: &mut Delivery<'py>, numbers: Range<usize>, answers: &mut [Option<Bound<'py, PyAny>>]| {
         let numbers: Vec<usize> = numbers.filter(|&i| answers[i].is_none()).collect();
         let some: Vec<Dataset> = numbers.iter().map(|&i| datasets[i].clone()).collect();
         for (i, parts) in numbers.into_iter().zip(away(py, || load_many(&some, threads))?) {
-            answers[i] = Some(give_one(&to, wanted, all, i, parts)?);
+            answers[i] = Some(give_one(to, wanted, all, i, parts)?);
         }
         PyResult::Ok(())
     };
@@ -284,12 +285,12 @@ pub fn bring_all<'py>(
         }
         let own = if answers[i].is_some() { 0 } else { dataset.about.bytes() };
         if bytes > 0 && bytes + own > AT_ONCE {
-            load(start..i, &mut answers)?;
+            load(&mut to, start..i, &mut answers)?;
             (start, bytes) = (i, 0);
         }
         bytes += own;
     }
-    load(start..datasets.len(), &mut answers)?;
+    load(&mut to, start..datasets.len(), &mut answers)?;
     to.finish()?;
     answers.into_iter().map(|one| one.ok_or_else(|| Error::Internal("a dataset is missing".into()).into())).collect()
 }

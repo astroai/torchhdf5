@@ -4,12 +4,11 @@
 //! for one stream while it would only wait with the others. That is not faster for every kind of data.
 
 use std::ops::Range;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bolide_base::Source;
-use bolide_base::lock::Lock;
+use bolide_base::lock::{Lock, Once};
 use bolide_codecs::Buffer;
 use bolide_pack::deflate::{AT_ONCE, Job, Jobs, SPARE, Trouble, Wrapper};
 
@@ -45,7 +44,7 @@ const FOR_A_ROUND: usize = 64;
 /// them another way won on another processor. The sizes of the chunks do not tell which. So some of the chunks race.
 #[derive(Default)]
 pub struct Race {
-    winner: OnceLock<Way>,
+    winner: Once<Way>,
     round: Lock<Round>,
 }
 

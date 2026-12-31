@@ -105,7 +105,7 @@ pub fn nest<'py>(
 
 /// Tensors of a library, lists of texts, and so on. If `is_one`, a list stands for itself, not for one of many.
 pub fn give<'py>(
-    to: &Delivery<'py>,
+    to: &mut Delivery<'py>,
     parts: Vec<Part>,
     is_one: bool,
     refer: &dyn Fn(Pointer) -> Reference,
@@ -130,7 +130,7 @@ pub fn give<'py>(
 
 /// Lists that lie next to each other in `values`.
 pub fn ragged<'py>(
-    to: &Delivery<'py>,
+    to: &mut Delivery<'py>,
     values: Bound<'py, PyAny>,
     offsets: &[i64],
     shape: Vec<usize>,

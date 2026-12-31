@@ -6,6 +6,8 @@ import pickle
 import threading
 import time
 
+import jax
+import numpy as np
 import pytest
 import torch
 
@@ -214,12 +216,79 @@ def test_other_processes_get_the_same_device(path):
 
 
 def test_which_devices_there_are(path):
-    with pytest.raises(TypeError, match="jax.device_put"):
-        h5.File(path, library="jax", device="cuda")
+    with pytest.raises(TypeError, match="tensors of PyTorch and arrays of JAX"):
+        h5.File(path, library="numpy", device="cuda")
     with pytest.raises(RuntimeError):
         h5.File(path, device="somewhere")
     assert h5.File(path, device="cpu")["flat"][0].device.type == "cpu"
     assert h5.File(path, device="meta")["small"][...].device.type == "meta"
+
+
+def same_in_jax(there, here, device):
+    if isinstance(here, dict):
+        assert list(there) == list(here)
+        for name in here:
+            same_in_jax(there[name], here[name], device)
+    elif isinstance(here, jax.Array):
+        assert there.devices() == {device} and there.dtype == here.dtype and np.array_equal(there, here)
+    elif isinstance(here, h5.Ragged):
+        same_in_jax(there.values, here.values, device)
+        same_in_jax(there.offsets, here.offsets, device)
+    else:
+        assert there == here
+
+
+@jax.enable_x64(True)
+def test_devices_of_jax(path, tmp_path):
+    """Names, devices and shardings of JAX, for single datasets, whole files, samples, and in other processes."""
+    second, names = jax.devices()[1], ["flat", "chunks", "gzip", "floats", "texts", "lists", "empty"]
+    here = h5.File(path, library="jax")
+    for device in ("cpu:1", second, jax.sharding.make_single_device_sharding(second)):
+        there = h5.File(path, library="jax", device=device)
+        for name in names:
+            same_in_jax(there[name][...], here[name][...], second)
+        same_in_jax(there["gzip"][[5, 2, 2000], 3:50], here["gzip"][[5, 2, 2000], 3:50], second)
+        same_in_jax(there["gzip"].crops([[4, 5]], (30, 60)), here["gzip"].crops([[4, 5]], (30, 60)), second)
+        same_in_jax(there["flat"].ranges([1, 9], [4, 11]), here["flat"].ranges([1, 9], [4, 11]), second)
+        same_in_jax(there.load(names), here.load(names), second)
+    there = h5.File(path, library="jax", device=second)
+    same_in_jax(pickle.loads(pickle.dumps(there))["flat"][...], here["flat"][...], second)
+    batches = [h5.Samples(image=file["gzip"], number=file["chunks"]).batches(900, seed=3) for file in (there, here)]
+    for batch, wanted in zip(*batches, strict=True):
+        same_in_jax(batch, wanted, second)
+    both = [h5.join([path, path], "gzip", library="jax", device=device)[2000:3000] for device in ("cpu:1", None)]
+    same_in_jax(*both, second)
+
+    rows = jax.sharding.NamedSharding(jax.make_mesh((2,), ("rows",)), jax.sharding.PartitionSpec("rows"))
+    spread = h5.File(path, library="jax", device=rows)
+    parts = spread["gzip"][:]
+    assert parts.sharding == rows and np.array_equal(parts, here["gzip"][:])
+    with pytest.raises(TypeError, match="only known in this process"):
+        pickle.dumps(spread)
+    # What is on another device, or on several, can be written too, and say where to read.
+    with h5.File(tmp_path / "back.h5", "w") as file:
+        file["second"], file["parts"] = there["gzip"][:], parts
+        assert (file["second"][:] == file["parts"][:]).all()
+    wanted = jax.device_put(jax.numpy.array([7, 3]), second)
+    assert (here["flat"][wanted] == here["flat"][[7, 3]]).all()
+
+
+def test_what_jax_does_not_have(path):
+    """Nothing is made shorter without a word, and nobody has to read all of it to hear that."""
+    file = h5.File(path, library="jax")
+    with pytest.raises(TypeError, match="jax_enable_x64"):
+        file["one"][()]
+    assert file["one"].read(dtype="float32") == 2.5
+    with pytest.raises(ValueError, match="there is no device cpu:7"):
+        h5.File(path, library="jax", device="cpu:7")
+    with pytest.raises(TypeError, match="a device of JAX is a name"):
+        h5.File(path, library="jax", device=3)
+
+
+def test_dlpack_says_where_tensors_are(gpu, path):
+    assert h5.File(path)["flat"].__dlpack_device__() == (1, 0)
+    assert h5.File(path, device="cuda")["flat"].__dlpack_device__()[0] in (2, 10)
+    assert h5.File(path, library="jax", device="cpu:1")["flat"].__dlpack_device__()[0] == 1
 
 
 @not_on_windows("Windows only tells that a file has changed when the other program closes it")

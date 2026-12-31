@@ -49,7 +49,11 @@ A tensor is one of PyTorch. `h5.File(path, library="jax")` gives arrays of JAX a
 With `library=None`, it is an `h5.Array`, which any library can take over without a copy, through DLPack or the buffer
 protocol. torchhdf5 needs none of these libraries itself, and imports only the one that you ask for.
 
-`h5.File(path, device="cuda")` makes tensors on a GPU.
+`h5.File(path, device="cuda")` makes tensors on a GPU. With `library="jax"`, `device` is a name such as "gpu" or "cuda:1",
+one of `jax.devices()`, or a sharding, which spreads an array over several devices.
+
+No library gets other numbers than the file has without a word. JAX makes 32 bits of 64 unless it is told not to, and the
+GPU of a Mac has no `float64`. Both are errors before anything is read, and `dtype="float32"` is a way out.
 
 ## Parts of a dataset
 
