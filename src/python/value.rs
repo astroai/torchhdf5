@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bolide_base::DType;
 use bolide_base::python::View;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyBufferError, PyTypeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -283,6 +283,11 @@ impl Value {
                         return Ok(Value::Texts { shape, texts: vec![] });
                     }
                     return Self::of_plain(&object.call_method0("tolist")?);
+                }
+                // NumPy only says what its two ways to hand over memory do not allow.
+                Ok(_) if error.is_instance_of::<PyBufferError>(object.py()) => {
+                    let text = format!("numbers of the type {} are not supported", object.getattr("dtype")?);
+                    return Err(PyTypeError::new_err(text));
                 }
                 _ => return Err(error),
             },

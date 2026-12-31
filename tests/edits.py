@@ -203,7 +203,7 @@ def is_known_fault(step, settings, theirs, ours):
         # h5py cannot make a virtual dataset of a file in parts, because of the place for a number in its name.
         return True
     # Where a number or a text does not fit, h5py writes something else. And there are numbers of rare forms.
-    reasons = "is no name for|which is not there|do not fit into|has room for|native-only|rare form|do not fit \\[|part of the elements"
+    reasons = "is no name for|which is not there|do not fit into|has room for|numbers of the type|rare form|do not fit \\[|part of the elements"
     return bool(ours and re.search(reasons, str(ours)))
 
 

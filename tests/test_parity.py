@@ -27,6 +27,8 @@ def test_real_files(path):
 
 # What h5py reads and we do not, or the other way round, in the files with which the HDF Group tests its library.
 KNOWN = {
+    "h5ex_d_bitgroom.h5": "h5py has no such filter",
+    "h5ex_d_granularbr.h5": "h5py has no such filter",
     "filter_fail.h5": "a filter that nobody has",
     "tcomplex_be.h5": "h5py does not turn around the bytes of numbers in lists",
     "tbfloat16.h5": "NumPy has no bfloat16",
