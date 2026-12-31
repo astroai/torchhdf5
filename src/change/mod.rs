@@ -10,6 +10,7 @@ mod group;
 mod header;
 mod index;
 pub mod lists;
+mod numbers;
 mod object;
 mod room;
 mod scales;
@@ -33,6 +34,7 @@ use bolide_base::{Source, pool};
 use claim::Claim;
 use data::Tray;
 use lists::Lists;
+use numbers::Ends;
 use room::{Rooms, Use};
 
 use crate::door::Disk;
@@ -59,6 +61,8 @@ pub struct State {
     path: PathBuf,
     front: Front,
     rooms: Rooms,
+    /// Where both parts end, if this is a split file.
+    ends: Option<Ends>,
     /// Half of the most children of the nodes of groups and of chunks, and of the links in a list.
     halves: Halves,
     /// How the file uses its room, if it says so.
@@ -101,7 +105,7 @@ struct Front {
 }
 
 impl Front {
-    fn read(store: &Store) -> Result<(Self, Option<Halves>)> {
+    fn read(store: &Store, disk: &Disk) -> Result<(Self, Option<Halves>)> {
         let sizes = store.sizes;
         if (sizes.offset, sizes.length) != (8, 8) {
             return unsupported("only files with addresses of 8 bytes can be changed");
@@ -117,12 +121,13 @@ impl Front {
         };
         let mut front = Self { base, version, bytes, end: 0 };
         front.end = front.number(front.at_end()).saturating_sub(front.number(front.at_base()));
-        if front.end > store.len() {
+        let len = disk.halves().map_or(store.len(), |(_, [len, _])| len.saturating_sub(base));
+        if front.end > len {
             return damaged("a part of the file is missing");
         }
         // Some programs put bytes of their own behind the end. Or the number is damaged, and new things must not come to
         // where others are.
-        front.end = store.len();
+        front.end = len;
         Ok((front, halves))
     }
 
@@ -205,7 +210,7 @@ impl Changes {
         /// Messages of the extension about the numbers of children, and about a table of messages that several objects have.
         const HALVES: u16 = 0x13;
         const TABLE: u16 = kind::SHARED_TABLE;
-        let (front, halves) = Front::read(store)?;
+        let (front, halves) = Front::read(store, &disk)?;
         let mut halves =
             halves.unwrap_or(Halves { list: tree::HALVES.0, group: tree::HALVES.1, chunks: tree::OF_CHUNKS });
         if store.has_image() {
@@ -239,13 +244,27 @@ impl Changes {
         }
         habit.as_ref().map_or(Ok(()), Habit::check)?;
         let pages = habit.as_ref().and_then(Habit::pages);
-        let rooms = Rooms::new(front.end, front.base, disk.size_of_part(), pages, rule);
+        let mut rooms = Rooms::new(front.end, front.base, disk.size_of_part(), pages, rule);
+        let ends = match disk.halves() {
+            Some((start, [_, len])) => {
+                if habit.as_ref().is_some_and(|habit| habit.has_lists || pages.is_some()) {
+                    return unsupported(
+                        "a file with its numbers in another one cannot be changed if it is in pages or has lists of what \
+                         is free. Copies of its objects in a new file can",
+                    );
+                }
+                rooms.split(start - front.base, len);
+                Some(Ends::read(store, len)?)
+            }
+            None => None,
+        };
         let state = State {
             claim,
             disk,
             path,
             front,
             rooms,
+            ends,
             halves,
             lists: habit.as_ref().map(|habit| habit.read(store)),
             habit,
@@ -305,7 +324,15 @@ pub struct Hand<'a> {
 }
 
 impl Hand<'_> {
+    /// Writes to a place that is in the file, or that somebody has taken. A damaged file can name others.
     fn write_to(&self, bytes: &[u8], address: u64) -> Result<()> {
+        if !self.state.rooms.is_within(address, bytes.len() as u64) {
+            return damaged(format!("a change of {} bytes at {address} would lie behind the end", bytes.len()));
+        }
+        self.write_anywhere(bytes, address)
+    }
+
+    fn write_anywhere(&self, bytes: &[u8], address: u64) -> Result<()> {
         let at = self.state.front.base + address;
         self.state.disk.write_all_at(bytes, at).map_err(|error| Error::io(&self.state.path, &error))?;
         self.store.wrote(at..at + bytes.len() as u64);
@@ -369,7 +396,7 @@ impl Hand<'_> {
         let Some(habit) = habit else { return Ok(()) };
         rooms.give_rest();
         let (bytes, end) = (habit.list(rooms), rooms.end);
-        self.write_to(&bytes, end)?;
+        self.write_anywhere(&bytes, end)?;
         self.set_end(end + bytes.len() as u64)?;
         let draft = self.draft_of_habit()?;
         if draft.is_some_and(|draft| self.put_here(&draft).is_ok_and(|is_there| is_there)) {
@@ -430,6 +457,7 @@ impl Hand<'_> {
 
     /// Makes the file so long that it has everything that was written.
     fn reach(&mut self) -> Result<()> {
+        self.reach_numbers()?;
         let State { rooms, front, .. } = &mut *self.state;
         let end = rooms.end;
         if end <= front.end {
@@ -444,9 +472,9 @@ impl Hand<'_> {
         if rest.end == end {
             last.start = rest.start;
         } else if !rest.is_empty() {
-            self.write_to(&vec![0; (rest.end - rest.start) as usize], rest.start)?;
+            self.write_anywhere(&vec![0; (rest.end - rest.start) as usize], rest.start)?;
         }
-        self.write_to(&vec![0; (last.end - last.start) as usize], last.start)?;
+        self.write_anywhere(&vec![0; (last.end - last.start) as usize], last.start)?;
         self.say_end(last.end)
     }
 
@@ -461,12 +489,13 @@ impl Hand<'_> {
         if end > front.end {
             self.say_end(end)?;
         }
-        self.store.set_len(len);
+        self.measure(len);
         Ok(())
     }
 
     /// Writes into the superblock where the file ends.
     fn say_end(&mut self, end: u64) -> Result<()> {
+        self.say_ends(Some(end), None)?;
         let (bytes, at) = self.state.front.with_end(end);
         self.write_to(&bytes, at)
     }
@@ -506,10 +535,11 @@ impl Hand<'_> {
             return Ok(());
         }
         self.state.rooms.trim();
+        self.cut_numbers()?;
         let end = self.state.rooms.end;
         if end != self.state.front.end {
             self.set_end(end)?;
-            self.state.rooms.clean = end;
+            self.state.rooms.cut(Use::Structure);
             self.store.forget();
         }
         Ok(())
@@ -524,7 +554,7 @@ impl Hand<'_> {
 
     /// Room for so many bytes, and whether they are zeros.
     pub fn take(&mut self, bytes: u64, unit: u64, what: Use) -> (u64, bool) {
-        let clean = self.state.rooms.clean;
+        let clean = self.state.rooms.clean_from(what);
         let start = self.state.rooms.take(bytes, unit, what);
         (start, start >= clean)
     }

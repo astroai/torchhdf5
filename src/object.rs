@@ -56,6 +56,11 @@ impl Message {
         &self.block[self.start..self.end]
     }
 
+    /// Where it begins in its block.
+    pub fn start(&self) -> usize {
+        self.start
+    }
+
     pub fn is_shared(&self) -> bool {
         self.flags & 2 != 0
     }

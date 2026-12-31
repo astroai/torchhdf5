@@ -5,7 +5,7 @@ use pyo3::exceptions::PyNotImplementedError;
 
 use super::*;
 use crate::Rule;
-use crate::parts::{Kind, first_part};
+use crate::parts::{Kind, first_part, second_part};
 
 /// An HDF5 file.
 ///
@@ -34,8 +34,8 @@ use crate::parts::{Kind, first_part};
 /// `rdcc_nbytes`, change nothing here.
 ///
 /// A file can be in several parts of `memb_size` bytes. Then `source` has a place for their numbers, such as
-/// "data-%05d.h5". One whose numbers are in a file of their own (`driver="split"` in h5py) can be read, and `source` is the
-/// path of the part with the structures.
+/// "data-%05d.h5". With `driver="split"`, the numbers are in a file of their own: "data" is then in "data-m.h5" and "data-r.h5".
+/// `meta_ext` and `raw_ext` change these ends. To read both, the path of the first one is enough.
 #[pyclass(name = "File", module = "torchhdf5", frozen, extends = PyGroup)]
 pub struct PyFile;
 
@@ -79,10 +79,10 @@ impl PyFile {
             (Some(Kind::Family(own)), More { part: Some(size), .. }) if size != own => {
                 return Err(PyOSError::new_err(format!("the parts of this file have {own} bytes, and not {size}")));
             }
-            (Some(Kind::Split(parts)), More { ends: Some([_, end]), .. })
-                if !parts.iter().any(|(_, name)| *name == name_in_split("%s", end)) =>
+            (Some(Kind::Split(split)), More { ends: Some([_, end]), .. })
+                if !split.parts.iter().any(|(_, name)| *name == name_in_split("%s", end)) =>
             {
-                let text = format!("this file says that its numbers are in {:?}, and not in {end:?}", parts[1].1);
+                let text = format!("this file says that its numbers are in {:?}, and not in {end:?}", split.parts[1].1);
                 return Err(PyOSError::new_err(text));
             }
             _ => {}
@@ -217,16 +217,21 @@ impl Mode {
             Mode::Add => !first.exists(),
             mode => mode != Mode::Change,
         };
+        let split = more.ends.as_ref().map(|ends| ends.each_ref().map(|end| name_in_split("%s", end)));
         if self == Mode::First {
             check_new(first)?;
+            let second = split.as_ref().map(|names| second_part(&path, names)).transpose();
+            second.map_err(|error| of_system(&path, error))?.map_or(Ok(()), |second| check_new(&second))?;
         }
         let options = options.clone();
         let new = NewFile {
             replace: self == Mode::New,
             order: more.order,
             user_block: more.user_block,
-            is_shared: more.is_shared,
+            // The library lets nobody read a file in parts while it changes, and takes older structures too.
+            is_shared: more.is_shared && more.ends.is_none() && !more.is_family,
             part: more.part.or(more.is_family.then_some(USUAL_PART)),
+            split,
             habit: more.habit,
         };
         let open = || {

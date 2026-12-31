@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
@@ -58,7 +59,7 @@ impl Order {
 }
 
 /// What a new file is like.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct NewFile {
     /// Whether it takes the place of what is in a file with the same name.
     pub replace: bool,
@@ -71,6 +72,9 @@ pub struct NewFile {
     /// It is a family of files with so many bytes each, except for the last one. Its name has a place for their numbers,
     /// such as `data-%05d.h5`.
     pub part: Option<u64>,
+    /// Its numbers are in a second file. These are the names of both, where `%s` stands for that of the whole, such as
+    /// `%s-m.h5` and `%s-r.h5`. The path is that of the first one.
+    pub split: Option<[String; 2]>,
     /// How it uses its room, and whether it has lists of what is free. Only newer programs know something else than usual.
     pub habit: Habit,
 }
@@ -89,7 +93,14 @@ impl NewFile {
                 parts::LEAST.max(2 * self.user_block)
             ));
         }
-        if self.part.is_some() && self.is_shared {
+        let is_split = self.split.is_some();
+        if is_split && self.part.is_some() {
+            return argument("the parts of a file cannot be a family too");
+        }
+        if is_split && (self.habit.pages().is_some() || self.habit.has_lists) {
+            return argument("a file with its numbers in another one has no pages and no lists of what is free");
+        }
+        if (self.part.is_some() || is_split) && self.is_shared {
             return argument("nobody else can read a file in several parts while it changes");
         }
         if self.habit.pages().is_some_and(|page| !self.user_block.is_multiple_of(page)) {
@@ -98,8 +109,15 @@ impl NewFile {
         self.habit.check_new()
     }
 
-    /// The path of the file, or of the first part. Parts of an old file that it replaces go away.
+    /// The path of the file, or of the first part. It is an error if there are others already, and nobody wants to replace
+    /// them.
     fn first(&self, path: &Path) -> Result<PathBuf> {
+        if let Some(names) = &self.split {
+            let second = parts::second_part(path, names)?;
+            if !self.replace && second.exists() {
+                return Err(Error::io(&second, &ErrorKind::AlreadyExists.into()));
+            }
+        }
         if self.part.is_none() {
             return Ok(path.into());
         }
@@ -109,12 +127,22 @@ impl NewFile {
                  must be no file with this very name",
             );
         };
-        parts::clear(path, self.replace)?;
+        if !self.replace {
+            parts::clear(path, false)?;
+        }
         Ok(first)
     }
 
-    /// Makes an HDF5 file without anything in it.
+    /// Makes an HDF5 file without anything in it. The other parts of an old one go away, or get empty.
     fn start(&self, disk: &fs::File, path: &Path) -> Result<()> {
+        if self.part.is_some() {
+            parts::clear(path, self.replace)?;
+        }
+        if let Some(names) = &self.split {
+            let second = parts::second_part(path, names)?;
+            let made = OpenOptions::new().write(true).create(true).truncate(self.replace).open(&second);
+            made.map_err(|error| Error::io(&second, &error))?;
+        }
         let bytes = [vec![0; self.user_block as usize], self.empty()].concat();
         let done = disk.set_len(0).and_then(|()| disk.write_all_at(&bytes, 0));
         done.map_err(|error| Error::io(path, &error))
@@ -129,11 +157,14 @@ impl NewFile {
         let root = [(kind::LINK_INFO, info), (kind::GROUP_INFO, vec![0, 0]), (0, vec![0; 512])];
         let root = if order.attributes { pen::object(&root) } else { pen::object_by_name(&root) };
         // What belongs to the whole file comes behind the root.
-        let family = self.part.map(|size| (kind::PARTS, parts::Kind::message_of_family(size)));
+        let parts = |end: u64| match (&self.split, self.part) {
+            (Some(names), _) => Some(parts::Kind::message_of_split(names, self.user_block + end)),
+            (None, size) => size.map(parts::Kind::message_of_family),
+        };
         let end_of = |habit: &Habit, end: u64| habit.pages().map_or(end, |page| end.next_multiple_of(page));
         let extension = |end: u64| {
             let habit = (!self.habit.is_usual()).then(|| (kind::FREE_ROOM, self.habit.message(end)));
-            let messages: Vec<_> = family.clone().into_iter().chain(habit).collect();
+            let messages: Vec<_> = parts(end).map(|message| (kind::PARTS, message)).into_iter().chain(habit).collect();
             if messages.is_empty() { vec![] } else { pen::object_by_name(&messages) }
         };
         let end = end_of(&self.habit, SUPERBLOCK + (root.len() + extension(0).len()) as u64);

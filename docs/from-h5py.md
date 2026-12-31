@@ -112,7 +112,7 @@ Each process needs its own call, also one that a `DataLoader` starts with "spawn
 
 In both:
 
-- Parallel HDF5 with MPI. Files with their numbers in a file of their own (`driver="split"`) can only be read.
+- Parallel HDF5 with MPI, and drivers of one's own that are written in C.
 - Changes of files with an image of the metadata cache or a table of shared messages. They can be read.
 - SZ, SZ3, SPERR and HTJ2K need the package hdf5plugin, see [Other filters](writing.md#other-filters).
 

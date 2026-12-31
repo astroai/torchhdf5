@@ -140,7 +140,7 @@ pub struct Rooms {
     /// Where the file ends.
     pub end: u64,
     /// From here on, all bytes are zeros, because nobody has written any.
-    pub clean: u64,
+    clean: u64,
     /// What is free, except for parts of the pages that structures or numbers share.
     free: Pool,
     pages: Option<Pages>,
@@ -157,6 +157,8 @@ pub struct Rooms {
     part: Option<u64>,
     /// Others may still read what is free now.
     is_read: bool,
+    /// Numbers have a file of their own, with its own room. Its places are this much smaller than their addresses.
+    numbers: Option<(u64, Box<Rooms>)>,
 }
 
 impl Rooms {
@@ -180,8 +182,48 @@ impl Rooms {
         rooms
     }
 
+    /// Puts numbers elsewhere, where they already have so many bytes, from this address on.
+    pub fn split(&mut self, start: u64, len: u64) {
+        let rule = Rule { block: None, ..self.rule };
+        self.numbers = Some((start, Box::new(Self::new(len, 0, None, None, rule))));
+    }
+
+    /// Where the numbers end in their file, if they have one.
+    pub fn end_of_numbers(&self) -> Option<u64> {
+        self.numbers.as_ref().map(|(_, rooms)| rooms.end)
+    }
+
+    /// Whether all of these bytes are in front of the end.
+    pub fn is_within(&self, at: u64, bytes: u64) -> bool {
+        match &self.numbers {
+            Some((start, rooms)) if at >= *start => rooms.is_within(at - start, bytes),
+            _ => at.checked_add(bytes).is_some_and(|end| end <= self.end),
+        }
+    }
+
+    /// From where on all bytes are zeros, because nobody has written any. New things of this kind go to the same file.
+    pub fn clean_from(&self, what: Use) -> u64 {
+        match &self.numbers {
+            Some((start, rooms)) if what == Use::Numbers => start + rooms.clean,
+            _ => self.clean,
+        }
+    }
+
+    /// Says that the file where these are has the bytes up to the end, and no more.
+    pub fn cut(&mut self, what: Use) {
+        match &mut self.numbers {
+            Some((_, rooms)) if what == Use::Numbers => rooms.clean = rooms.end,
+            _ => self.clean = self.end,
+        }
+    }
+
     /// Room for so many bytes at a multiple of `unit`.
     pub fn take(&mut self, bytes: u64, unit: u64, what: Use) -> u64 {
+        if what == Use::Numbers
+            && let Some((start, rooms)) = &mut self.numbers
+        {
+            return *start + rooms.take(bytes, unit, what);
+        }
         if bytes == 0 {
             return self.end;
         }
@@ -236,6 +278,9 @@ impl Rooms {
 
     /// Says that no more structures come to the last piece for them.
     pub fn give_rest(&mut self) {
+        if let Some((_, rooms)) = &mut self.numbers {
+            rooms.give_rest();
+        }
         let rest = std::mem::take(&mut self.small);
         self.free(rest);
     }
@@ -328,6 +373,11 @@ impl Rooms {
         if piece.is_empty() {
             return;
         }
+        if let Some((start, rooms)) = &mut self.numbers
+            && piece.start >= *start
+        {
+            return rooms.free(piece.start - *start..piece.end - *start);
+        }
         let Some(pages) = &mut self.pages else {
             self.free.join(piece, &EVERYTHING);
             return;
@@ -405,6 +455,9 @@ impl Rooms {
     pub fn stop_using_again(&mut self) {
         self.is_read = true;
         self.free = Pool::default();
+        if let Some((_, rooms)) = &mut self.numbers {
+            rooms.stop_using_again();
+        }
         if let Some(pages) = &mut self.pages {
             (pages.structures, pages.numbers) = Default::default();
         }
@@ -426,6 +479,9 @@ impl Rooms {
 
     /// Gives back what is free at the end of the file. A file in pages keeps the last one as a whole.
     pub fn trim(&mut self) {
+        if let Some((_, rooms)) = &mut self.numbers {
+            rooms.trim();
+        }
         // The next structures come to the others if they have a large piece in the middle.
         if self.rule.block.is_none() || self.small.end == self.end {
             self.give_rest();
@@ -444,6 +500,11 @@ impl Rooms {
         if let Some(pages) = &self.pages {
             all.extend(of(&pages.structures, Some(Use::Structure)));
             all.extend(of(&pages.numbers, Some(Use::Numbers)));
+        }
+        if let Some((start, rooms)) = &self.numbers {
+            let rest = [(rooms.rest(), None)].into_iter().filter(|(piece, _)| !piece.is_empty());
+            let theirs = rooms.all().into_iter().chain(rest);
+            all.extend(theirs.map(|(piece, what)| (piece.start + start..piece.end + start, what)));
         }
         all
     }
@@ -475,6 +536,28 @@ fn fit(piece: &Range<u64>, bytes: u64, unit: u64, base: u64, part: Option<u64>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_in_a_file_of_their_own() {
+        const FAR: u64 = u64::MAX / 2;
+        let mut rooms = Rooms::new(1000, 0, None, None, Rule::default());
+        rooms.split(FAR, 100);
+        assert_eq!((rooms.clean_from(Use::Numbers), rooms.clean_from(Use::Structure)), (FAR + 100, 1000));
+        let one = rooms.take(20_000, 8, Use::Numbers);
+        let other = rooms.take(50_000, 4096, Use::Numbers);
+        let structure = rooms.take(50, 8, Use::Structure);
+        assert_eq!((one, other), (FAR + 104, FAR + 20_480));
+        assert!(1000 <= structure && structure < rooms.end && rooms.end < 100_000);
+        assert_eq!(rooms.end_of_numbers(), Some(70_480));
+        rooms.leave(other..other + 50_000);
+        rooms.leave(structure..structure + 50);
+        rooms.done();
+        rooms.trim();
+        assert_eq!((rooms.end, rooms.end_of_numbers()), (1000, Some(20_104)));
+        assert_eq!(rooms.all(), vec![(FAR + 100..FAR + 104, None)]);
+        rooms.cut(Use::Numbers);
+        assert_eq!(rooms.clean_from(Use::Numbers), FAR + 20_104);
+    }
 
     /// Thousands of pieces come and go. No two of them may share a byte, and nothing may get lost.
     #[test]

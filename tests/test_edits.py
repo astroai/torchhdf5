@@ -47,10 +47,10 @@ def test_random_changes(part, tmp_path):
         edits.same_edits(seed, 25, tmp_path)
 
 
-@pytest.mark.parametrize("part", [8192, 10_007, 65536, 300_001])
+@pytest.mark.parametrize("part", [8192, 10_007, 65536, 300_001, "split"])
 def test_random_changes_of_files_in_parts(part, tmp_path):
     for seed in range(15):
-        edits.same_edits(1000 * part + seed, 20, tmp_path, part=part)
+        edits.same_edits(1000 * (7 if part == "split" else part) + seed, 20, tmp_path, part=part)
 
 
 def files_of_others():

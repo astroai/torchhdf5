@@ -45,8 +45,6 @@ Two sets of files are not in the repository. `python tests/real.py FOLDER` fetch
    open. Here, only the looks that happen again make use of that. The first one compares the times of the file, so
    [docs/safety.md](docs/safety.md#windows) is still right, and the tests that `told` leaves out on Windows are too.
 
-5. A new file of h5py's driver `split` gets only its first part (`-m.h5`), with everything in it. h5py cannot open that
-   with the driver, but as a usual file.
 
 A new commit of bolide has to be taken by all libraries that stand on it at the same time, because a module can only have
 one. bolide's own `HANDOFF.md` has the list.

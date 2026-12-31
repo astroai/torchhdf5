@@ -224,8 +224,7 @@ def test_the_numbers_are_in_another_file(tmp_path, version, ends):
             copy = pickle.loads(pickle.dumps(ours["bytes"]))
             assert torch.equal(copy[7:200:3], torch.from_numpy(theirs["bytes"][7:200:3]))
         assert torch.equal(h5.load(paths[0])["packed"], torch.from_numpy(theirs["packed"][()]))
-    with pytest.raises(NotImplementedError, match="can be read, but not be changed"):
-        h5.File(paths[0], "r+")
+    h5.File(paths[0], "r+").close()
     assert before == [Path(path).read_bytes() for path in paths]
     # All of it goes into a new file.
     with h5.File(paths[0]) as file, h5.File(tmp_path / "whole.h5", "w") as whole:
@@ -233,6 +232,66 @@ def test_the_numbers_are_in_another_file(tmp_path, version, ends):
             file.copy(key, whole)
     with h5py.File(name, driver="split", **ends) as theirs, h5.File(tmp_path / "whole.h5", library="numpy") as ours:
         same(ours, theirs)
+
+
+@pytest.mark.parametrize("block", [0, 512, 8192])
+@pytest.mark.parametrize("order", [(h5, h5py), (h5py, h5), (h5, h5), (h5py, h5, h5)], ids=len)
+def test_split_files_in_turns(tmp_path, order, block):
+    """Both libraries make them and change them."""
+    name, before = str(tmp_path / "x"), 0
+    paths = [Path(f"{name}-m.h5"), Path(f"{name}-r.h5")]
+    for turn, library in enumerate(order * 3):
+        more = {} if turn else {"userblock_size": block}
+        with library.File(name, "r+" if turn else "w", driver="split", **more) as file:
+            fill(file) if not turn else file["log"].resize((turn * 1000,))
+            if not turn:
+                file.create_dataset("log", (0,), maxshape=(None,), chunks=(300,), dtype="i4", compression="gzip")
+            else:
+                file["log"][1000 * (turn - 1) :] = np.full(1000, turn)
+                file[f"turn {turn}"] = np.arange(5000)
+                file[f"turn {turn}"].attrs["who"] = library.__name__
+            if turn > 2:
+                del file[f"turn {turn - 2}"]
+        sizes = [path.stat().st_size for path in paths]
+        assert sizes[0] < 60_000 + block and sizes[1] > before
+        before = 0 if turn else sizes[1]
+        with h5py.File(name, driver="split") as theirs, h5.File(paths[0], library="numpy") as ours:
+            assert theirs.userblock_size == ours.userblock_size == block
+            same(ours, theirs)
+            assert np.array_equal(theirs["log"][...], np.repeat(np.arange(turn) + 1, 1000))
+    # Nothing is lost if somebody else has it open, and nothing is left of it if nobody has.
+    with h5py.File(name, driver="split"), pytest.raises(OSError, match="has this file open"):
+        h5.File(name, "w", driver="split")
+    assert sizes == [path.stat().st_size for path in paths]
+    h5.File(name, "w", driver="split").close()
+    with h5py.File(name, driver="split") as file:
+        assert not list(file) and paths[1].stat().st_size == 0
+
+
+def test_what_a_split_file_cannot_do(tmp_path):
+    name = tmp_path / "x"
+    for options in ({"fs_strategy": "page"}, {"fs_persist": True}, {"raw_ext": "-m.h5"}):
+        with pytest.raises(ValueError):
+            h5.File(name, "w", driver="split", **options)
+    for end in ("/../x", "%d"):
+        with pytest.raises(NotImplementedError, match="one of them has the name"):
+            h5.File(name, "w", driver="split", raw_ext=end)
+    assert not list(tmp_path.iterdir())
+    with h5.File(name, "w", driver="split", libver="latest", meta_ext=".meta", raw_ext=".raw") as file:
+        file["x"] = np.arange(1000)
+        with pytest.raises(ValueError):
+            file.share()
+    with h5py.File(name, driver="split", meta_ext=b".meta", raw_ext=b".raw") as file:
+        assert file["x"][999] == 999
+    (tmp_path / "x.meta").unlink()
+    with pytest.raises(FileExistsError):
+        h5.File(name, "x", driver="split", meta_ext=".meta", raw_ext=".raw")
+    with h5py.File(name, "w", driver="split") as file:
+        file["x"] = np.arange(1000)
+    raw = tmp_path / "x-r.h5"
+    raw.write_bytes(raw.read_bytes()[:-1])
+    with pytest.raises(OSError, match="numbers is missing"):
+        h5.File(name, "r+", driver="split")
 
 
 def test_where_the_other_part_may_be(tmp_path):
