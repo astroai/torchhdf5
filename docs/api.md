@@ -158,6 +158,8 @@ names reads these parts as a dict, even if it has only one name.
   How many rows it has of each dataset, if `join` has made it of several. Otherwise it is None.
 - **`filters: list[tuple[str, list[int]]]`**  
   The filters of the chunks, each with its parameters.
+- **`filter_ids: list[int]`**  
+  The numbers of the filters, as the HDF Group gives them out.
 - **`compression: str | None`**  
   The name of the filter that makes the chunks smaller, such as "gzip", or None.
 - **`compression_opts: int | tuple[int, ...] | None`**  

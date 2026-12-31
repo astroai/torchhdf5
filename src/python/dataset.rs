@@ -116,6 +116,12 @@ impl PyDataset {
         self.now().about.pipeline.0.iter().map(|filter| (filter.title(), filter.params.clone())).collect()
     }
 
+    /// The numbers of the filters, as the HDF Group gives them out.
+    #[getter]
+    fn filter_ids(&self) -> Vec<u16> {
+        self.now().about.pipeline.0.iter().map(|filter| filter.id).collect()
+    }
+
     /// The name of the filter that makes the chunks smaller, such as "gzip", or None.
     #[getter]
     fn compression(&self) -> Option<String> {

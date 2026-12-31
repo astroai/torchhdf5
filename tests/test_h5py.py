@@ -36,7 +36,6 @@ def test_real_files(path):
 
 # What is different in the files with which the HDF Group tests its library.
 KNOWN = {
-    "filter_fail.h5": "a filter that nobody has",
     "tcomplex.h5": "h5py takes floats of 128 bits for some of 80 bits",
     "tcomplex_be.h5": "h5py does not turn around the bytes of numbers in lists",
     "tmisc38b.h5": "a type with a thousand bytes for 32 bits",
@@ -342,3 +341,170 @@ def test_notes_about_what_is_in_lists(tmp_path):
         for i, dtype in enumerate(types):
             file.create_dataset(str(i), (2,), h5py.vlen_dtype(dtype))[0] = np.zeros(2, dtype)
     assert compare(tmp_path / "lists.h5") == []
+
+
+def rare_type(h5, dice):
+    """A type that no computer has, and the data for it."""
+    is_float = bool(dice.random() < 0.5)
+    # h5py cannot read whole numbers of three bytes, and of single bytes from the other side.
+    size = int(dice.choice([1, 2, 3, 4, 8] if is_float else [2, 4, 8]))
+    order = dice.choice(["LE", "BE"])
+    bits = 8 * size
+    start = getattr(h5.h5t, f"{'IEEE_F64' if is_float else 'STD_I64'}{order}")
+    if is_float:
+        # The library wants numbers in at least half of the bits.
+        exponent = int(dice.integers(2, min(12, bits - 1)))
+        mantissa = int(dice.integers(max(1, bits // 2 - exponent + 1), min(53, bits - exponent)))
+        at, bias = int(dice.integers(bits - exponent - mantissa)), int(dice.integers(1, 1 << exponent))
+        made = start.copy()
+        made.set_fields(at + mantissa + exponent, at + mantissa, exponent, at, mantissa)
+        made.set_size(size)
+        made.set_ebias(bias)
+        # Without the numbers that are too small or too large, which the library cuts off.
+        powers = dice.integers(max(1 - bias, -1000), min((1 << exponent) - 2 - bias, 1000), 30, endpoint=True)
+        data = np.ldexp(1 + np.floor(dice.random(30) * 2.0**mantissa) / 2.0**mantissa, powers) * dice.choice(
+            [-1, 1], 30
+        )
+        data = np.append(data, [0, np.inf, -np.inf])
+    else:
+        count, is_signed = int(dice.integers(bits // 2 + 1, bits + 1)), bool(dice.random() < 0.5)
+        at = int(dice.integers(bits - count + 1))
+        made = start.copy()
+        made.set_offset(0)
+        made.set_precision(count)
+        made.set_size(size)
+        made.set_offset(at)
+        made.set_sign(h5.h5t.SGN_2 if is_signed else h5.h5t.SGN_NONE)
+        room = np.iinfo(f"{'i' if is_signed else 'u'}{size}")
+        data = dice.integers(room.min, room.max, 30, room.dtype, endpoint=True)
+    return made, data
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_numbers_of_rare_forms(tmp_path, seed):
+    """Numbers with 12 bits or an exponent of 3: numbers that do not fit become the nearest that do."""
+    for module, name in ((h5py, "theirs.h5"), (ours_h5py, "ours.h5")):
+        with module.File(tmp_path / name, "w") as file:
+            made, data = rare_type(module, np.random.default_rng(seed))
+            file.create_dataset("x", data=data.astype(made.dtype), dtype=made)
+            file.create_dataset(
+                "packed", data=data.astype(made.dtype), dtype=file["x"].id.get_type(), chunks=(7,), compression="gzip"
+            )
+            file["packed"][3:5] = data[8:10].astype(made.dtype)
+            file.attrs.create("x", data[:3].astype(made.dtype), dtype=module.Datatype(made))
+            file.attrs.create("usual", data[:3].astype(made.dtype), dtype=made)
+    with h5py.File(tmp_path / "theirs.h5") as theirs, h5py.File(tmp_path / "ours.h5") as ours:
+        for name in ("x", "packed"):
+            assert ours[name].id.get_type().encode() == theirs[name].id.get_type().encode()
+            assert np.array_equal(ours[name][()], theirs[name][()])
+        for name in theirs.attrs:
+            assert ours.attrs.get_id(name).get_type().encode() == theirs.attrs.get_id(name).get_type().encode()
+            assert np.array_equal(ours.attrs[name], theirs.attrs[name])
+    assert compare(tmp_path / "ours.h5") == []
+
+
+def test_new_bit_fields(tmp_path):
+    for module, name in ((h5py, "theirs.h5"), (ours_h5py, "ours.h5")):
+        with module.File(tmp_path / name, "w") as file:
+            for kind in ("STD_B8LE", "STD_B16BE", "STD_B32LE", "STD_B64BE"):
+                made = getattr(module.h5t, kind)
+                file.create_dataset(kind, data=np.arange(5, dtype=made.dtype), dtype=module.Datatype(made))
+                file.attrs.create(kind, np.arange(3, dtype=made.dtype), dtype=module.Datatype(made))
+    with h5py.File(tmp_path / "theirs.h5") as theirs, h5py.File(tmp_path / "ours.h5") as ours:
+        for name, dataset in theirs.items():
+            assert ours[name].id.get_type().encode() == dataset.id.get_type().encode()
+            assert ours[name].id.get_type().get_class() == h5py.h5t.BITFIELD
+            assert np.array_equal(ours[name][()], dataset[()])
+            assert ours.attrs.get_id(name).get_type().encode() == theirs.attrs.get_id(name).get_type().encode()
+    assert compare(tmp_path / "ours.h5") == []
+
+
+def test_filters_that_nobody_has(tmp_path):
+    """Their chunks are written without them."""
+    data, answers = np.arange(60, dtype="u2").reshape(6, 10), []
+    for module, name in ((h5py, "theirs.h5"), (ours_h5py, "ours.h5")):
+        with module.File(tmp_path / name, "w") as file:
+            options = {"chunks": (3, 5), "compression": 300, "compression_opts": (1, 2)}
+            with pytest.raises(ValueError, match="Unknown compression filter number: 300"):
+                file.create_dataset("x", data=data, **options)
+            made = file.create_dataset("x", data=data, shuffle=True, allow_unknown_filter=True, **options)
+            assert np.array_equal(made[()], data)
+            answers.append((made._filters, made.compression, made.compression_opts, made.shuffle))
+            answers[-1] += tuple(
+                (made.id.get_chunk_info(i).filter_mask, made.id.get_chunk_info(i).size) for i in range(4)
+            )
+    assert answers[0] == answers[1]
+    assert compare(tmp_path / "ours.h5") == []
+
+
+def write_references(path):
+    """Objects that lead to each other."""
+    with h5py.File(path, "w") as file:
+        for letter in "abcde":
+            file[letter] = np.arange(4) + ord(letter)
+        file["g/in/x"] = [1.0, 2.0]
+        file["g/in/loop"] = file["g"]
+        for one, other in ("ab", "bc", "ca", "dg"):
+            file[one].attrs["to"] = file[other].ref
+        file["d"].attrs["nowhere"] = h5py.Reference()
+        file["d"].attrs["part"] = file["e"].regionref[1:3]
+        file["g"].attrs["several"] = np.array([file["g/in/x"].ref, file["a"].ref], h5py.ref_dtype)
+        file.create_dataset("flat", (2,), h5py.ref_dtype)[0] = file["a"].ref
+        packed = file.create_dataset("packed", (3,), h5py.ref_dtype, chunks=(2,), compression="gzip")
+        packed[0], packed[2] = file["packed"].ref, file["d"].ref
+
+
+def with_references(file):
+    """What is there, with everything to which references lead."""
+
+    def follow(value, depth):
+        if isinstance(value, np.ndarray):
+            return [follow(one, depth) for one in value]
+        if not value or depth > 3:
+            return bool(value)
+        if isinstance(value, h5py.RegionReference):
+            return file[value][value].tolist()
+        return describe(file[value], depth + 1)
+
+    def describe(thing, depth=0):
+        attributes = {name: follow(value, depth) for name, value in thing.attrs.items()}
+        if isinstance(thing, h5py.Group):
+            return "group", attributes, sorted(thing)
+        return "dataset", attributes, follow(thing[()], depth) if thing.dtype.kind == "O" else thing[()].tolist()
+
+    found = []
+    for name, thing in file.items():
+        # The number behind it is the place of the copy.
+        found.append((name.rstrip("0123456789"), describe(thing)))
+        if isinstance(thing, h5py.Group):
+            thing.visititems(lambda name, thing: found.append((name, describe(thing))))
+    return sorted(found, key=repr)
+
+
+@pytest.mark.parametrize("name", ["a", "d", "g", "flat", "packed", "/"])
+@pytest.mark.parametrize("is_same", [True, False])
+@pytest.mark.parametrize("more", [{}, {"shallow": True}, {"without_attrs": True}])
+def test_copies_with_all_that_references_lead_to(tmp_path, name, is_same, more):
+    if is_same and name == "/":
+        pytest.skip("a file does not fit into itself")
+    answers = []
+    for module in (h5py, ours_h5py):
+        source, other = tmp_path / f"{module.__name__}.h5", tmp_path / f"{module.__name__} copy.h5"
+        write_references(source)
+        if module is h5py and (name in ("packed", "/") or is_same and name == "flat"):
+            continue  # The library ends the program for chunks with references, and leaves some as they are.
+        with module.File(source, "r+") as file:
+            if is_same:
+                file.copy(name, "new", expand_refs=True, **more)
+            else:
+                with module.File(other, "w") as goal:
+                    file.copy(name, goal, "new", expand_refs=True, **more)
+        path = source if is_same else other
+        assert compare(path) == []
+        with h5py.File(path) as file:
+            answers.append(with_references(file))
+    assert len(answers) == 1 or answers[0] == answers[1]
+    if name == "packed" and not is_same:
+        new, there = dict(answers[-1])["new"], [follow for follow, _ in answers[-1]]
+        assert new[2][1] is False and new[2][2][2] == [100, 101, 102, 103]
+        assert len(there) == (2 if more.get("without_attrs") else 9)

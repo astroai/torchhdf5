@@ -107,7 +107,7 @@ class Dataset(HLObject):
     def _filters(self):
         """The options of each filter, by its name, or by its number if h5py has no name for it."""
         found = {}
-        for name, options in self._it.filters:
+        for number, (name, options) in zip(self._it.filter_ids, self._it.filters, strict=True):
             if name == "gzip":
                 options = options[0]
             elif name == "szip":
@@ -116,7 +116,7 @@ class Dataset(HLObject):
                 options = None
             else:
                 options = tuple(options)
-            found[name if name in NAMED else str(FILTERS.get(name, name))] = options
+            found[name if name in NAMED else str(number)] = options
         return found
 
     @property
@@ -146,7 +146,7 @@ class Dataset(HLObject):
 
     @property
     def filter_ids(self):
-        return tuple(FILTERS.get(name, name) for name, _ in self._it.filters)
+        return tuple(self._it.filter_ids)
 
     @property
     def filter_names(self):
@@ -479,13 +479,8 @@ class Dataset(HLObject):
 
 NO_COPY = "A new array is needed, so a memory allocation cannot be avoided"
 
-# The filters for which h5py has names, and the numbers of filters.
+# The filters for which h5py has names.
 NAMED = ("gzip", "lzf", "szip", "shuffle", "fletcher32", "scaleoffset")
-FILTERS = {
-    "gzip": 1, "shuffle": 2, "fletcher32": 3, "szip": 4, "nbit": 5, "scaleoffset": 6, "lzf": 32000, "blosc": 32001,
-    "lz4": 32004, "bitshuffle": 32008, "zfp": 32013, "zstd": 32015, "fcidecomp": 32018, "blosc2": 32026, "bzip2": 307,
-    "bitgroom": 32022, "granular bitround": 32023, "bitround": 32032,
-}  # fmt: skip
 
 
 class AbstractView:

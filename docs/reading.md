@@ -111,7 +111,7 @@ table = file["info/table"]
 table.fields  # ['x', 'mark']
 table[:3]  # {'x': tensor([0., 1., 2.]), 'mark': ['a', 'b', 'a']}
 table["x", :3]  # tensor([0., 1., 2.])
-table.read(["x"])  # {'x': tensor([0., 1., 2., ...])}
+table.read(["x"]).keys()  # dict_keys(['x'])
 file["info/names"][2:4]  # ['image 2', 'image 3']
 
 lists = file["info/lists"][:]

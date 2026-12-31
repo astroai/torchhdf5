@@ -274,6 +274,17 @@ class Number(Kind):
         return struct.pack("<BBBBIHHBBBBI", 0x11, flags, bits - 1, 0, self.size, 0, bits, *form)
 
 
+class Bits(Number):
+    """Numbers whose bits have a meaning each, which a file has a type of its own for."""
+
+    def __init__(self, dtype, message):
+        super().__init__(dtype)
+        self._message = bytes(message)
+
+    def message(self):
+        return self._message
+
+
 def _bits(words, start, count):
     """So many bits of numbers with 128 bits, which have two rows of words."""
     low, high = words
@@ -286,8 +297,18 @@ def _bits(words, start, count):
     return found & np.uint64((1 << count) - 1)
 
 
+def _put_bits(words, value, start):
+    """Puts numbers into the bits from `start` on of numbers with 128 bits, where there are zeros."""
+    if start < 64:
+        words[0] |= value << np.uint64(start)
+    if start >= 64:
+        words[1] |= value << np.uint64(start - 64)
+    elif start:
+        words[1] |= value >> np.uint64(64 - start)
+
+
 class Odd(Kind):
-    """Numbers of a rare form, such as those with 12 bits. They are read, and not written."""
+    """Numbers of a rare form, such as those with 12 bits."""
 
     def __init__(self, dtype, size, message, is_big):
         self.dtype, self.size, self._message, self._is_big = np.dtype(dtype), size, message, is_big
@@ -301,8 +322,10 @@ class Odd(Kind):
         whole[:, : self.size] = raw[:, ::-1] if self._is_big else raw
         return whole.view("<u8").T
 
-    def encode(self, array, group):
-        raise NotImplementedError("numbers of this form can only be read")
+    def _raw(self, words):
+        """The bytes of elements that are numbers with 128 bits."""
+        raw = np.ascontiguousarray(words.T, "<u8").view(np.uint8)[:, : self.size]
+        return np.ascontiguousarray(raw[:, ::-1] if self._is_big else raw)
 
 
 class OddInteger(Odd):
@@ -319,6 +342,13 @@ class OddInteger(Odd):
             rest = np.int64(64 - self._count)
             found = found.view(np.int64) << rest >> rest
         return found.astype(self.dtype)
+
+    def encode(self, array, group):
+        most = (1 << self._count) - 1
+        least, last = (-(most // 2) - 1, most // 2) if self.dtype.kind == "i" else (0, most)
+        numbers = np.clip(array.reshape(-1), least, last).astype(np.int64 if self.dtype.kind == "i" else np.uint64)
+        words = (numbers.view(np.uint64) & np.uint64(most)) << np.uint64(self._at)
+        return self._raw(np.stack([words, np.zeros_like(words)]))
 
 
 class OddFloat(Odd):
@@ -340,14 +370,40 @@ class OddFloat(Odd):
         if has_implied:
             value = value + np.where(is_usual, np.ldexp(np.longdouble(1), size), 0)
         # The bit in front of the point is one of the others otherwise.
-        value = np.ldexp(value, np.maximum(exponent, 1) - bias - size + (not has_implied))
         is_last = exponent == (1 << exponent_size) - 1
+        exponent[is_last] = 1
+        value = np.ldexp(value, np.maximum(exponent, 1) - bias - size + (not has_implied))
         if is_last.any():
             rest = mantissa if has_implied else mantissa & np.uint64((1 << (size - 1)) - 1)
             value = np.where(is_last, np.where(rest == 0, np.inf, np.nan), value)
         value = np.where(_bits(words, sign, 1) != 0, -value, value)
         with np.errstate(over="ignore", under="ignore"):
             return value.astype(self.dtype)
+
+    def encode(self, array, group):
+        sign, at, exponent_size, mantissa_at, mantissa_size, bias, has_implied = self._parts
+        numbers = array.reshape(-1).astype(np.longdouble)
+        is_finite = np.isfinite(numbers)
+        value = np.where(is_finite, abs(numbers), 0)
+        # The mantissa behind the point. This computer has no more bits of it than fit into a number.
+        size = mantissa_size - (not has_implied)
+        bits = min(size, 63)
+        exponent = np.maximum(np.frexp(value)[1].astype(np.int64) - 1 + bias, 1)
+        # What lies in the middle goes up, as in the HDF5 library.
+        mantissa = np.floor(np.ldexp(value, bits + bias - exponent) + 0.5)
+        exponent += mantissa >= 2.0 ** (bits + 1)
+        mantissa = np.where(mantissa >= 2.0 ** (bits + 1), 2.0**bits, mantissa).astype(np.uint64)
+        one = np.uint64(1 << bits)
+        exponent[mantissa < one] = 0
+        last = (1 << exponent_size) - 1
+        is_large = ~is_finite | (exponent >= last)
+        exponent[is_large] = last
+        mantissa[is_large] = np.where(np.isnan(numbers[is_large]), one | one >> np.uint64(1), one)
+        words = np.zeros((2, len(numbers)), np.uint64)
+        _put_bits(words, mantissa & (one - np.uint64(1)) if has_implied else mantissa, mantissa_at + size - bits)
+        _put_bits(words, exponent.astype(np.uint64), at)
+        _put_bits(words, np.signbit(numbers).astype(np.uint64), sign)
+        return self._raw(words)
 
 
 class Bool(Kind):
@@ -749,7 +805,7 @@ class _Reader:
 
     def _4(self, version, flags, size, start):
         self.take("HH")
-        return Number(f"{'<>'[flags & 1]}u{size}")
+        return Bits(f"{'<>'[flags & 1]}u{size}", self.message[start : self.at])
 
     def _5(self, version, flags, size, start):
         tag = self.message[self.at : self.at + (flags & 255)].split(b"\0")[0]

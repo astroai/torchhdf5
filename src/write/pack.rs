@@ -9,7 +9,7 @@ use super::out::Out;
 use super::pen::{self, Type};
 use super::tree::{self, Place};
 use crate::datatype::Datatype;
-use crate::error::{Result, argument};
+use crate::error::{Error, Result, argument};
 use crate::file::Folders;
 use crate::filters::options::{LZ4, ZSTD};
 use crate::filters::{Desk, Filter, Packed, Pipeline, id, scaleoffset};
@@ -48,6 +48,9 @@ pub enum Split {
 #[derive(Clone, Debug, Default)]
 pub struct Packing {
     pub codec: Option<Codec>,
+    /// Whether the codec can be one that nobody here knows. Then chunks go into the file as they are, unless a program
+    /// packs them itself, and writes them with [`Dataset::write_chunk`](crate::Dataset::write_chunk).
+    pub allows_unknown: bool,
     pub split: Split,
     /// Whether the first bytes of all numbers come first, then all second bytes, and so on. This helps the codec, so it
     /// is what happens if nobody says no.
@@ -159,7 +162,10 @@ impl Packing {
                 let bytes = chunk.iter().product::<u64>() as u32 * size;
                 Ok(Filter { name: "lzf".into(), ..Filter::new(id::LZF, vec![4, 0x0105, bytes]) })
             }
-            Codec::Other(id, options) => Filter::for_new(*id, options.clone(), &kind.message(), chunk),
+            Codec::Other(id, options) => match Filter::for_new(*id, options.clone(), &kind.message(), chunk) {
+                Err(Error::Unsupported(_)) if self.allows_unknown => Ok(Filter::new(*id, options.clone())),
+                filter => filter,
+            },
         });
         filters.extend(codec.transpose()?);
         if self.checksum {

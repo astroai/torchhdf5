@@ -5,14 +5,13 @@ import os
 
 import numpy as np
 
-from .. import _native
 from . import _dataset, _filters, h5p, h5z
-from ._base import Empty, HLObject, kind_and_array
+from ._base import Empty, HLObject, kind_and_array, type_for
 from ._types import Kind, Number, convert, raw_of
 from .h5s import UNLIMITED
 
 # What HDF5 has for a dataset, and nothing changes here. Chunks are kept by all datasets together, for example.
-TUNING = {"rdcc_nbytes", "rdcc_nslots", "rdcc_w0", "allow_unknown_filter", "dapl", "lcpl"}
+TUNING = {"rdcc_nbytes", "rdcc_nslots", "rdcc_w0", "dapl", "lcpl"}
 # Where to look first for other files.
 FOLDERS = {"efile_prefix", "virtual_prefix"}
 SZIP = "SZIP options must be a 2-tuple ('ec'|'nn', even integer 0-32)"
@@ -24,9 +23,7 @@ def create(group, name, shape, dtype, data, options, config):
     if isinstance(data, HLObject) and not isinstance(data, _dataset.Dataset):
         raise TypeError(f"no dataset can be made of {data!r}")
     # What says it to the file: a type with a name, of which there is one for all, or else a message.
-    named = dtype._it if isinstance(dtype, HLObject) and isinstance(dtype._it, _native.Datatype) else None
-    if isinstance(dtype, HLObject):
-        dtype = dtype.dtype
+    named, exact, dtype = type_for(dtype)
     has_order = options.pop("track_order", None)
     has_order = bool(config.track_order if has_order is None else has_order)
     if data is None and shape is None:
@@ -35,12 +32,13 @@ def create(group, name, shape, dtype, data, options, config):
         data = Empty(dtype)
     if isinstance(data, Empty):
         _check(None, options)
-        kind = Kind.of(data.dtype if dtype is None else dtype)
+        kind = exact or Kind.of(data.dtype if dtype is None else dtype)
         group.create_dataset(name, data=None, dtype=named or kind.message(), track_order=has_order)
         return
     if isinstance(data, _dataset.Dataset):
         data = data[()]
     kind, array = kind_and_array(data, dtype)
+    kind = exact or kind
     own = kind.axes
     if array is None:
         shape = _axes(shape)
@@ -169,6 +167,7 @@ def _fitting(name, value, shape):
 def _codec(options):
     """How the chunks become smaller."""
     codec, more = options.pop("compression", None), options.pop("compression_opts", None)
+    allows_unknown = bool(options.pop("allow_unknown_filter", False))
     # Those of a package that uses h5py itself have another base.
     if hasattr(codec, "filter_id") and hasattr(codec, "filter_options"):
         codec, more = codec.filter_id, codec.filter_options
@@ -201,7 +200,9 @@ def _codec(options):
     elif codec < 0:
         raise ValueError(f"Invalid filter identification number {codec}")
     elif not h5z.filter_avail(codec) or not h5z.get_filter_info(codec) & h5z.FILTER_CONFIG_ENCODE_ENABLED:
-        raise ValueError(f"Unknown compression filter number: {codec}")
+        if not allows_unknown:
+            raise ValueError(f"Unknown compression filter number: {codec}")
+        return {"compression": codec, "compression_opts": more, "allow_unknown_filter": True}
     return {"compression": codec, "compression_opts": more}
 
 

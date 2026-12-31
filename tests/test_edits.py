@@ -59,8 +59,17 @@ def files_of_others():
     files = sorted(Path(folder).glob("**/*.h5")) if folder else []
     # The HDF5 library itself crashes with the damaged ones and the references, and makes gigabytes of a few. What zfp
     # leaves of a number depends on how often a chunk is packed, and NumPy has no bfloat16. With other seeds, there are wrong
-    # numbers where a chunk has had no gzip, and gets as many bytes with it: the HDF5 library does not say so then.
-    known = ("bad_", "h5repack_attr_refs", "h5diff_hyper", "tbigdims", "h5ex_d_zfp", "tbfloat16")
+    # numbers where a chunk has had no gzip, and gets as many bytes with it: the HDF5 library does not say so then. And it
+    # cannot change a file that has its list of free parts behind its end.
+    known = (
+        "h5clear_fsm_persist_user_less",
+        "bad_",
+        "h5repack_attr_refs",
+        "h5diff_hyper",
+        "tbigdims",
+        "h5ex_d_zfp",
+        "tbfloat16",
+    )
     return [path for path in files if not path.name.startswith(known) and path.stat().st_size < 3_000_000]
 
 

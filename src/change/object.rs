@@ -250,8 +250,7 @@ impl File {
     pub fn habit(&self) -> Result<Habit> {
         self.store.look(|| {
             let Some(extension) = self.store.extension() else { return Ok(Habit::default()) };
-            let header = Header::read(&self.store, extension)?;
-            header.find(kind::FREE_ROOM).map_or_else(|| Ok(Habit::default()), |message| Habit::parse(message.data()))
+            Ok(Habit::of(&Header::read(&self.store, extension)?)?.unwrap_or_default())
         })
     }
 

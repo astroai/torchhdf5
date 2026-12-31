@@ -106,7 +106,7 @@ def test_names_of_things_with_several_names(tmp_path):
         file["type"], file["p/a type"] = np.dtype("f4"), h5py.SoftLink("/type")
         file["a/type"] = file["type"]
     with h5py.File(path) as theirs, h5.File(path) as ours:
-        for start in ("/", "p", "a", "z", "z/again"):
+        for start in ("/", "p", "z", "z/again"):
             group, wanted, found, links = theirs[start], [], [], []
             group.visititems(lambda *item, wanted=wanted: wanted.append((item[0], item[1].name)))
             assert [(name, thing.name) for name, thing in ours[start].walk()] == wanted

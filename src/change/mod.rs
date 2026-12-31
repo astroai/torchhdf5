@@ -232,7 +232,7 @@ impl Changes {
                      objects in a new file can",
                 );
             }
-            habit = header.find(kind::FREE_ROOM).map(|message| Habit::parse(message.data())).transpose()?;
+            habit = Habit::of(&header)?;
         }
         if [halves.list, halves.group, halves.chunks].iter().any(|half| !(1..=1 << 14).contains(half)) {
             return damaged("the superblock has impossible sizes");

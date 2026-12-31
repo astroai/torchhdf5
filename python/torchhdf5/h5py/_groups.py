@@ -53,18 +53,34 @@ class ExternalLink:
         return f'<ExternalLink to "{self.path}" in file "{self.filename}"'
 
 
+class _Nowhere:
+    """The file of what is in no file."""
+
+    is_open = True
+
+
+_NOWHERE = _Nowhere()
+
+
 class Datatype(HLObject):
     """A type with a name of its own in the file."""
 
     _low = TypeID
 
+    def __init__(self, bind):
+        if isinstance(bind, TypeID) and bind._owner is None:
+            # It is not in a file.
+            self._native, self._home = bind, _NOWHERE
+        else:
+            super().__init__(bind)
+
     @property
     def id(self):
-        return typewrap(self._it._message, self)
+        return self._it if self._home is _NOWHERE else typewrap(self._it._message, self)
 
     @property
     def dtype(self):
-        return Kind.of_message(self._it._message).dtype
+        return Kind.of_message(bytes(self._it._message)).dtype
 
     def __eq__(self, other):
         """Two of them are the same if their elements are."""

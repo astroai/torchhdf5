@@ -410,7 +410,8 @@ impl PyGroup {
     /// this `name`. Chunks are copied as they are, without unpacking.
     ///
     /// With `shallow`, groups in a group are empty. With `expand_soft`, what a link to a path leads to is copied, and not the
-    /// link, and with `expand_external` the same for a link to another file.
+    /// link, and with `expand_external` the same for a link to another file. With `expand_refs`, what references lead to is
+    /// copied too, and gets a name such as `~obj_pointed_by_800` in the root if it is not in the copy anyway.
     #[pyo3(signature = (source, dest, name=None, shallow=false, expand_soft=false, expand_external=false,
                         expand_refs=false, without_attrs=false))]
     #[expect(clippy::too_many_arguments)]
@@ -426,13 +427,11 @@ impl PyGroup {
         expand_refs: bool,
         without_attrs: bool,
     ) -> PyResult<()> {
-        if expand_refs {
-            return Err(Error::Unsupported("copies of what references lead to are not made yet".into()).into());
-        }
         let how = Copying {
             is_shallow: shallow,
             follows_paths: expand_soft,
             follows_files: expand_external,
+            follows_references: expand_refs,
             has_no_attributes: without_attrs,
         };
         let path = source.extract::<String>().ok();
@@ -456,7 +455,8 @@ impl PyGroup {
         match (object, &path) {
             (Some(object), _) => away(py, || group.copy(&object, &name, how))?,
             (None, Some(path)) => {
-                if away(py, || self.group.target(path))?.is_none() {
+                // The path of a group itself, such as "/", ends without a link.
+                if away(py, || Ok(self.group.target(path)?.is_none() && self.group.place_of(path)?.is_none()))? {
                     return Err(PyKeyError::new_err(path.clone()));
                 }
                 away(py, || group.copy_path(&self.group, path, &name, how))?;

@@ -10,6 +10,7 @@ use super::room::{Rooms, Use};
 use crate::btree2::bytes_for;
 use crate::cursor::Cursor;
 use crate::error::{Result, argument, damaged, unsupported};
+use crate::object::{Header, kind};
 use crate::store::Store;
 use crate::write::pen::{NOWHERE, Pen};
 
@@ -71,7 +72,15 @@ impl Habit {
     /// How many bytes a page can have. Some files have shorter ones, from tests of the HDF5 library.
     const PAGE: RangeInclusive<u64> = 512..=1 << 30;
 
-    pub fn parse(message: &[u8]) -> Result<Self> {
+    /// What the header behind the superblock says, if it says anything.
+    pub fn of(header: &Header) -> Result<Option<Self>> {
+        // A program that did not know this message has changed the file since, so it is not true any more.
+        const WAS_UNKNOWN: u8 = 0x20;
+        let message = header.find(kind::FREE_ROOM).filter(|message| message.flags & WAS_UNKNOWN == 0);
+        message.map(|message| Self::parse(message.data())).transpose()
+    }
+
+    fn parse(message: &[u8]) -> Result<Self> {
         let mut cursor = Cursor::new(message);
         let mut habit = Self::default();
         let known = |code: u8| match Strategy::ALL.get(usize::from(code)) {

@@ -91,8 +91,7 @@ REASONS = {
         test_dataset_getitem.py::Test1DFloat::test_indexlist_nonmonotonic
         test_dataset_getitem.py::Test1DFloat::test_indexlist_repeated
     """,
-    "new files of the driver `split`, and drivers of one's own": """
-        test_file.py::TestDrivers::test_split
+    "drivers of one's own, written in C": """
         test_file2.py::TestDriverRegistration::test_register_driver
         test_file2.py::TestDriverRegistration::test_unregister_driver
     """,
@@ -101,15 +100,6 @@ REASONS = {
         test_file2.py::TestFileObj::test_exception_write
         test_file2.py::TestFileObj::test_exception_writeonly
         test_file2.py::TestFileObj::test_method_vanish
-    """,
-    "new datasets with a filter that nobody knows": """
-        test_dataset.py::test_allow_unknown_filter
-    """,
-    "copies with everything to which references lead": """
-        test_group.py::TestCopy::test_copy_refs
-    """,
-    "new datasets of bit fields": """
-        test_dtype.py::test_create_bitfield
     """,
     "a chunk with more bytes than fit into it is an error here": """
         test_h5d_direct_chunk.py::TestReadDirectChunk::test_read_uncompressed_offsets

@@ -4,9 +4,18 @@ from collections.abc import MutableMapping
 
 import numpy as np
 
-from .. import _native
 from .._native import _attribute, _have_order
-from ._base import Empty, HLObject, ItemsViewHDF5, KeysViewHDF5, ValuesViewHDF5, array_for, kind_and_array, text_of
+from ._base import (
+    Empty,
+    HLObject,
+    ItemsViewHDF5,
+    KeysViewHDF5,
+    ValuesViewHDF5,
+    array_for,
+    kind_and_array,
+    text_of,
+    type_for,
+)
 from ._types import Heaps, Kind, LongText, convert, raw_of
 
 
@@ -70,12 +79,15 @@ class AttributeManager(MutableMapping):
     def create(self, name, data, shape=None, dtype=None):
         """Gives a value to an attribute, which takes the place of an old one."""
         name = text_of(name)
-        named = dtype._it if isinstance(dtype, HLObject) and isinstance(dtype._it, _native.Datatype) else None
-        dtype = dtype.dtype if isinstance(dtype, HLObject) else dtype
+        if dtype is not None and not isinstance(dtype, HLObject):
+            dtype = np.dtype(dtype)  # as h5py does, which takes nothing but a `Datatype` as it is
+        named, exact, dtype = type_for(dtype)
         if isinstance(data, Empty):
-            self._it.create(name, None, dtype=named or Kind.of(data.dtype if dtype is None else dtype).message())
+            kind = exact or Kind.of(data.dtype if dtype is None else dtype)
+            self._it.create(name, None, dtype=named or kind.message())
             return
         kind, array = kind_and_array(data, dtype)
+        kind = exact or kind
         own = kind.axes
         if shape is None:
             shape = array.shape[: array.ndim - len(own)]
